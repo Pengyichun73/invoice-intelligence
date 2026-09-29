@@ -22,7 +22,7 @@ def _rows(count: int) -> list[dict[str, object]]:
                 "ocr_status": "available", "error_category": "conflict",
                 "document_checksum": f"{number:064x}",
                 "template_group": f"template-{number % 3}",
-                "schema_version": "3.0.0", "model_version": "model-a",
+                "schema_version": "4.0.0", "model_version": "model-a",
                 "prompt_version": "prompt-a", "catalog_version": "catalog-a",
                 "index_version": "field-pattern-v1-a",
                 "elapsed_ms": 1000 if not memory else 1500,
@@ -42,7 +42,7 @@ def test_scenario_scores_require_real_coverage() -> None:
     assert result["metrics"]["passed"] is True
     assert result["case_count"] == 20
     assert result["template_group_count"] == 3
-    assert len(result["scenarios"]) == 26
+    assert len(result["scenarios"]) == 25
     assert {item["value"] for item in result["scenarios"]
             if item["dimension"] == "image_quality"} == {"low", "high"}
     assert all(item["passed"] is False for item in result["scenarios"]

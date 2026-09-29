@@ -44,6 +44,7 @@ from invoice_intelligence.domain.field_semantics import (
     FieldContextRelation,
     FieldSemanticDefinition,
     canonical_field_path_template,
+    compact_field_label,
     normalize_field_label,
 )
 from invoice_intelligence.domain.json_types import JsonValue
@@ -754,6 +755,14 @@ class DeterministicMultiSourceOCRComparisonService(Generic[InvoiceT]):
                     definition.canonical_field_path
                 )
         matched_paths = tuple(sorted(labels_by_text.get(normalized_label, set())))
+        if not matched_paths:
+            compact_label = compact_field_label(normalized_label)
+            matched_paths = tuple(sorted({
+                path
+                for label, paths in labels_by_text.items()
+                if compact_field_label(label) == compact_label
+                for path in paths
+            }))
         if not matched_paths and len(parts) == 1:
             prefix_matches = tuple(sorted(
                 (candidate, paths)

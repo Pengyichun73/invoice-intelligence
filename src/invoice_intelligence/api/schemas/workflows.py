@@ -90,16 +90,35 @@ class FieldBindingReviewDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     evidence_id: str = Field(min_length=1, max_length=128)
-    selected_canonical_field_path: str = Field(min_length=1, max_length=512)
+    selected_canonical_field_path: str | None = Field(default=None, min_length=1, max_length=512)
     reason: str = Field(min_length=1, max_length=2000)
+    action: Literal["map", "ignore"] = "map"
 
-    @field_validator("evidence_id", "selected_canonical_field_path", "reason")
+    @field_validator("evidence_id", "reason")
     @classmethod
     def strip_binding_text(cls, value: str) -> str:
         normalized = value.strip()
         if not normalized:
             raise ValueError("Field binding review values must not be blank")
         return normalized
+
+    @field_validator("selected_canonical_field_path")
+    @classmethod
+    def strip_optional_field_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Standard field path must not be blank")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_binding_action(self) -> "FieldBindingReviewDecisionRequest":
+        if self.action == "map" and not self.selected_canonical_field_path:
+            raise ValueError("Mapped label requires a standard field path")
+        if self.action == "ignore" and self.selected_canonical_field_path is not None:
+            raise ValueError("Ignored label cannot select a standard field path")
+        return self
 
 
 class HumanCorrectionRequest(BaseModel):
@@ -289,12 +308,18 @@ class FieldBindingEvidenceResponse(BaseModel):
     binding_decision: FieldBindingDecisionSummaryResponse | None
 
 
+class LegacyInvoiceExtractionV3(InvoiceExtraction):
+    """Read-only compatibility for results persisted before attribute_2 was removed."""
+
+    attribute_2: str | None = Field(description="历史 Schema 3.0.0 字段")
+
+
 class ExtractionResultResponse(BaseModel):
     """Business extraction kept separate from field evidence and anomalies."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    invoice: InvoiceExtraction | None
+    invoice: InvoiceExtraction | LegacyInvoiceExtractionV3 | None
     field_evidence: tuple[FieldEvidenceResponse, ...]
     anomalies: tuple[ExtractionAnomalyResponse, ...]
     page_quality: tuple[PageQualityResponse, ...] = ()
@@ -422,7 +447,7 @@ class ReviewTaskResponse(BaseModel):
     run_id: str
     status: ReviewTaskStatus
     request: ReviewRequestResponse
-    current_invoice: InvoiceExtraction | None
+    current_invoice: InvoiceExtraction | LegacyInvoiceExtractionV3 | None
     version: int
     created_at: datetime
     updated_at: datetime

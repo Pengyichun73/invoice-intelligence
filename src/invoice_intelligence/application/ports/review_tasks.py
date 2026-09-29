@@ -53,6 +53,12 @@ class ReviewTaskRepository(Protocol):
         audit: ReviewTaskAudit,
     ) -> ReviewTask: ...
 
+    async def resume_review_task(
+        self, tenant_id: str, review_id: str, *, reviewer_id: str,
+        expected_revision: int, lease_token: str, lease_expires_at: datetime,
+        now: datetime, audit: ReviewTaskAudit,
+    ) -> ReviewTask: ...
+
     async def reassign_review_task(
         self,
         tenant_id: str,

@@ -999,6 +999,9 @@ button.task-metric:hover { border-color: #4d7078; background: #121e24; transform
   background: #0b1318;
 }
 
+.index-health-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.index-health-title .icon-btn { width: 28px; height: 28px; flex: 0 0 28px; }
+
 .index-facts span,
 .evaluation-summary span,
 .index-facts small,

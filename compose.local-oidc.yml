@@ -8,12 +8,16 @@ services:
       INVOICE_INTELLIGENCE_OIDC_JWKS_URL: http://keycloak:8080/realms/invoice-acceptance/protocol/openid-connect/certs
       INVOICE_INTELLIGENCE_OIDC_CLIENT_ID: invoice-intelligence-console
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
     ports: !override ["127.0.0.1:8000:8000"]
   extraction-worker:
     environment:
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
       INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
       INVOICE_INTELLIGENCE_EXAMPLE_RETRIEVAL_MAX_FIELDS: "19"
+  invoice-segmentation-worker:
+    environment:
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
   memory-admission:
     environment:
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530

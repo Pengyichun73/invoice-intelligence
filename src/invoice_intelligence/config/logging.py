@@ -17,6 +17,12 @@ _SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
 _SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), "Asia/Shanghai")
 
 
+def _shanghai_timestamp(created: float) -> str:
+    value = datetime.fromtimestamp(created, _SHANGHAI_TIMEZONE)
+    offset = value.strftime("%z")
+    return f"{value.strftime('%Y:%m:%d %H:%M:%S')} {offset[:-2]}:{offset[-2:]}"
+
+
 def _process_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -74,10 +80,16 @@ _SAFE_EXTRA_FIELDS = (
     "remote_error_type",
     "remote_error_param",
     "remote_request_id",
+    "original_image_bytes",
+    "remote_image_bytes",
+    "remote_max_width",
+    "remote_max_height",
     "status_code",
     "candidate_count",
     "document_id",
     "run_id",
+    "batch_id",
+    "file_id",
     "recovery_id",
     "page_count",
     "page_number",
@@ -154,9 +166,7 @@ class JsonFormatter(logging.Formatter):
         """Serialize a log record as one JSON object."""
 
         payload: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(
-                record.created, _SHANGHAI_TIMEZONE
-            ).isoformat(),
+            "timestamp": _shanghai_timestamp(record.created),
             "level": record.levelname,
             "logger": record.name,
             "message": _safe_message(record),
@@ -206,7 +216,7 @@ class SafeTextFormatter(logging.Formatter):
         if record.exc_info and record.exc_info[0] is not None:
             suffix += f" exception_type={record.exc_info[0].__name__}"
         return (
-            f"{datetime.fromtimestamp(record.created, _SHANGHAI_TIMEZONE).isoformat()} "
+            f"{_shanghai_timestamp(record.created)} "
             f"{record.levelname} "
             f"{record.name} {_safe_message(record)}{suffix}"
         )

@@ -23,6 +23,7 @@ const caseVersion = ref('')
 const semanticVersion = ref('')
 const caseState = reactive({ index: null, loading: false, error: '' })
 const semanticState = reactive({ index: null, loading: false, error: '' })
+const semanticHealth = reactive({ result: null, loading: false, error: '' })
 const operation = reactive({ busy: false, message: '' })
 const ocr = reactive({ metrics: null, error: '' })
 const caseRebuild = reactive({
@@ -89,15 +90,48 @@ async function loadSemanticIndex() {
   }
   semanticState.loading = true
   semanticState.error = ''
+  semanticHealth.result = null
+  semanticHealth.error = ''
   resetOperation()
   try {
     semanticState.index = await governanceApi.fieldSemanticIndex(semanticVersion.value.trim())
+    await loadSemanticHealth(semanticState.index.index_version)
   } catch (error) {
     semanticState.error = error.message
   } finally {
     semanticState.loading = false
   }
 }
+
+async function loadSemanticHealth(version = semanticState.index?.index_version) {
+  if (!version) return
+  semanticHealth.loading = true
+  semanticHealth.result = null
+  semanticHealth.error = ''
+  try {
+    const result = await governanceApi.fieldSemanticIndexHealth(version)
+    if (semanticState.index?.index_version === version) semanticHealth.result = result
+  } catch (error) {
+    if (semanticState.index?.index_version === version) semanticHealth.error = error.message
+  } finally {
+    semanticHealth.loading = false
+  }
+}
+
+const semanticHealthLabel = computed(() => ({
+  manifest_matched: 'Milvus 清单与 PostgreSQL 一致',
+  manifest_mismatch: 'Milvus 清单与 PostgreSQL 不一致',
+  projection_incomplete: '投影尚未完成',
+  index_invalidated: '该索引版本已失效',
+  integrity_verifier_unconfigured: '完整性检查未配置',
+  integrity_check_failed: '健康检查未能完成',
+})[semanticHealth.result?.reason_code] || semanticHealth.error || '尚未检查')
+const semanticHealthBadge = computed(() => {
+  if (semanticHealth.loading) return 'processing'
+  if (semanticHealth.result?.status === 'healthy') return 'passed'
+  if (semanticHealth.result?.status === 'not_ready') return 'waiting'
+  return semanticHealth.result || semanticHealth.error ? 'error' : 'not_reported'
+})
 
 async function projectCaseIndex() {
   operation.busy = true
@@ -124,6 +158,7 @@ async function projectSemanticIndex() {
   try {
     const result = await governanceApi.projectFieldSemanticIndex(semanticState.index.index_version)
     semanticState.index = result.index
+    await loadSemanticHealth(result.index.index_version)
     operation.message = '本批领取 ' + result.claimed + ' 条，成功 ' + result.indexed + ' 条，失败 ' + result.failed + ' 条'
     const notify = result.failed > 0 ? notices.warning : notices.success
     notify('字段索引批次已处理', operation.message)
@@ -157,6 +192,7 @@ async function activateSemanticIndex() {
   semanticState.error = ''
   try {
     semanticState.index = await governanceApi.activateFieldSemanticIndex(semanticState.index.index_version)
+    await loadSemanticHealth(semanticState.index.index_version)
     operation.message = '字段语义索引版本已激活'
     notices.success('字段语义索引已切换', '后端已记录当前激活版本；这不等于实时检查 Milvus 健康状态。')
   } catch (error) {
@@ -208,9 +244,19 @@ async function submitCaseRebuild(reason) {
   }
 }
 
-function openSemanticRebuild() {
+async function openSemanticRebuild() {
   semanticRebuild.index_version ||= semanticVersion.value.trim()
   semanticRebuild.open = true
+  semanticState.error = ''
+  try {
+    const response = await governanceApi.fieldSemantics({ document_type: 'InvoiceExtraction', limit: 1 })
+    const definition = response.definitions?.[0]
+    if (!definition) throw new Error('当前字段目录没有可用的标准字段')
+    semanticRebuild.schema_version = definition.schema_version
+    semanticRebuild.catalog_version = definition.catalog_version
+  } catch (error) {
+    semanticState.error = `未能读取当前字段目录版本：${error.message}`
+  }
 }
 
 async function submitSemanticRebuild() {
@@ -305,7 +351,7 @@ onMounted(loadOcrMetrics)
             <header class="section-head"><div><span>字段语义索引</span><h2>{{ semanticState.index.index_version }}</h2></div><StatusBadge :value="semanticState.index.is_valid ? (semanticState.index.is_active ? 'index_active' : 'ready_to_activate') : 'invalidated'" /></header>
             <div class="index-facts">
               <div><span>PostgreSQL 投影登记</span><strong><StatusBadge :value="semanticCounts.failed ? 'warning' : 'indexed'" /></strong><small>权威状态已读取</small></div>
-              <div><span>Milvus 实时健康</span><strong><StatusBadge value="not_reported" /></strong><small>本接口未提供实时探针</small></div>
+              <div><div class="index-health-title"><span>Milvus 索引完整性</span><button class="icon-btn" title="重新检查 Milvus 索引" :disabled="semanticHealth.loading" @click="loadSemanticHealth()"><RefreshCw :size="14" /></button></div><strong><StatusBadge :value="semanticHealthBadge" /></strong><small>{{ semanticHealthLabel }}<template v-if="semanticHealth.result"> · {{ formatDate(semanticHealth.result.checked_at) }}</template></small></div>
               <div><span>激活门禁</span><strong><StatusBadge :value="semanticState.index.is_active ? 'approved' : 'review_required'" /></strong><small>{{ semanticState.index.is_active ? '当前版本已激活' : '仍需满足投影完整性条件' }}</small></div>
             </div>
             <div class="button-row">

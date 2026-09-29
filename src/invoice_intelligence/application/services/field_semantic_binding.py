@@ -10,6 +10,10 @@ from hashlib import sha256
 from typing import Generic, Literal, TypeVar
 
 from invoice_intelligence.application.errors import HumanCorrectionError
+from invoice_intelligence.application.ports.field_label_matching import (
+    FieldLabelMatchingProvider,
+    FieldLabelOption,
+)
 from invoice_intelligence.application.ports.field_semantics import (
     FieldSemanticDenseEmbeddingProvider,
     FieldSemanticIndexStore,
@@ -36,11 +40,13 @@ from invoice_intelligence.domain.field_semantics import (
     FieldBindingStatus,
     FieldContextAnchor,
     FieldContextObservation,
+    FieldContextRelation,
     FieldSemanticCatalogVersion,
     FieldSemanticDefinition,
     FieldSemanticIndexScope,
     RetrievedFieldSemantic,
     canonical_field_path_template,
+    compact_field_label,
     normalize_field_label,
 )
 from invoice_intelligence.domain.workflow import WorkflowIdentity
@@ -159,9 +165,20 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         query_facts_resolver: CorrectionScopeResolver,
         policy: FieldSemanticBindingPolicy,
         schema_version: str,
+        label_matching_provider: FieldLabelMatchingProvider | None = None,
+        label_matching_mode: Literal["off", "shadow", "apply"] = "off",
+        label_matching_min_score: float = 0.85,
+        label_matching_min_margin: float = 0.15,
     ) -> None:
         if not schema_version.strip() or schema_version != schema_version.strip():
             raise ValueError("Field binding schema_version must be normalized")
+        if label_matching_mode not in {"off", "shadow", "apply"}:
+            raise ValueError("Unsupported field label matching mode")
+        if any(
+            not math.isfinite(value) or not 0.0 <= value <= 1.0
+            for value in (label_matching_min_score, label_matching_min_margin)
+        ):
+            raise ValueError("Field label matching thresholds must be finite scores")
         self._catalog = catalog
         self._projections = projection_repository
         self._index_store = index_store
@@ -172,6 +189,10 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         self._query_facts_resolver = query_facts_resolver
         self._policy = policy
         self._schema_version = schema_version
+        self._label_matching_provider = label_matching_provider
+        self._label_matching_mode = label_matching_mode
+        self._label_matching_min_score = label_matching_min_score
+        self._label_matching_min_margin = label_matching_min_margin
 
     async def bind(self, request: FieldSemanticBindingRequest) -> FieldBindingDecision:
         """Return accepted, review_required, or unresolved with auditable score parts."""
@@ -213,6 +234,19 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         exact_by_path = {
             item.canonical_field_path: item for item in exact_candidates
         }
+        if sum(item.alias_match_score > 0 for item in exact_candidates) > 1:
+            conflict = self._fallback_decision(
+                request, evidence, definitions, exact_by_path, catalog_version,
+                active_index.index_version if active_index else None,
+                "field_binding.compact_label_conflict",
+            )
+            return self._decision(
+                request=request, catalog_version=catalog_version,
+                index_version=active_index.index_version if active_index else None,
+                status=FieldBindingStatus.REVIEW_REQUIRED,
+                candidates=conflict.candidates, selected_path=None,
+                reason_codes=("field_binding.compact_label_conflict",),
+            )
         if active_index is None:
             return self._fallback_decision(
                 request,
@@ -269,7 +303,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             )
             candidate_paths = self._candidate_paths(exact_candidates, retrieved)
             if not candidate_paths:
-                return self._decision(
+                baseline = self._decision(
                     request=request,
                     catalog_version=catalog_version,
                     index_version=active_index.index_version,
@@ -278,17 +312,21 @@ class FieldSemanticBindingService(Generic[SchemaT]):
                     selected_path=None,
                     reason_codes=("field_binding.no_candidate",),
                 )
-            selected_definitions = tuple(
-                self._definition_by_path(definitions, path) for path in candidate_paths
-            )
-            reranked = await self._rerank(query_text, selected_definitions)
-            candidates = self._score_candidates(
-                evidence=evidence,
-                definitions=selected_definitions,
-                exact_by_path=exact_by_path,
-                retrieved_by_path=retrieved_by_path,
-                reranked=reranked,
-            )
+            else:
+                selected_definitions = tuple(
+                    self._definition_by_path(definitions, path) for path in candidate_paths
+                )
+                reranked = await self._rerank(query_text, selected_definitions)
+                candidates = self._score_candidates(
+                    evidence=evidence,
+                    definitions=selected_definitions,
+                    exact_by_path=exact_by_path,
+                    retrieved_by_path=retrieved_by_path,
+                    reranked=reranked,
+                )
+                baseline = self._final_decision(
+                    request, catalog_version, active_index.index_version, candidates,
+                )
         except Exception as exc:
             logger.warning(
                 "Field semantic binding retrieval failed; automatic binding disabled",
@@ -308,15 +346,161 @@ class FieldSemanticBindingService(Generic[SchemaT]):
                 active_index.index_version,
                 "field_binding.retrieval_unavailable",
             )
-        return self._materialize_runtime_decision(
-            request,
-            self._final_decision(
-                request,
-                catalog_version,
-                active_index.index_version,
-                candidates,
-            ),
-        )
+        if (
+            baseline.status is not FieldBindingStatus.ACCEPTED
+            and not exact_by_path
+            and self._label_matching_provider is not None
+            and self._label_matching_mode != "off"
+        ):
+            baseline = await self._model_decision(
+                request=request, evidence=evidence, definitions=definitions,
+                catalog_version=catalog_version, index_version=active_index.index_version,
+                baseline=baseline, query_text=query_text,
+                retrieved_by_path=retrieved_by_path,
+            )
+        return self._materialize_runtime_decision(request, baseline)
+
+    async def _model_decision(
+        self,
+        *,
+        request: FieldSemanticBindingRequest,
+        evidence: FieldBindingEvidence,
+        definitions: tuple[FieldSemanticDefinition, ...],
+        catalog_version: FieldSemanticCatalogVersion,
+        index_version: IndexVersion,
+        baseline: FieldBindingDecision,
+        query_text: str,
+        retrieved_by_path: Mapping[str, RetrievedFieldSemantic],
+    ) -> FieldBindingDecision:
+        provider = self._label_matching_provider
+        if provider is None:
+            return baseline
+        try:
+            context_labels = tuple(dict.fromkeys(
+                anchor.text
+                for definition in definitions
+                for anchor in definition.context_anchors
+                if not anchor.is_negative
+                and any(
+                    normalize_field_label(anchor.text) in normalize_field_label(text)
+                    for text in evidence.nearby_text
+                )
+            ))[:6]
+            suggestion = await provider.suggest(
+                observed_label=evidence.observed_label,
+                page_number=evidence.page_number,
+                bounding_box=evidence.bounding_box,
+                observed_value_type=evidence.observed_value_type,
+                context_labels=context_labels,
+                options=tuple(
+                    FieldLabelOption(
+                        field_path=item.canonical_field_path,
+                        display_name=item.display_name,
+                        description=item.description,
+                        approved_aliases=tuple(alias.alias_text for alias in item.aliases),
+                        negative_aliases=tuple(alias.alias_text for alias in item.negative_aliases),
+                    )
+                    for item in definitions
+                ),
+            )
+            paths = suggestion.candidate_field_paths
+            known = {item.canonical_field_path for item in definitions}
+            if len(paths) > 3 or len(paths) != len(set(paths)) or any(
+                path not in known for path in paths
+            ):
+                raise ValueError("Field label model returned out-of-scope candidates")
+            if suggestion.relation not in {"equivalent", "ambiguous", "unrelated"}:
+                raise ValueError("Field label model returned an invalid relation")
+            if suggestion.relation == "unrelated" or not paths:
+                return baseline
+            candidate_paths = tuple(dict.fromkeys((*paths, *retrieved_by_path)))[:
+                self._policy.candidate_k
+            ]
+            selected = tuple(self._definition_by_path(definitions, path) for path in candidate_paths)
+            reranked = await self._rerank(query_text, selected)
+            model_path = paths[0] if suggestion.relation == "equivalent" and len(paths) == 1 else None
+            candidates = self._score_candidates(
+                evidence=evidence, definitions=selected, exact_by_path={},
+                retrieved_by_path=retrieved_by_path, reranked=reranked,
+                model_path=model_path,
+            )
+            visible = candidates[: self._policy.result_limit]
+            top = visible[0] if visible else None
+            second = visible[1] if len(visible) > 1 else None
+            margin = (
+                top.combined_match_score - second.combined_match_score
+                if top is not None and second is not None
+                else top.combined_match_score if top is not None else 0.0
+            )
+            blockers: list[str] = []
+            if model_path is None:
+                blockers.append("field_binding.model_ambiguous")
+            if top is None or top.canonical_field_path != model_path:
+                blockers.append("field_binding.model_candidate_not_top")
+            if model_path is not None and next(iter(retrieved_by_path), None) != model_path:
+                blockers.append("field_binding.model_retrieval_disagrees")
+            if model_path is not None and (not reranked or reranked[0][0] != model_path):
+                blockers.append("field_binding.model_rerank_disagrees")
+            if evidence.bounding_box is None or not evidence.nearby_text:
+                blockers.append("field_binding.current_position_or_value_missing")
+            if not any(
+                item.relation in {
+                    FieldContextRelation.SAME_LINE,
+                    FieldContextRelation.FOLLOWING,
+                }
+                and item.distance is not None
+                for item in evidence.context_observations
+            ):
+                blockers.append("field_binding.current_context_missing")
+            if top is not None:
+                blockers.extend(top.rule_failures)
+                if top.combined_match_score < self._label_matching_min_score:
+                    blockers.append("field_binding.model_score_below_acceptance")
+            if margin < self._label_matching_min_margin:
+                blockers.append("field_binding.model_margin_below_acceptance")
+            policy_version = (
+                f"{self._policy.version}:{suggestion.model_version}:"
+                f"{suggestion.prompt_version}"
+            )
+            proposed = self._decision(
+                request=request, catalog_version=catalog_version,
+                index_version=index_version,
+                status=(FieldBindingStatus.ACCEPTED if not blockers
+                        else FieldBindingStatus.REVIEW_REQUIRED),
+                candidates=visible, selected_path=model_path if not blockers else None,
+                reason_codes=(
+                    ("field_binding.model_guarded_match",)
+                    if not blockers else tuple(dict.fromkeys(blockers))
+                ),
+                policy_version=policy_version,
+            )
+            if self._label_matching_mode == "shadow":
+                logger.info(
+                    "field_label_matching_shadow",
+                    extra={
+                        "tenant_id": request.tenant_id,
+                        "evidence_id": evidence.evidence_id,
+                        "baseline_status": baseline.status.value,
+                        "proposed_status": proposed.status.value,
+                        "candidate_field_path": model_path,
+                        "policy_version": policy_version,
+                        "match_score": proposed.top1_score,
+                        "score_margin": proposed.score_margin,
+                        "blocker_codes": proposed.reason_codes,
+                    },
+                )
+                return baseline
+            return proposed
+        except Exception as exc:
+            logger.warning(
+                "field_label_matching_unavailable",
+                extra={
+                    "tenant_id": request.tenant_id,
+                    "evidence_id": evidence.evidence_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return baseline
 
     async def confirm_reviewed_binding(
         self,
@@ -337,17 +521,28 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             raise HumanCorrectionError("Field binding review references different evidence")
         if summary is None:
             raise HumanCorrectionError("Field binding evidence has no reviewable decision")
-        if summary.status is FieldBindingStatus.ACCEPTED:
-            raise HumanCorrectionError("Accepted field bindings cannot be reviewed again")
-        if (
-            summary.status is FieldBindingStatus.REVIEW_REQUIRED
-            and review.selected_canonical_field_path not in evidence.candidate_field_paths
-        ):
-            raise HumanCorrectionError(
-                "Selected field path is not one of the review candidates"
-            )
+        if summary.status in (FieldBindingStatus.ACCEPTED, FieldBindingStatus.IGNORED):
+            raise HumanCorrectionError("Resolved field bindings cannot be reviewed again")
         if summary.schema_version != self._schema_version:
             raise HumanCorrectionError("Field binding review uses an inactive Schema version")
+        if review.action == "ignore":
+            decision_id = sha256(
+                f"human-field-binding-ignored\0{identity.run_id}\0{evidence.evidence_id}\0{reviewer_id}".encode("utf-8")
+            ).hexdigest()
+            return replace(
+                evidence,
+                binding_decision=replace(
+                    summary,
+                    decision_id=decision_id,
+                    status=FieldBindingStatus.IGNORED,
+                    selected_canonical_field_path=None,
+                    reason_codes=("field_binding.human_ignored",),
+                    authority=FieldBindingDecisionAuthority.HUMAN_REVIEWER,
+                    requires_review=False,
+                ),
+            )
+        if review.selected_canonical_field_path is None:
+            raise HumanCorrectionError("Mapped label requires a standard field path")
         definition_path = canonical_field_path_template(
             review.selected_canonical_field_path
         )
@@ -497,6 +692,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         exact_by_path: Mapping[str, FieldBindingCandidate],
         retrieved_by_path: Mapping[str, RetrievedFieldSemantic],
         reranked: tuple[tuple[str, float], ...],
+        model_path: str | None = None,
     ) -> tuple[FieldBindingCandidate, ...]:
         rerank_scores = dict(reranked)
         rerank_ranks = {
@@ -554,7 +750,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             elif raw_rerank < self._policy.min_rerank_score:
                 failures.append("field_binding.rerank_score_below_threshold")
             component_scores = (
-                exact_score,
+                1.0 if field_path == model_path else exact_score,
                 retrieval_ranks.get(field_path, 0.0),
                 rerank_ranks.get(field_path, 0.0),
                 context.context_score,
@@ -763,6 +959,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             status=status,
             candidates=candidates,
             selected_path=selected_path,
+            policy_version=decision.policy_version,
             reason_codes=(
                 ("field_binding.detail_instance_ambiguous",)
                 if ambiguous_instance
@@ -1036,7 +1233,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         normalized_label: str,
     ) -> bool:
         return any(
-            normalize_field_label(alias.alias_text) == normalized_label
+            compact_field_label(alias.alias_text) == compact_field_label(normalized_label)
             for alias in definition.negative_aliases
         )
 
@@ -1234,6 +1431,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
         candidates: tuple[FieldBindingCandidate, ...],
         selected_path: str | None,
         reason_codes: tuple[str, ...],
+        policy_version: str | None = None,
     ) -> FieldBindingDecision:
         top1 = candidates[0].combined_match_score if candidates else None
         top2 = candidates[1].combined_match_score if len(candidates) > 1 else None
@@ -1245,7 +1443,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             "evidence_id": request.evidence.evidence_id,
             "catalog_version": catalog_version.value,
             "index_version": index_version.value if index_version is not None else None,
-            "policy_version": self._policy.version,
+            "policy_version": policy_version or self._policy.version,
         }
         decision_id = sha256(
             json.dumps(
@@ -1266,7 +1464,7 @@ class FieldSemanticBindingService(Generic[SchemaT]):
             candidates=candidates,
             catalog_version=catalog_version,
             index_version=index_version,
-            policy_version=self._policy.version,
+            policy_version=policy_version or self._policy.version,
             authority=FieldBindingDecisionAuthority.DETERMINISTIC_POLICY,
             decided_by=f"field-semantic-binding:{self._policy.version}",
             reason_codes=reason_codes,

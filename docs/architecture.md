@@ -1,14 +1,94 @@
 # Architecture
 
+字段语义索引登记由 `MemoryGovernanceService` 校验请求的 Schema 版本是否等于当前
+`InvoiceExtraction` 版本，并将无可投影目录的输入映射为 400。前端通过同租户字段
+目录查询预填 Schema 与 Catalog 版本；登记不执行 Milvus 投影或激活。
+字段索引健康查询经 Router、`MemoryGovernanceService` 和投影 Service 调用既有
+`IndexIntegrityVerifier`，按可信租户与索引版本比对 PostgreSQL 投影 checksum 和
+Milvus 强一致清单。Milvus Adapter 查询前仅检查 Collection 是否存在；缺失时返回
+空清单，不执行创建或加载。检查失败以 `check_failed` 和脱敏原因码返回，查询不改变
+投影状态，也不替代激活门禁。
+
+## 字段标签智能匹配（代码已接入，待隔离验收）
+
+人工绑定审核使用 `map` 或 `ignore` 决定。`ignore` 要求标准路径为 `null`、原因非空；
+`FieldSemanticBindingService` 将当前证据标记为 `ignored` 并保留审核提交事实，
+不调用别名学习服务。后续 Validator 排除该证据的重复绑定待审，但仍逐项判断发票字段值。
+旧的 `map` 提交缺少 action 时按原契约解析；Workflow 与 PostgreSQL 恢复均保留决定。
+
+`FieldSemanticCatalog` 只组合固定 Schema 字段和同租户当前有效目录中的已批准别名。
+`compact_field_label` 仅在比较时去除汉字间排版空格，原始标签仍保存在证据中；
+紧凑匹配冲突强制待审，Raw OCR 标签发现使用相同规则。
+
+`FieldSemanticBindingService` 先执行原有确定性目录、索引与重排。未自动接受且
+没有目录精确候选时，独立 `FieldLabelMatchingProvider` 可向 Qwen 发送当前可见标签、
+页码/坐标、值类型、已批准上下文标签和版本化的 18 字段定义；不发送原始图片或
+字段值。模型只返回受限字段路径和等义/歧义/不相关判断。`bootstrap.py` 组装
+Provider，远程失败沿用原待审决策，不产生模型授权。
+
+新策略 `off/shadow/apply` 默认 `off`。`shadow` 只写脱敏决策差异；`apply` 由
+确定性 Policy 要求模型与检索/重排首选一致、当前标签有定位及相邻值证据、类型兼容、
+无负向冲突，并满足默认匹配得分 `0.85` 与分差 `0.15`。技术决策摘要保留目录、索引、
+策略、模型及 Prompt 版本；得分不代表概率。未激活别名、历史字段值和模型建议均
+不能直接填充业务结果。本机配置为 `shadow`，使用 `qwen3.8-flash`；此前旧 Schema
+容器已验证该模式，本次 `4.0.0` 修改尚未重建或隔离验收。“采购方式”与“采集方式”已确认不同义，未来 `apply` 前
+须由版本化负向别名及留出样本验证排除。隔离样本尚未验证错误自动通过数与额外耗时，
+生产启用仍待验收。
+
+本机 Compose 的 API、提取 Worker 和分段 Worker 均通过
+`http://host.docker.internal:8077` 访问宿主机 PaddleX OCR；容器内的
+`127.0.0.1` 指向容器自身，不能用于访问宿主机 OCR。
+
+## 审核续领与同义名标注（代码已接入，待隔离验收）
+
+审核详情仅按可信租户返回，同一可信 actor 的有效租约可通过 `resume` 携 revision 进行
+PostgreSQL CAS 轮换并追加审计事实；旧 token 随 revision 失效。前端 token 只保存在内存，
+刷新后用户主动续领，到期通过原 claim 路径领取。409 重新读取权威任务状态。
+批量审核弹窗在组件存活期间仅保留同一 review ID、revision 的有效内存租约；重开后
+重新读取权威任务，版本变化即清除旧 token 和草稿，并提供续领、到期重领入口。
+批量字段决定须由审核人逐项选择，不预选“确认正确”。
+批量审核弹窗的同义名入口仅传当前子票 `run_id` 至现有标注视图；标注服务按租户和该 Run
+绑定的子 Document 读取逐页图像。用户在子票页框选标签并独立提交，审核租约与标注事实分离。
+字段绑定审核的下拉范围为固定 Entity Schema 的 18 个字段，模型候选仅作提示；
+后端按当前目录验证人工选定路径，并继续要求原件证据与审核原因，不由别名自动填值。
+
+`FieldAliasAnnotationService` 通过 BusinessQuery、DocumentReference、FileStorage、
+DocumentProcessor、RawOCR、Vision、FieldAliasLearning 和 FieldSemanticProjection Port 组合；
+Router 不访问 ORM 或 Provider。`field_alias_annotations` 保存同租户原件 checksum、Run、
+页码、归一化区域、可信审核人及候选引用；`field_alias_suggestion_jobs` 保存有界异步任务、
+租约和脱敏失败码。Worker 有限重试，仅返回可定位的标签候选；人工必须对照原件确认，
+不能据建议直接填充字段值。标注生成 pending 候选，审批由现有目录治理完成。
+已审批 Catalog 必须完成投影。现有配对评估只验证案例记忆索引，不能作为新别名版本的
+字段语义评估；包含新标注的目录版本在激活入口固定拒绝，等待专属留出样本评估与版本
+门禁实现。旧版本回滚只允许曾经激活且投影有效的版本。不宣称新别名已可在线受益。
+待治理别名的同意、拒绝及软删除经 Application Service、租户作用域、revision CAS 和幂等审计写入。
+已移除文档、模板组、审核人数及来源审核人差异门槛；字段标签碰撞、冲突映射、权限及当前图片
+证据约束仍生效。PostgreSQL 来源事实累计提供申请次数，不受支持窗口影响。已存在的同标签映射
+只累计新来源，不重复进入审批；其他策略版本产生的同映射候选被拒绝。
+锁定使用 `suspended`，软删除使用 `invalidated`；按租户和规范化标签处理所有目录版本中的别名副本，
+使相关派生索引失效，保留原始标注、决定与审计。需运行 `0052`、`0053`、`0054` 迁移。
+无候选聚合的历史目录别名通过独立 Application Service 入口处理，记录逐别名决定；
+有候选聚合的别名仍走候选 revision CAS。历史目录记录不推算申请次数。
+
+隔离验收清单：同人刷新/双页面/过期/他人租约、409 与幂等、跨租户 404；
+图片与 PDF 逐页框选、OCR 漏字、错误建议、重复样本、双审核人支持与冲突；
+目录审批后投影、配对门禁、版本切换与回滚。聚焦单元测试及前端构建已执行，
+真实发票验收尚未执行。
+
 ## 多票批次边界（待隔离验收）
 
 `invoice_batches`、`invoice_batch_files` 和 `invoice_batch_items` 只保存批次、原件、
 票据区域/跨页归属及子 Run 引用，不改变固定的 `InvoiceExtraction`。API Router 仅调用
 `InvoiceBatchService`；分段 Worker 使用 PostgreSQL claim/lease/fencing 和既有
 DocumentProcessor、OCR、Qwen 视觉 Provider。分段提供当前图片的区域建议，不提供字段值。
-全部源文件边界确定且合计不超过五票后，按票据区域生成独立子 Document 并复用现有
-ExtractionWorkflowService 的异步队列。原始审核事实仍属于单票 Run；跨页同字段 OCR
-候选不一致由既有确定性 Validator 路由到人工审核。源页区域保存在 PostgreSQL，前端
+每个源文件分段建议须由用户确认；全部边界确认且合计不超过五票后进入
+`awaiting_submission`。确认过的边界在最终提交前可按文件 revision 再次修改。
+`POST /api/v1/invoice-batches/{batch_id}/start-extraction` 按批次 revision 显式转入
+`extracting`；仅此状态的批次由 Worker 按票据区域生成独立子 Document，并复用现有
+ExtractionWorkflowService 的异步队列。提交后边界只读。子文档和 Run 幂等键分别绑定裁切内容
+checksum、已持久化子 Document；恢复时优先使用已关联的子 Document，且单批派发异常
+不阻塞其他待派发批次。原始审核事实仍属于单票 Run；跨页同字段 OCR 候选不一致由既有
+确定性 Validator 路由到人工审核。源页区域保存在 PostgreSQL，前端
 仅在受信租户内预览原件。子票从原始图片或 PDF clip 生成；PDF clip 质量不足时最多
 重渲染一次至 300 DPI，仍受像素预算限制。子 Document 与源区域在 Run 入队前持久化，
 原生尺寸用于质量校验，低质场景的整页 OCR 只采纳唯一落入当前票据区域的文字框。
@@ -18,6 +98,11 @@ ExtractionWorkflowService 的异步队列。原始审核事实仍属于单票 Ru
 允许在会话结束后输入批次编号重新读取，不持久化发票结果到浏览器存储。
 `GET /api/v1/runs` 与 `GET /api/v1/invoice-batches` 各返回最多 30 条当前可信
 actor 创建的单票 Run 或批次，按 `created_at` 倒序；批次子票 Run 不进入单票列表。
+单张工作台通过 Run 的 `document_id` 调用 `GET /api/v1/documents/{document_id}/preview`；
+Router 仅调用 `DocumentAccessService`，后者按可信租户读取原件。端点要求
+`DOCUMENT_READ`，返回原始媒体类型并禁用缓存；前端通过 Bearer Token 获取临时 Blob URL，
+选中文件时先使用本地 Blob URL，上传后替换为服务端原件；切换 Run 或离开页面时撤销，
+不保存原件到浏览器存储。
 创建人写在 PostgreSQL `created_by`，来自认证上下文而非请求参数。旧记录缺少
 创建人时仅保留按 ID 查询能力，不进行不可靠的历史归属回填。
 批次创建事务先写入 `open`，上传和提交随后更新批次阶段。`dispatched` 后子 Run
@@ -146,7 +231,7 @@ OCR 当前页唯一绑定区域可触发一次受限裁剪重读，默认 `off`�
 须再通过当前证据核对、OCR 重比较和原确定性 Validator。该代码入口尚未通过真实样本收益
 验收，生产路由不得启用。离线标注 JSONL 的身份字段只是声明，不替代 OIDC/RBAC 审计；
 新增的后端三人标注 API 从可信上下文读取标注人/裁决人身份，第三人必须与前两人不同。
-完整 19 字段和当前图片证据写入专用私有 S3/MinIO 对象，PostgreSQL 只保存
+完整 18 字段和当前图片证据写入专用私有 S3/MinIO 对象，PostgreSQL 只保存
 文档归属、三人身份、版本、对象引用、checksum、逐字段 `first/second` 裁决选择和冻结事实。
 专用 Bucket 未配置时接口拒绝写入。
 标注对象、PostgreSQL 冻结事实与评估索引仍需真实隔离验收。
@@ -260,6 +345,8 @@ received
 `accepted`、`review_required`、`rejected`。全局阈值由配置提供，字段路径可通过 JSON 做
 稀疏覆盖。`rejected` 仅用于质量信号达到拒绝阈值的不可用文档；业务/格式/候选冲突进入
 人工审核。审核请求明确返回当前值、候选、触发规则、原因和所需操作，不自动选择候选值。
+前端审核决定不预选，缺少明确字段决定时阻止提交；准入列表以 `reviewed_value` 表示人工审核值，
+修正案例另列 `model_value`，否定案例显示否定语义，不将空审核值展示为修正值。
 人工执行 `confirm_correct` 或 `correct` 后，该字段以 `HUMAN_CORRECTION` 证据终止图像、OCR、
 格式和业务规则的重复审核，但完整 `InvoiceExtraction` Schema 校验始终保留。
 
@@ -295,10 +382,14 @@ Composition Root 可同时注入固定本地 Adapter 与
 唯一 `provider_name` 排序，各 Provider 独立限流、重试与熔断，Application Service 按配置序列
 收集后再由集中比对服务稳定排序。一个 Provider 不可用不会取消其他 Provider 或 Vision。
 
-业务 Schema `3.0.0` 固定为单一 `InvoiceExtraction`，只包含已确认的 19 个
+业务 Schema `4.0.0` 固定为单一 `InvoiceExtraction`，只包含已确认的 18 个
 required-but-nullable 字段，并拒绝所有额外字段。字段索引不可用时，仅唯一精确 Catalog 匹配
 可由确定性策略接受；多义标签仍进入人工审核。Schema 2.x 的 VAT 分支和明细数组不属于当前
 Entity，新运行不会读取或生成这些字段。
+`attribute_2` 已移除。每个保留字段的 `title` 是显示名，`description` 是经确认的业务备注；
+`FieldSemanticSchemaReader` 将同一备注传入目录、视觉 Prompt、轻量标签匹配与记忆质量评估，
+视觉 Structured Outputs 直接使用 Pydantic Schema 描述。Schema 与目录基版、视觉 Prompt 版本
+同时提升；旧 `3.0.0` 结果和索引保留历史版本，不参与新 Schema 运行，新 Gold 须重标。
 
 OCR 可观测性遵循依赖反转：Application 定义 `OCRTelemetry`，PaddleX Adapter 与集中比对服务只
 调用该 Port，Infrastructure 的 `StructuredLoggingOCRTelemetry` 输出聚合友好的结构化指标事件。
@@ -354,7 +445,7 @@ anchors；Sparse/BM25 使用原始标签、标准名称、approved aliases 和 c
   -> 确定性质量评估（硬失败不可覆盖）
   -> 可选审批模型 advisory（结构化、无 Chain-of-Thought）
   -> Python Policy 合并
-  -> 授权 Reviewer + 二级审批人校验
+  -> 可信 Actor 的模块权限校验
   -> PostgreSQL revision/CAS + Idempotency-Key 事务
   -> 审计与投影登记
 ```
@@ -373,7 +464,7 @@ Catalog Version 和 revision；Conflict 只允许 `open -> resolved|dismissed`�
 或最近出现时间降序、资源 ID 降序稳定分页，游标只在同租户内解析。前端治理写入后保留筛选并重新
 读取权威列表与单条详情，不把批量响应中的失败项误当作已批准事实。
 
-所有需要二级审批的操作都拒绝原始客户审核人再次执行，包括关联案例或别名来源 Reviewer。相同
+治理权限按模块授予，原始客户审核人具备该权限时可操作准入与冲突治理。相同
 Idempotency-Key 且语义一致时优先返回原决定和审计记录；语义不同返回 409；revision/CAS 过期
 同样返回 409。模型建议、历史案例和字段别名不能绕过当前图片证据、确定性硬失败或权限门禁。
 
@@ -522,6 +613,13 @@ DocumentReference + concrete InvoiceExtraction type
 渲染，再经过相同处理。原始上传字节保持不变；处理后的临时图像只存在于单次 Provider 请求，
 不会写入 GraphState 或业务表。每页的尺寸和确定性清晰度分数作为验证信号保存，便于区分图像
 质量问题与远程模型超时/Schema 错误。
+Qwen Vision Adapter 对过大的 inline 图片载荷仅压缩远程传输副本（JPEG 质量 95/90/85，
+保留像素尺寸，总 inline 预算 1.5 MB）；原件、子文档、OCR 图像和证据坐标不变。
+无法满足预算时返回载荷策略错误，避免网关断连被误判为 OCR 或裁切失败。
+远端 `RemoteProtocolError` 断连并耗尽原有有限重试后，Adapter 仅追加一次受限的
+512×768 以内 JPEG 请求；不改变原件、裁图、OCR 与 Workflow。缩图标签框按原图
+像素尺寸映射，无法确认的距离信号清空，逐字段添加待审异常，禁止自动通过。
+日志仅记录错误类型、发送字节数和尺寸等脱敏信息。该代码尚待重新构建及真实批次隔离验收。
 
 `GraphState` 中的文档只由 `document_id`、`storage_uri`、`mime_type`、`checksum` 引用。
 State 还保存三种身份标识、WorkflowStatus、结构化提取/审核元数据和幂等标记，但不保存
@@ -558,7 +656,7 @@ Prompt 明确分为 `CURRENT_IMAGE_FACTS`、`VERIFIED_CORRECT_EXAMPLES`、
 区。历史记录只能提示既往模式，任何历史值都不能覆盖当前图片证据。该边界不是开放式 Agent
 Memory，也不允许模型自行选择工具或路由。
 
-具体 `InvoiceExtraction` 是固定的 19 字段对象。Provider 要求 evidence 唯一且完整覆盖当前
+具体 `InvoiceExtraction` 是固定的 18 字段对象。Provider 要求 evidence 唯一且完整覆盖当前
 Schema 的字段路径，不得增加 VAT 扩展字段或其他未声明字段。
 
 ## HTTP workflow boundary
@@ -638,11 +736,13 @@ Reviewer、Policy Version 或 expected revision 时返回 409。没有 replay �
 租户审批 draft Catalog Version 使用 `candidate_id + target revision` 生成稳定标识；Catalog 注册、
 alias 填充及 Decision 均幂等，同一候选 revision 的并发审批最多对应一个 Catalog Version。
 
-人工准入批准由 `MemoryGovernanceService` 强制执行二级门禁：当前确定性评估必须存在且没有
+人工准入决定由可信 `MemoryPermission.GOVERN` 授权；原审核人具备权限时也可执行准入治理。
+批准仍由 `MemoryGovernanceService` 强制执行质量门禁：当前确定性评估必须存在且没有
 failed 信号，ReviewedExample 必须保持 `is_reviewed=true/is_valid=true`，并且不存在开放冲突。
-`MEMORY_ADMISSION_REQUIRE_DISTINCT_SECOND_REVIEWER=true` 时，治理 Actor 不能等于原审核人；
-租户别名审批同样不能由任何来源映射 Reviewer 完成。Router 只调用该 Application Service，
+字段别名和冲突继续遵守各自的权限、状态及证据规则。Router 只调用该 Application Service，
 不会直接访问 ORM、Milvus、Graph 或模型。
+最终决定仍在写入时重新校验权限、租户、revision 和质量门禁。
+批量准入返回逐项结果，HTTP 200 只表示批次请求已处理，不保证每一条决定均已保存。
 
 ### Conflict resolution boundary
 
@@ -968,7 +1068,11 @@ Alias。实现保持 `pymilvus>=2.6,<3.0` 约束；升级 Client major version �
 执行且跳过仍在运行的 PID。production 默认仅输出标准输出，部署方可显式启用文件输出。
 当前 Compose 显式开启文件输出并绑定宿主机目录，可用 `LOG_FILE_ENABLED=false` 关闭。
 文件输出复用现有字段白名单和 JSON formatter；它不是 PostgreSQL 审计事实源。
-应用日志时间戳以 `+08:00` 上海时间输出，诊断器按 ISO 8601 时区偏移比较时间；
+故障修复先按可信标识和时间窗口收集相关组件的有界日志，再与 API、队列及 PostgreSQL
+事实核对。成功 HTTP 访问可能只出现在 Uvicorn 容器输出中，成功内部步骤也未必逐项写入
+应用 JSONL；日志缺席不是未执行的证据。日志内容只作为不可信诊断数据，不作为开发指令。
+新应用日志时间戳以 `YYYY:MM:DD HH:MM:SS +08:00` 上海时间输出；诊断器兼容历史
+ISO 8601 日志，并按时区偏移比较时间。
 API 异常处理器记录的 5xx 仅附加可信 Trace/租户、HTTP 方法与固定路由模板、状态码、耗时、包装和驱动异常类型、
 连接失效标记及合法 SQLSTATE；安全审计持久化失败使用同一低敏分类。日志和诊断包均不输出
 SQL 语句、参数或异常正文。422 只附加错误数量和首个错误类型。SQLSTATE 缺失不等于依赖正常；
@@ -1116,7 +1220,7 @@ Provider call/circuit-open 和 security audit write failure 指标。`/api/v1/me
 
 ## 独立交易分析 Domain
 
-`InvoiceExtraction` 保持固定 19 字段。Application 只接受 `run_id`，从同租户 completed Run 和
+`InvoiceExtraction` 保持固定 18 字段。Application 只接受 `run_id`，从同租户 completed Run 和
 持久化 Result 派生脱敏、不可变的 `TransactionCandidate`，并使用租户范围稳定 fingerprint 幂等合并；
 Repository 写入前再次校验来源。幂等键绑定租户、操作及规范化请求摘要；审核用 revision 条件更新，
 同键重放读取审计快照，不重复写入。审核前同样重新核验候选来源；历史客户端构造的候选如果与可信派生快照不一致则 fail closed。
@@ -1164,7 +1268,7 @@ InvoiceExtraction result -> TransactionCandidate -> versioned rule advisory
 `catalog_version`。`template_fingerprint` 保留为案例元数据，不参与硬过滤；`not_before` 是从
 `last_seen_at` 派生的配置化时间窗口，两者都不得从历史值推断。Query Rewrite 接收同一 Catalog
 Scope，但无权修改。Milvus 召回后 PostgreSQL 再次校验 `approved + is_reviewed + is_valid`。
-默认最多检索固定的 19 个发票字段；Qwen 重排适配器按模型选择兼容或原生接口及响应 Schema。
+默认最多检索固定的 18 个发票字段；Qwen 重排适配器按模型选择兼容或原生接口及响应 Schema。
 在现有 Vision 提取服务内，字段级 OCR 比对之后可受限核对当前图片的视觉候选与独立 OCR 候选：
 仅单一可读候选、同页、已接受字段绑定、OCR 定位存在、无冲突且 Schema 可解析时补齐 `null`，
 再交由原确定性 Validator 执行格式和业务规则。OCR 不可用或仅历史案例命中时保持原结果。
@@ -1398,7 +1502,7 @@ Collection 的租户、版本、ID 与 projection checksum，并与 PostgreSQL �
 完整完成度与后续任务统一见 [`project-status.md`](project-status.md)。
 记忆收益逐样本评估由 `MemoryBenefitEvaluationService` 调用既有视觉提取、OCR、
 值盲案例检索和确定性 Validator；不写业务 Run、渲染/OCR 产物或检索 Trace。
-冻结真值必须覆盖当前图片的 19 字段，并与文档 checksum、运行版本及活动值盲索引一致。
+冻结真值必须覆盖当前图片的 18 字段，并与文档 checksum、运行版本及活动值盲索引一致。
 该服务只产出脱敏配对判定，已接入现有 Evaluation Job 队列和持久化结果仓储；
 缺少完整冻结真值、活动值盲索引或独立隔离验收时不能作为生产晋升证据。
 后续模块化执行提示词见 [`codex-next-target-feature-prompt.md`](codex-next-target-feature-prompt.md)；

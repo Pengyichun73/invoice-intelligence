@@ -4,9 +4,14 @@ import base64
 import json
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
+from io import BytesIO
 from typing import Any, TypeVar
 from uuid import uuid4
 
+from httpx import RemoteProtocolError
+from openai import APIConnectionError
+from PIL import Image
 from pydantic import BaseModel, ValidationError
 
 from invoice_intelligence.application.errors import (
@@ -15,7 +20,11 @@ from invoice_intelligence.application.errors import (
 )
 from invoice_intelligence.application.ports.prompt_registry import VisionPromptRegistry
 from invoice_intelligence.domain.document import VisionImage
-from invoice_intelligence.domain.extraction import ExtractionResult, VisionPromptContext
+from invoice_intelligence.domain.extraction import (
+    ExtractionAnomaly,
+    ExtractionResult,
+    VisionPromptContext,
+)
 from invoice_intelligence.infrastructure.qwen.client import (
     QwenRemoteAccessError,
     QwenRemoteClient,
@@ -42,6 +51,8 @@ from invoice_intelligence.infrastructure.vision.structured import (
 InvoiceT = TypeVar("InvoiceT")
 _LOGGER = logging.getLogger(__name__)
 _MAX_SCHEMA_DIAGNOSTICS = 20
+_MAX_VISION_INLINE_BYTES = 1_500_000
+_RECOVERY_IMAGE_SIZE = (512, 768)
 
 
 class _StructuredResponseError(Exception):
@@ -63,7 +74,7 @@ class QwenVisionExtractionProvider:
         payload_guard: QwenPayloadGuard,
         model: str,
         schema_max_retries: int,
-        prompt_version: str = "invoice-vision-extraction-v2",
+        prompt_version: str = "invoice-vision-extraction-v4-field-notes",
         prompt_registry: VisionPromptRegistry | None = None,
     ) -> None:
         if not model.strip():
@@ -89,6 +100,8 @@ class QwenVisionExtractionProvider:
         trace_id = uuid4().hex
         try:
             self._payload_guard.validate_vision_images(images)
+            remote_images = self._prepare_remote_images(images)
+            self._payload_guard.validate_vision_images(remote_images)
         except QwenPayloadPolicyError as exc:
             raise VisionProviderConfigurationError(
                 str(exc),
@@ -113,19 +126,7 @@ class QwenVisionExtractionProvider:
                 ),
             }
         ]
-        for image in images:
-            encoded = base64.b64encode(image.content).decode("ascii")
-            user_content.extend(
-                (
-                    {"type": "text", "text": f"Document page {image.page_number}"},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{image.mime_type};base64,{encoded}",
-                        },
-                    },
-                )
-            )
+        user_content.extend(self._image_prompt_parts(remote_images))
 
         user_content.append(
             {
@@ -157,6 +158,7 @@ class QwenVisionExtractionProvider:
             )
         max_attempts = self._schema_max_retries + 1
         last_error: _StructuredResponseError | None = None
+        recovery_used = False
         for attempt in range(1, max_attempts + 1):
             attempt_content = list(user_content)
             if last_error is not None:
@@ -170,16 +172,54 @@ class QwenVisionExtractionProvider:
                     }
                 )
             try:
-                completion = await self._client.create_chat(
-                    operation="vision_extraction",
-                    model=self._model,
-                    messages=(
-                        {"role": "system", "content": prompt_set.system},
-                        {"role": "user", "content": attempt_content},
-                    ),
-                    response_format=response_format,
-                    trace_id=trace_id,
-                )
+                async def request(content: list[dict[str, Any]]) -> Any:
+                    return await self._client.create_chat(
+                        operation="vision_extraction",
+                        model=self._model,
+                        messages=(
+                            {"role": "system", "content": prompt_set.system},
+                            {"role": "user", "content": content},
+                        ),
+                        response_format=response_format,
+                        trace_id=trace_id,
+                    )
+
+                try:
+                    completion = await request(attempt_content)
+                except QwenRemoteUnavailableError as exc:
+                    if recovery_used or not self._is_protocol_disconnect(exc):
+                        raise
+                    try:
+                        reduced = self._prepare_recovery_images(images)
+                        if all(
+                            reduced_image.width == image.width
+                            and reduced_image.height == image.height
+                            for reduced_image, image in zip(reduced, images, strict=True)
+                        ):
+                            raise exc
+                        self._payload_guard.validate_vision_images(reduced)
+                    except QwenPayloadPolicyError as policy_error:
+                        raise VisionProviderConfigurationError(
+                            str(policy_error),
+                            reason_code="vision.qwen.payload_policy",
+                            trace_id=trace_id,
+                        ) from policy_error
+                    recovery_used = True
+                    _LOGGER.warning("qwen_vision_recovery_requested", extra={
+                        "trace_id": trace_id,
+                        "document_id": document_id,
+                        "cause_type": "RemoteProtocolError",
+                        "original_image_bytes": sum(len(image.content) for image in images),
+                        "remote_image_bytes": sum(len(image.content) for image in reduced),
+                        "remote_max_width": max(image.width for image in reduced),
+                        "remote_max_height": max(image.height for image in reduced),
+                    })
+                    image_end = 1 + 2 * len(remote_images)
+                    replacement = self._image_prompt_parts(reduced)
+                    user_content[1:image_end] = replacement
+                    attempt_content[1:image_end] = replacement
+                    remote_images = reduced
+                    completion = await request(attempt_content)
             except QwenRemoteError as exc:
                 reason_code = self._remote_reason_code(exc)
                 _LOGGER.warning(
@@ -200,12 +240,15 @@ class QwenVisionExtractionProvider:
                     trace_id=trace_id,
                 ) from exc
             try:
-                return self._parse_completion(
+                result = self._parse_completion(
                     completion,
                     response_model,
-                    images,
+                    remote_images,
                     document_id,
                 )
+                if recovery_used:
+                    return self._restore_recovery_evidence(result, images, remote_images)
+                return result
             except _StructuredResponseError as exc:
                 last_error = exc
                 exhausted = attempt >= max_attempts
@@ -232,6 +275,137 @@ class QwenVisionExtractionProvider:
             "Qwen structured output exhausted the Schema retry budget",
             reason_code="vision.qwen.schema_retry_exhausted",
             trace_id=trace_id,
+        )
+
+    @staticmethod
+    def _prepare_remote_images(images: Sequence[VisionImage]) -> tuple[VisionImage, ...]:
+        def inline_size(items: Sequence[VisionImage]) -> int:
+            return sum(
+                len(f"data:{image.mime_type};base64,")
+                + 4 * ((len(image.content) + 2) // 3)
+                for image in items
+            )
+
+        original = tuple(images)
+        if inline_size(original) <= _MAX_VISION_INLINE_BYTES:
+            return original
+        try:
+            sources = []
+            for image in original:
+                with Image.open(BytesIO(image.content)) as source:
+                    sources.append(source.convert("RGB"))
+            for quality in (95, 90, 85):
+                encoded = []
+                for image, source in zip(original, sources, strict=True):
+                    output = BytesIO()
+                    source.save(output, format="JPEG", quality=quality,
+                                subsampling=0, optimize=True)
+                    encoded.append(VisionImage(
+                        content=output.getvalue(), mime_type="image/jpeg",
+                        page_number=image.page_number, width=image.width,
+                        height=image.height,
+                    ))
+                if inline_size(encoded) <= _MAX_VISION_INLINE_BYTES:
+                    return tuple(encoded)
+        except (OSError, ValueError) as exc:
+            raise QwenPayloadPolicyError("Qwen vision image cannot be encoded") from exc
+        raise QwenPayloadPolicyError("Qwen vision payload exceeds the gateway size budget")
+
+    @staticmethod
+    def _image_prompt_parts(images: Sequence[VisionImage]) -> list[dict[str, Any]]:
+        parts: list[dict[str, Any]] = []
+        for image in images:
+            encoded = base64.b64encode(image.content).decode("ascii")
+            parts.extend((
+                {"type": "text", "text": f"Document page {image.page_number}"},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{image.mime_type};base64,{encoded}",
+                }},
+            ))
+        return parts
+
+    @staticmethod
+    def _is_protocol_disconnect(error: QwenRemoteUnavailableError) -> bool:
+        connection_error = error.__cause__
+        return (
+            isinstance(connection_error, APIConnectionError)
+            and isinstance(connection_error.__cause__, RemoteProtocolError)
+        )
+
+    @staticmethod
+    def _prepare_recovery_images(images: Sequence[VisionImage]) -> tuple[VisionImage, ...]:
+        reduced = []
+        try:
+            for image in images:
+                with Image.open(BytesIO(image.content)) as source:
+                    copy = source.convert("RGB")
+                copy.thumbnail(_RECOVERY_IMAGE_SIZE, Image.Resampling.LANCZOS)
+                output = BytesIO()
+                copy.save(output, format="JPEG", quality=95,
+                          subsampling=0, optimize=True)
+                reduced.append(VisionImage(
+                    content=output.getvalue(), mime_type="image/jpeg",
+                    page_number=image.page_number, width=copy.width,
+                    height=copy.height,
+                ))
+        except (OSError, ValueError) as exc:
+            raise QwenPayloadPolicyError("Qwen recovery image cannot be encoded") from exc
+        return tuple(reduced)
+
+    @staticmethod
+    def _restore_recovery_evidence(
+        result: ExtractionResult[InvoiceT],
+        original: Sequence[VisionImage],
+        reduced: Sequence[VisionImage],
+    ) -> ExtractionResult[InvoiceT]:
+        dimensions = {
+            image.page_number: (image.width, image.height, remote.width, remote.height)
+            for image, remote in zip(original, reduced, strict=True)
+        }
+        bindings = []
+        for evidence in result.field_binding_evidence:
+            box = evidence.bounding_box
+            observations = tuple(
+                replace(item, distance=None)
+                for item in evidence.context_observations
+            )
+            if box is None:
+                bindings.append(replace(evidence, context_observations=observations))
+                continue
+            width, height, remote_width, remote_height = dimensions[evidence.page_number]
+            if box[2] > remote_width or box[3] > remote_height:
+                bindings.append(replace(
+                    evidence, bounding_box=None, context_observations=observations,
+                ))
+                continue
+            scaled = (
+                round(box[0] * width / remote_width),
+                round(box[1] * height / remote_height),
+                round(box[2] * width / remote_width),
+                round(box[3] * height / remote_height),
+            )
+            bindings.append(replace(
+                evidence,
+                bounding_box=scaled if scaled[2] > scaled[0]
+                and scaled[3] > scaled[1] else None,
+                context_observations=observations,
+            ))
+        review_paths = tuple(dict.fromkeys(
+            evidence.field_path for evidence in result.field_evidence
+        ))
+        review_anomalies = tuple(
+            ExtractionAnomaly(
+                "vision_remote_downscaled",
+                "远端视觉请求降采样恢复，需对照原件人工审核",
+                field_path,
+                None,
+            )
+            for field_path in review_paths or (None,)
+        )
+        return replace(
+            result,
+            field_binding_evidence=tuple(bindings),
+            anomalies=(*result.anomalies, *review_anomalies),
         )
 
     @staticmethod

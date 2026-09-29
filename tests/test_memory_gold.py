@@ -18,7 +18,7 @@ from invoice_intelligence.domain.governance import MemoryPermission, TrustedTena
 from invoice_intelligence.domain.invoice import InvoiceExtraction
 
 VERSIONS = {
-    "schema_version": "3.0.0", "model_version": "model-a",
+    "schema_version": "4.0.0", "model_version": "model-a",
     "prompt_version": "prompt-a", "catalog_version": "catalog-a",
     "index_version": "field-pattern-v1-a",
 }

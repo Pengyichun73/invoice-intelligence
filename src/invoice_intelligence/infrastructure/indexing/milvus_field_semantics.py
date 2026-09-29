@@ -288,7 +288,9 @@ class MilvusFieldSemanticIndexStore(FieldSemanticIndexStore):
     ) -> dict[str, str]:
         """强一致读取目标字段语义 Collection 的标识与 checksum。"""
 
-        collection = await self.ensure_collection(tenant_id, index_version)
+        collection = self._resolver.resolve(tenant_id, index_version)
+        if not await self._collection_exists(collection):
+            return {}
 
         def read() -> dict[str, str]:
             iterator = self._client_required().query_iterator(

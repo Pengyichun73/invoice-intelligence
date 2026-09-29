@@ -17,6 +17,7 @@ class ReviewTaskStatus(StrEnum):
 
 class ReviewTaskAuditAction(StrEnum):
     CLAIM = "claim"
+    RESUME = "resume"
     RELEASE = "release"
     REASSIGN = "reassign"
     SUBMIT = "submit"

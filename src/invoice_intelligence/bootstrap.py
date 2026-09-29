@@ -25,6 +25,7 @@ from invoice_intelligence.application.ports.examples import (
     SparseEmbeddingProvider,
     TenantRedactionPolicy,
 )
+from invoice_intelligence.application.ports.field_label_matching import FieldLabelMatchingProvider
 from invoice_intelligence.application.ports.field_semantics import (
     FieldSemanticIndexStore,
     FieldSemanticRerankingProvider,
@@ -46,6 +47,8 @@ from invoice_intelligence.application.services.accounting import AccountingServi
 from invoice_intelligence.application.services.authorization import AuthorizationPolicy
 from invoice_intelligence.application.services.correction_memory import CorrectionMemoryService
 from invoice_intelligence.application.services.document_access import DocumentAccessService
+from invoice_intelligence.application.services.field_alias_annotations import FieldAliasAnnotationService
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_field_alias_annotations import SQLAlchemyFieldAliasAnnotationRepository
 from invoice_intelligence.application.services.document_artifacts import DocumentArtifactService
 from invoice_intelligence.application.services.document_ingestion import (
     DocumentIngestionService,
@@ -320,6 +323,9 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_transactions imp
 )
 from invoice_intelligence.infrastructure.qwen.client import QwenRemoteClient
 from invoice_intelligence.infrastructure.qwen.embeddings import QwenDenseEmbeddingProvider
+from invoice_intelligence.infrastructure.qwen.field_label_matching import (
+    QwenFieldLabelMatchingProvider,
+)
 from invoice_intelligence.infrastructure.qwen.memory_quality import (
     QwenMemoryQualityAssessmentProvider,
 )
@@ -377,6 +383,7 @@ class ApplicationContainer:
     field_alias_repository: SQLAlchemyFieldAliasRepository
     field_alias_candidate_repository: SQLAlchemyFieldAliasCandidateRepository
     field_alias_learning_service: FieldAliasLearningService[InvoiceExtraction]
+    field_alias_annotation_service: FieldAliasAnnotationService
     field_semantic_catalog: FieldSemanticCatalog[InvoiceExtraction]
     field_semantic_binding_service: FieldSemanticBindingService[InvoiceExtraction] | None
     field_semantic_projection_repository: SQLAlchemyFieldSemanticProjectionRepository
@@ -809,9 +816,9 @@ def build_container(
     memory_conflict_repository = SQLAlchemyMemoryConflictRepository(business_engine)
     reviewer_reliability_repository = SQLAlchemyReviewerReliabilityRepository(business_engine)
     governance_repository = SQLAlchemyMemoryGovernanceRepository(business_engine)
-    memory_effectiveness_service = MemoryEffectivenessService(
-        SQLAlchemyMemoryEffectivenessRepository(business_engine)
-    )
+    benefit_evidence_repository = SQLAlchemyMemoryEffectivenessRepository(business_engine)
+    alias_annotation_repository = SQLAlchemyFieldAliasAnnotationRepository(business_engine)
+    memory_effectiveness_service = MemoryEffectivenessService(benefit_evidence_repository)
     memory_gold_service = (
         MemoryGoldService(
             business_repository, SQLAlchemyMemoryGoldRepository(business_engine), gold_store
@@ -1228,6 +1235,16 @@ def build_container(
             raise ValueError("Field semantic binding requires dense embeddings")
         if resolved_field_semantic_reranker is None:
             raise ValueError("Field semantic binding requires a compatible reranker")
+        label_matching_provider: FieldLabelMatchingProvider | None = None
+        if resolved_settings.field_label_matching_mode != "off":
+            if qwen_client is None or qwen_payload_guard is None:
+                raise ValueError("Field label matching requires a configured Qwen client")
+            label_matching_provider = QwenFieldLabelMatchingProvider(
+                client=qwen_client,
+                payload_guard=qwen_payload_guard,
+                model=resolved_settings.field_label_matching_model,
+                prompt_version=resolved_settings.field_label_matching_prompt_version,
+            )
         field_semantic_binding_service = FieldSemanticBindingService(
             catalog=field_semantic_catalog,
             projection_repository=field_semantic_projection_repository,
@@ -1239,6 +1256,10 @@ def build_container(
             query_facts_resolver=correction_scope_resolver,
             policy=_build_field_semantic_binding_policy(resolved_settings),
             schema_version=resolved_settings.invoice_schema_version,
+            label_matching_provider=label_matching_provider,
+            label_matching_mode=resolved_settings.field_label_matching_mode,
+            label_matching_min_score=resolved_settings.field_label_matching_min_score,
+            label_matching_min_margin=resolved_settings.field_label_matching_min_margin,
         )
 
     schema_inspector = PydanticInvoiceSchemaInspector()
@@ -1480,11 +1501,9 @@ def build_container(
             resolved_settings.memory_conflict_resolution_policy_version
         ),
         schema_version=resolved_settings.invoice_schema_version,
-        require_distinct_second_reviewer=(
-            resolved_settings.memory_admission_require_distinct_second_reviewer
-        ),
         ocr_metrics_repository=ocr_telemetry,
         field_semantic_projection_service=field_semantic_index_projection_service,
+        alias_annotation_repository=alias_annotation_repository,
     )
 
     capability_bindings: tuple[tuple[object | None, ProviderCapability], ...] = (
@@ -1527,6 +1546,18 @@ def build_container(
         min_height=resolved_settings.validation_min_height,
         min_clarity=resolved_settings.validation_min_clarity,
     )
+    field_alias_annotation_service = FieldAliasAnnotationService(
+        repository=alias_annotation_repository,
+        business_repository=business_repository, storage=file_storage,
+        document_repository=business_repository,
+        processor=document_processor, limits=limits, catalog=field_semantic_catalog,
+        learning=field_alias_learning_service, candidates=field_alias_candidate_repository,
+        aliases=field_alias_repository, schema_version=resolved_settings.invoice_schema_version,
+        raw_ocr=resolved_raw_ocr_provider,
+        vision=extraction_service,
+        model_version=f"{resolved_settings.vision_provider}:{resolved_settings.vision_prompt_version}",
+        projection=field_semantic_index_projection_service,
+    )
     return ApplicationContainer(
         settings=resolved_settings,
         file_storage=file_storage,
@@ -1543,6 +1574,7 @@ def build_container(
         field_alias_repository=field_alias_repository,
         field_alias_candidate_repository=field_alias_candidate_repository,
         field_alias_learning_service=field_alias_learning_service,
+        field_alias_annotation_service=field_alias_annotation_service,
         field_semantic_catalog=field_semantic_catalog,
         field_semantic_binding_service=field_semantic_binding_service,
         field_semantic_projection_repository=field_semantic_projection_repository,

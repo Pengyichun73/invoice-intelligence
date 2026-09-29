@@ -213,6 +213,26 @@ class FieldAliasLearningService(Generic[SchemaT]):
             submitted_at=now,
             updated_at=now,
         )
+        existing = await self._candidates.get(tenant_id, candidate_id)
+        competing = await self._candidates.list_competing(
+            tenant_id, definitions[0].schema_version, document_type, normalized_alias,
+        )
+        if any(
+            item.candidate_id != candidate_id
+            and item.canonical_field_path == canonical_field_path
+            for item in competing
+        ):
+            raise ResourceConflictError("Alias already has a governance candidate")
+        if existing is not None and existing.status in {
+            FieldAliasStatus.REJECTED, FieldAliasStatus.SUSPENDED, FieldAliasStatus.INVALIDATED,
+        }:
+            raise ResourceConflictError("Alias is rejected, locked, or deleted")
+        if existing is None and any(
+            item.canonical_field_path == canonical_field_path
+            and any(alias.normalized_alias == normalized_alias for alias in item.aliases)
+            for item in definitions
+        ):
+            raise ResourceConflictError("Alias already exists in the current field catalog")
         support_id = self._tenant_digest(
             tenant_id,
             "field-alias-support",
@@ -320,11 +340,20 @@ class FieldAliasLearningService(Generic[SchemaT]):
         )
         if candidate.status not in {FieldAliasStatus.PENDING, FieldAliasStatus.SUSPENDED}:
             raise ResourceConflictError("Alias candidate is not eligible for approval")
+        competing = await self._candidates.list_competing(
+            context.tenant_id, candidate.schema_version,
+            candidate.document_type, candidate.normalized_alias,
+        )
+        if any(
+            item.candidate_id != candidate_id
+            and item.canonical_field_path == candidate.canonical_field_path
+            for item in competing
+        ):
+            raise ResourceConflictError("Alias already has a governance candidate")
         if candidate.schema_version != self._schema_version:
             raise ResourceConflictError(
                 "Alias candidate belongs to a different Entity Schema version"
             )
-        self._require_tenant_support(candidate, support)
         if candidate.canonical_collision:
             raise ResourceConflictError(
                 "Alias collides with a canonical field label and cannot be promoted"
@@ -341,6 +370,12 @@ class FieldAliasLearningService(Generic[SchemaT]):
         source_definitions = await self._catalog.list_definitions(context.tenant_id)
         if not source_definitions:
             raise ResourceConflictError("Current field semantic catalog is empty")
+        if any(
+            item.canonical_field_path == candidate.canonical_field_path
+            and any(alias.normalized_alias == candidate.normalized_alias for alias in item.aliases)
+            for item in source_definitions
+        ):
+            raise ResourceConflictError("Alias already exists in the current field catalog")
         source_versions = {item.catalog_version for item in source_definitions}
         if len(source_versions) != 1:
             raise ResourceConflictError("Current field semantic catalog has mixed versions")
@@ -400,56 +435,49 @@ class FieldAliasLearningService(Generic[SchemaT]):
         candidate_id: str,
         reason: str,
         idempotency_key: str,
+        expected_revision: int,
+        audit_event: GovernanceAuditEvent | None = None,
     ) -> FieldAliasCandidate:
         """Reject a pending candidate and resolve its competing-mapping conflicts."""
 
         self._require_permission(context, MemoryPermission.GOVERN_FIELD_ALIAS)
-        candidate = await self._require_tenant_candidate(
-            context.tenant_id,
-            self._normalized("candidate_id", candidate_id),
-        )
+        candidate_id = self._normalized("candidate_id", candidate_id)
         reason = self._normalized("reason", reason)
         idempotency_key = self._normalized("idempotency_key", idempotency_key)
-        if candidate.status not in {
-            FieldAliasStatus.PENDING,
-            FieldAliasStatus.REJECTED,
-        }:
-            raise ResourceConflictError("Only pending alias candidates may be rejected")
-        now = self._now()
-        if candidate.status is FieldAliasStatus.PENDING:
+        self._require_expected_revision(expected_revision)
+        replay = await self._replay_candidate_decision(
+            tenant_id=context.tenant_id, candidate_id=candidate_id,
+            status=FieldAliasStatus.REJECTED,
+            authority=FieldAliasCandidateDecisionAuthority.TENANT_GOVERNOR,
+            reviewer_id=context.actor_id, reason=reason,
+            idempotency_key=idempotency_key, expected_revision=expected_revision,
+            audit_event=audit_event,
+        )
+        if replay is None:
+            candidate = await self._require_tenant_candidate(context.tenant_id, candidate_id)
+            self._require_current_revision(candidate, expected_revision)
+            if candidate.status is not FieldAliasStatus.PENDING:
+                raise ResourceConflictError("Only pending alias candidates may be rejected")
+            now = self._now()
             decision = self._candidate_decision(
-                candidate=candidate,
-                status=FieldAliasStatus.REJECTED,
+                candidate=candidate, status=FieldAliasStatus.REJECTED,
                 authority=FieldAliasCandidateDecisionAuthority.TENANT_GOVERNOR,
-                reviewer_id=context.actor_id,
-                reason=reason,
-                idempotency_key=idempotency_key,
-                decided_at=now,
+                reviewer_id=context.actor_id, reason=reason,
+                idempotency_key=idempotency_key, decided_at=now,
+            )
+            rejected = await self._candidates.decide(
+                decision, tenant_id=context.tenant_id,
+                expected_revision=expected_revision, audit_event=audit_event,
             )
         else:
-            decision = FieldAliasCandidateDecision(
-                decision_id=self._digest_text(
-                    "field-alias-candidate-decision\0"
-                    f"{candidate.candidate_id}\0{self._digest_text(idempotency_key)}"
-                ),
-                candidate_id=candidate.candidate_id,
-                scope=candidate.scope,
-                previous_status=FieldAliasStatus.PENDING,
-                status=FieldAliasStatus.REJECTED,
-                authority=FieldAliasCandidateDecisionAuthority.TENANT_GOVERNOR,
-                reviewer_id=context.actor_id,
-                reason=reason,
-                idempotency_key_hash=self._digest_text(idempotency_key),
-                previous_revision=max(1, candidate.revision - 1),
-                revision=candidate.revision,
-                policy_version=self._policy.version,
-                decided_at=now,
+            candidate = replay
+            rejected = replay
+            decision = await self._candidates.get_decision_by_idempotency_hash(
+                context.tenant_id, candidate_id, self._digest_text(idempotency_key),
             )
-        rejected = await self._candidates.decide(
-            decision,
-            tenant_id=context.tenant_id,
-            expected_revision=decision.previous_revision,
-        )
+            if decision is None:
+                raise ResourceConflictError("Rejected alias decision is unavailable")
+            now = decision.decided_at
         conflicts = await self._conflicts.list_open_for_alias_candidate(
             context.tenant_id,
             candidate.candidate_id,
@@ -511,33 +539,26 @@ class FieldAliasLearningService(Generic[SchemaT]):
         ):
             raise ResourceConflictError("Only promoted aliases may be suspended")
         now = self._now()
-        alias_id = self._promoted_alias_id(
-            context.tenant_id,
-            candidate.promoted_catalog_version,
-            candidate.canonical_field_path,
-            candidate.normalized_alias,
-            False,
+        aliases = await self._aliases.list_matching_aliases(
+            context.tenant_id, candidate.schema_version, candidate.document_type,
+            candidate.canonical_field_path, candidate.normalized_alias,
         )
-        alias = await self._aliases.get_alias(context.tenant_id, alias_id)
-        if alias is None:
+        if not any(
+            alias.status in {FieldAliasStatus.APPROVED, FieldAliasStatus.SUSPENDED}
+            for alias in aliases
+        ):
             raise ResourceConflictError("Promoted alias is absent from its Catalog")
-        if alias.status is not FieldAliasStatus.SUSPENDED:
-            await self._catalog.decide_alias(
-                context.tenant_id,
-                alias_id,
-                FieldAliasStatus.SUSPENDED,
-                context.actor_id,
-                reason,
-                f"{idempotency_key}:alias",
-                now,
-            )
+        for alias in aliases:
+            if alias.status is FieldAliasStatus.APPROVED:
+                await self._catalog.decide_alias(
+                    context.tenant_id, alias.alias_id, FieldAliasStatus.SUSPENDED,
+                    context.actor_id, reason, f"{idempotency_key}:alias:{alias.alias_id}", now,
+                )
         if self._index_projection is not None:
-            await self._index_projection.invalidate_catalog(
-                context.tenant_id,
-                candidate.schema_version,
-                candidate.promoted_catalog_version,
-                reason,
-            )
+            for version in {alias.catalog_version for alias in aliases}:
+                await self._index_projection.invalidate_catalog(
+                    context.tenant_id, candidate.schema_version, version, reason,
+                )
         decision = self._candidate_decision(
             candidate=candidate,
             status=FieldAliasStatus.SUSPENDED,
@@ -553,6 +574,118 @@ class FieldAliasLearningService(Generic[SchemaT]):
             expected_revision=expected_revision,
             audit_event=audit_event,
         )
+
+    async def delete_tenant_alias(
+        self, context: TrustedTenantContext, candidate_id: str, reason: str,
+        idempotency_key: str, expected_revision: int,
+        audit_event: GovernanceAuditEvent | None = None,
+    ) -> FieldAliasCandidate:
+        """Revoke every catalog copy while retaining source facts and audit history."""
+
+        self._require_permission(context, MemoryPermission.GOVERN_FIELD_ALIAS)
+        candidate_id = self._normalized("candidate_id", candidate_id)
+        reason = self._normalized("reason", reason)
+        idempotency_key = self._normalized("idempotency_key", idempotency_key)
+        self._require_expected_revision(expected_revision)
+        replay = await self._replay_candidate_decision(
+            tenant_id=context.tenant_id, candidate_id=candidate_id,
+            status=FieldAliasStatus.INVALIDATED,
+            authority=FieldAliasCandidateDecisionAuthority.TENANT_GOVERNOR,
+            reviewer_id=context.actor_id, reason=reason,
+            idempotency_key=idempotency_key, expected_revision=expected_revision,
+            audit_event=audit_event,
+        )
+        if replay is not None:
+            return replay
+        candidate = await self._require_tenant_candidate(context.tenant_id, candidate_id)
+        self._require_current_revision(candidate, expected_revision)
+        if candidate.status not in {
+            FieldAliasStatus.PENDING, FieldAliasStatus.APPROVED, FieldAliasStatus.SUSPENDED,
+        }:
+            raise ResourceConflictError("Only pending or promoted aliases may be deleted")
+        now = self._now()
+        aliases = (
+            await self._aliases.list_matching_aliases(
+                context.tenant_id, candidate.schema_version, candidate.document_type,
+                candidate.canonical_field_path, candidate.normalized_alias,
+            ) if candidate.promoted_catalog_version is not None else ()
+        )
+        for alias in aliases:
+            if alias.status is not FieldAliasStatus.INVALIDATED:
+                await self._catalog.decide_alias(
+                    context.tenant_id, alias.alias_id, FieldAliasStatus.INVALIDATED,
+                    context.actor_id, reason, f"{idempotency_key}:alias:{alias.alias_id}", now,
+                )
+        if self._index_projection is not None:
+            for version in {alias.catalog_version for alias in aliases}:
+                await self._index_projection.invalidate_catalog(
+                    context.tenant_id, candidate.schema_version, version, reason,
+                )
+        decision = self._candidate_decision(
+            candidate=candidate, status=FieldAliasStatus.INVALIDATED,
+            authority=FieldAliasCandidateDecisionAuthority.TENANT_GOVERNOR,
+            reviewer_id=context.actor_id, reason=reason,
+            idempotency_key=idempotency_key, decided_at=now,
+        )
+        return await self._candidates.decide(
+            decision, tenant_id=context.tenant_id,
+            expected_revision=expected_revision, audit_event=audit_event,
+        )
+
+    async def govern_catalog_alias(
+        self, context: TrustedTenantContext, alias_id: str, reason: str,
+        idempotency_key: str, target_status: FieldAliasStatus,
+    ) -> FieldAlias:
+        """Revoke a legacy catalog alias that has no candidate aggregate."""
+
+        self._require_permission(context, MemoryPermission.GOVERN_FIELD_ALIAS)
+        alias_id = self._normalized("alias_id", alias_id)
+        reason = self._normalized("reason", reason)
+        idempotency_key = self._normalized("idempotency_key", idempotency_key)
+        if target_status not in {FieldAliasStatus.SUSPENDED, FieldAliasStatus.INVALIDATED}:
+            raise BadRequestError("Unsupported catalog alias action")
+        selected = await self._aliases.get_alias(context.tenant_id, alias_id)
+        if selected is None:
+            raise ResourceNotFoundError("Field alias was not found")
+        allowed = (
+            {FieldAliasStatus.APPROVED} if target_status is FieldAliasStatus.SUSPENDED
+            else {FieldAliasStatus.APPROVED, FieldAliasStatus.SUSPENDED}
+        )
+        resuming = (
+            selected.status is target_status
+            and selected.reviewed_by == context.actor_id
+            and selected.review_reason == reason
+        )
+        if (selected.status not in allowed and not resuming) or (
+            not selected.is_valid and not resuming
+        ):
+            raise ResourceConflictError("Field alias is not available for this action")
+        competing = await self._candidates.list_competing(
+            context.tenant_id, selected.schema_version, selected.document_type,
+            selected.normalized_alias,
+        )
+        if any(item.canonical_field_path == selected.canonical_field_path for item in competing):
+            raise ResourceConflictError("Govern this alias through its candidate record")
+        copies = await self._aliases.list_matching_aliases(
+            context.tenant_id, selected.schema_version, selected.document_type,
+            selected.canonical_field_path, selected.normalized_alias,
+        )
+        now = self._now()
+        for alias in copies:
+            if alias.status in allowed:
+                await self._catalog.decide_alias(
+                    context.tenant_id, alias.alias_id, target_status,
+                    context.actor_id, reason, f"{idempotency_key}:alias:{alias.alias_id}", now,
+                )
+        if self._index_projection is not None:
+            for version in {alias.catalog_version for alias in copies}:
+                await self._index_projection.invalidate_catalog(
+                    context.tenant_id, selected.schema_version, version, reason,
+                )
+        updated = await self._aliases.get_alias(context.tenant_id, alias_id)
+        if updated is None:
+            raise ResourceNotFoundError("Field alias was not found")
+        return updated
 
     async def invalidate_catalog_version(
         self,
@@ -1008,25 +1141,6 @@ class FieldAliasLearningService(Generic[SchemaT]):
                 )
             elif existing.status is not FieldAliasStatus.APPROVED:
                 raise ResourceConflictError("Draft Catalog contains a non-approved alias")
-
-    def _require_tenant_support(
-        self,
-        candidate: FieldAliasCandidate,
-        support: FieldAliasSupportSummary,
-    ) -> None:
-        failures: list[str] = []
-        if support.distinct_documents < self._policy.min_distinct_documents:
-            failures.append("documents")
-        if support.distinct_templates < self._policy.min_distinct_templates:
-            failures.append("templates")
-        if support.distinct_reviewers < self._policy.min_distinct_reviewers:
-            failures.append("reviewers")
-        if failures:
-            raise ResourceConflictError(
-                "Alias candidate lacks required support diversity: " + ", ".join(failures)
-            )
-        if support.candidate_id != candidate.candidate_id:
-            raise ResourceConflictError("Alias support scope is inconsistent")
 
     async def _require_tenant_candidate(
         self,

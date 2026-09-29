@@ -1,13 +1,13 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { AlertCircle, BrainCircuit, CheckCircle2, FileImage, FileText, List, LoaderCircle, Play, RefreshCw, Search, ShieldCheck, UploadCloud, X } from 'lucide-vue-next'
+import { AlertCircle, BrainCircuit, CheckCircle2, Expand, FileImage, FileText, List, LoaderCircle, Play, RefreshCw, Search, ShieldCheck, UploadCloud, X } from 'lucide-vue-next'
 import RunFieldsDialog from '../components/RunFieldsDialog.vue'
 import InvoiceBatchWorkbench from '../components/InvoiceBatchWorkbench.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { invoiceApi } from '../api/invoice'
-import { displayLabel, errorFeedback, formatFieldValue, fullText, localizedText } from '../api/client'
-import { buildReviewSubmission, buildReviewSubmissionEnvelope, focusReviewTarget, reviewInputMetadata } from './extractionReview'
+import { INVOICE_FIELDS, displayLabel, errorFeedback, formatFieldValue, fullText, localizedText } from '../api/client'
+import { buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, focusReviewTarget, reviewInputMetadata } from './extractionReview'
 import { useNotifications } from '../composables/useNotifications'
 
 const emit = defineEmits(['navigate'])
@@ -26,6 +26,8 @@ const recentRuns = ref([])
 const recentRunsLoading = ref(false)
 const recentRunsError = ref('')
 const runDialogOpen = ref(false)
+const originalExpanded = ref(false)
+const originalPreview = reactive({ documentId: '', url: '', mimeType: '', loading: false, error: '' })
 const reviewValues = reactive({})
 const reviewReasons = reactive({})
 const reviewActions = reactive({})
@@ -36,6 +38,8 @@ const bindingReasons = reactive({})
 const reviewTargets = new Map()
 let stopped = false
 let runGeneration = 0
+let previewGeneration = 0
+let previewAbort = null
 const recentRunKey = 'invoice-intelligence-recent-run-id'
 const pendingExtractKey = 'invoice-intelligence-pending-extract'
 function savePendingExtract(value) {
@@ -50,6 +54,45 @@ function rememberRun(runId) {
   if (state.pendingExtract?.documentId === state.run?.document_id) savePendingExtract(null)
   try { sessionStorage.setItem(recentRunKey, runId) } catch {}
 }
+function clearOriginalPreview() {
+  previewGeneration++
+  previewAbort?.abort()
+  previewAbort = null
+  if (originalPreview.url) URL.revokeObjectURL(originalPreview.url)
+  Object.assign(originalPreview, { documentId: '', url: '', mimeType: '', loading: false, error: '' })
+  originalExpanded.value = false
+}
+function previewSelectedFile(file) {
+  clearOriginalPreview()
+  originalPreview.mimeType = file.type
+  originalPreview.url = URL.createObjectURL(file)
+}
+async function loadOriginalPreview(documentId) {
+  if (!documentId || (originalPreview.documentId === documentId && (originalPreview.url || originalPreview.loading))) return
+  clearOriginalPreview()
+  const generation = previewGeneration
+  const controller = new AbortController()
+  previewAbort = controller
+  originalPreview.documentId = documentId
+  originalPreview.loading = true
+  try {
+    const blob = await invoiceApi.documentPreview(documentId, controller.signal)
+    if (stopped || generation !== previewGeneration) return
+    if (!['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(blob.type)) {
+      originalPreview.error = '原件格式暂不支持页面预览。'
+      return
+    }
+    originalPreview.mimeType = blob.type
+    originalPreview.url = URL.createObjectURL(blob)
+  } catch (error) {
+    if (!stopped && generation === previewGeneration) originalPreview.error = errorFeedback(error).message
+  } finally {
+    if (generation === previewGeneration) {
+      originalPreview.loading = false
+      previewAbort = null
+    }
+  }
+}
 async function loadRecentRuns() {
   recentRunsLoading.value = true
   recentRunsError.value = ''
@@ -60,6 +103,11 @@ async function loadRecentRuns() {
 function selectRecentRun(runId) {
   runQuery.value = runId
   void loadRun()
+}
+function openAliasAnnotations() {
+  if (!state.run) return
+  sessionStorage.setItem('invoice-intelligence-alias-run-id', state.run.run_id)
+  emit('navigate', 'alias-annotations')
 }
 
 const reviewEntries = computed(() => state.reviewTask?.request?.fields || [])
@@ -74,6 +122,8 @@ const ocrComparisons = computed(() => extraction.value?.ocr_comparisons || [])
 const fieldPresence = computed(() => flattenInvoice(extraction.value?.invoice))
 const isReview = computed(() => state.run?.status === 'pending_review' && state.reviewTask)
 const canSubmitReview = computed(() => isReview.value && state.reviewTask?.status === 'claimed' && state.leaseToken && !state.reviewSubmitting)
+const canReclaimReview = computed(() => state.reviewTask?.status === 'claimed'
+  && state.reviewTask.lease_expires_at && new Date(state.reviewTask.lease_expires_at).getTime() <= Date.now())
 const memoryAssist = computed(() => {
   const bindings = fieldBindingEvidence.value
   const normalizedLabels = bindings.filter((item) => item.observed_label && item.normalized_label && item.observed_label !== item.normalized_label)
@@ -155,15 +205,21 @@ function onFile(event) {
     return
   }
   runGeneration++
+  previewSelectedFile(file)
   Object.assign(state, {
     file, document: null, run: null, result: null, reviewTask: null, leaseToken: null,
     readOnlyReviewReason: '', error: '', activity: '文件已就绪',
   })
 }
-function clearFile() { state.file = null; if (inputRef.value) inputRef.value.value = '' }
+function clearFile() {
+  state.file = null
+  clearOriginalPreview()
+  if (inputRef.value) inputRef.value.value = ''
+}
 function abandonPendingExtract() {
   savePendingExtract(null)
   state.document = null
+  clearOriginalPreview()
   state.activity = '已放弃恢复信息；重新上传可能创建新任务'
 }
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
@@ -219,9 +275,11 @@ async function start() {
     if (!state.pendingExtract) {
       state.document = await invoiceApi.upload(state.file)
       savePendingExtract({ documentId: state.document.document_id, idempotencyKey: crypto.randomUUID() })
+      void loadOriginalPreview(state.document.document_id)
     }
     state.activity = '已登记文件，启动确定性处理流程...'
     state.run = await invoiceApi.extract(state.pendingExtract.documentId, state.pendingExtract.idempotencyKey)
+    void loadOriginalPreview(state.run.document_id)
     rememberRun(state.run.run_id)
     void loadRecentRuns()
     const generation = ++runGeneration
@@ -251,12 +309,15 @@ async function loadRun() {
   state.loading = true; state.error = ''
   const generation = ++runGeneration
   const runId = runQuery.value.trim()
+  clearOriginalPreview()
+  state.run = null
   state.result = null
   clearReviewState()
   try {
     const run = await invoiceApi.run(runId)
     if (generation !== runGeneration || stopped) return
     state.run = run
+    void loadOriginalPreview(run.document_id)
     rememberRun(state.run.run_id)
     if (state.run.status === 'completed') await loadCompletedResult(runId, generation)
     if (state.run.status === 'pending_review') await loadReviewTask(false)
@@ -279,24 +340,30 @@ async function loadReviewTask(shouldClaim) {
   if (!identifier) return
   const task = await invoiceApi.review(identifier)
   if (state.run?.run_id !== identifier || stopped) return
+  const ownedLease = state.leaseToken && state.reviewTask?.review_id === task.review_id
+    && state.reviewTask.revision === task.revision && task.status === 'claimed'
+    && new Date(task.lease_expires_at).getTime() > Date.now()
   state.reviewTask = task
-  state.leaseToken = null
+  if (!ownedLease) state.leaseToken = null
   state.readOnlyReviewReason = ''
-  hydrateReview()
+  if (!ownedLease) hydrateReview()
   if (!shouldClaim) {
-    if (task.status === 'claimed') state.readOnlyReviewReason = '该审核任务已被领取，当前页面没有可恢复的租约。请重新读取，待租约过期后再领取。'
+    if (task.status === 'claimed' && !ownedLease) state.readOnlyReviewReason = task.can_resume
+      ? '当前账号已领取此任务；点击“继续审核”重新取得租约。旧页面将失去提交权限。'
+      : canReclaimReview.value ? '审核租约已到期，可重新领取。' : '该任务由其他审核人领取，当前页面只读。'
     else if (['submitted', 'cancelled'].includes(task.status)) state.readOnlyReviewReason = `审核任务已${task.status === 'submitted' ? '提交' : '取消'}，不能重复提交审核决定。`
     return
   }
-  if (!['pending_review', 'expired'].includes(task.status)) {
-    if (task.status === 'claimed') state.readOnlyReviewReason = '该审核任务已被其他页面领取，当前页面只读等待租约释放。'
+  if (!['pending_review', 'expired'].includes(task.status) && !canReclaimReview.value) {
+    if (task.status === 'claimed' && !ownedLease) state.readOnlyReviewReason = task.can_resume
+      ? '点击“继续审核”重新取得租约。' : '该任务由其他审核人领取，当前页面只读。'
     else if (['submitted', 'cancelled'].includes(task.status)) state.readOnlyReviewReason = '审核任务已完成，不能重复提交审核决定。'
     return
   }
   await claimReviewTask()
 }
 async function claimReviewTask() {
-  if (!state.reviewTask || !['pending_review', 'expired'].includes(state.reviewTask.status) || state.reviewClaiming) return
+  if (!state.reviewTask || (!['pending_review', 'expired'].includes(state.reviewTask.status) && !canReclaimReview.value) || state.reviewClaiming) return
   state.reviewClaiming = true
   state.readOnlyReviewReason = ''
   try {
@@ -322,6 +389,22 @@ async function claimReviewTask() {
     state.reviewClaiming = false
   }
 }
+async function resumeReviewTask() {
+  if (!state.reviewTask?.can_resume || state.reviewClaiming) return
+  const runId = state.run?.run_id
+  state.reviewClaiming = true
+  try {
+    const response = await invoiceApi.resumeReview(state.reviewTask.review_id, state.reviewTask.revision)
+    if (stopped || state.run?.run_id !== runId) return
+    state.reviewTask = response.task
+    state.leaseToken = response.lease_token
+    state.readOnlyReviewReason = ''
+    state.activity = '审核任务已续领，可继续填写'
+  } catch (error) {
+    if (error.status === 409) await reloadReviewAfterConflict()
+    else state.readOnlyReviewReason = errorFeedback(error).message
+  } finally { state.reviewClaiming = false }
+}
 async function reloadReviewAfterConflict() {
   if (!state.run?.run_id) return
   const runId = state.run.run_id
@@ -342,7 +425,7 @@ function hydrateReview() {
     const key = fieldKey(field)
     reviewValues[key] = ''
     reviewReasons[key] = ''
-    reviewActions[key] = 'confirm_correct'
+    reviewActions[key] = ''
     reviewNulls[key] = false
   })
   reviewBindings.value.forEach((item) => { bindingSelections[item.evidence_id] = ''; bindingReasons[item.evidence_id] = '' })
@@ -424,13 +507,14 @@ onMounted(async () => {
     if (pending && typeof pending.documentId === 'string' && typeof pending.idempotencyKey === 'string') {
       state.pendingExtract = pending
       state.activity = '已恢复待确认的提取请求，可用原请求继续'
+      void loadOriginalPreview(pending.documentId)
       return
     }
     const recentRun = sessionStorage.getItem(recentRunKey)
     if (recentRun && !state.run) { runQuery.value = recentRun; await loadRun() }
   } catch {}
 })
-onBeforeUnmount(() => { stopped = true; runGeneration++ })
+onBeforeUnmount(() => { stopped = true; runGeneration++; clearOriginalPreview() })
 </script>
 
 <template>
@@ -439,7 +523,7 @@ onBeforeUnmount(() => { stopped = true; runGeneration++ })
       <span class="service-state" :class="{ online: state.backendOnline }"><i />{{ state.backendOnline ? '后端在线' : '后端未连接' }}</span>
     </PageHeader>
     <div class="extraction-mode" role="group" aria-label="提取模式"><button type="button" :aria-pressed="extractionMode === 'single'" @click="extractionMode = 'single'">单张发票</button><button type="button" :aria-pressed="extractionMode === 'batch'" @click="extractionMode = 'batch'">多张发票</button></div>
-    <InvoiceBatchWorkbench v-if="extractionMode === 'batch'" />
+    <InvoiceBatchWorkbench v-if="extractionMode === 'batch'" @navigate="(view) => emit('navigate', view)" />
     <template v-if="extractionMode === 'single'">
 
     <section class="stage-strip">
@@ -469,6 +553,14 @@ onBeforeUnmount(() => { stopped = true; runGeneration++ })
             <div><dt>技术状态</dt><dd>{{ state.run.status || '未报告' }}</dd></div>
           </dl>
         </details>
+        <button v-if="state.run" class="secondary-btn" type="button" @click="openAliasAnnotations">标注当前原件字段名</button>
+        <section v-if="originalPreview.documentId || originalPreview.url" class="original-preview" aria-label="当前发票原件">
+          <header class="original-preview-head"><div><span>当前原件</span><strong>{{ originalPreview.mimeType === 'application/pdf' ? 'PDF 文档' : '发票图片' }}{{ originalPreview.documentId ? '' : ' · 待上传' }}</strong></div><button v-if="originalPreview.url" class="icon-btn" type="button" title="放大查看原件" aria-label="放大查看原件" @click="originalExpanded = true"><Expand :size="17" /></button></header>
+          <p v-if="originalPreview.loading" role="status">正在读取原件...</p>
+          <p v-else-if="originalPreview.error" class="alert error" role="alert">{{ originalPreview.error }} <button type="button" class="secondary-btn" @click="loadOriginalPreview(originalPreview.documentId)"><RefreshCw :size="15" />重试</button></p>
+          <img v-else-if="originalPreview.url && originalPreview.mimeType.startsWith('image/')" class="original-preview-image" :src="originalPreview.url" alt="当前提取发票的原件" />
+          <iframe v-else-if="originalPreview.url" class="original-preview-pdf" :src="originalPreview.url" title="当前提取发票 PDF 原件" referrerpolicy="no-referrer"></iframe>
+        </section>
       </section>
 
       <section class="surface result-surface">
@@ -551,7 +643,7 @@ onBeforeUnmount(() => { stopped = true; runGeneration++ })
                 :disabled="!canSubmitReview"
                 data-review-control
                 @change="onReviewActionChange(fieldKey(field))"
-              ><option value="confirm_correct">明确确认正确</option><option value="correct">人工修正</option><option value="confirm_incorrect">明确否定</option></select>
+              ><option value="" disabled>请选择审核决定</option><option value="confirm_correct">明确确认正确</option><option value="correct">人工修正</option><option value="confirm_incorrect">明确否定</option></select>
               <template v-if="reviewActions[fieldKey(field)] === 'correct'">
                 <label :for="controlId('field', fieldKey(field), 'value')">修正值</label>
                 <input
@@ -591,8 +683,9 @@ onBeforeUnmount(() => { stopped = true; runGeneration++ })
             :class="{ 'review-item-error': reviewFieldErrors[reviewTarget('binding', binding.evidence_id)] }"
           >
             <header><strong>{{ fullText(binding.observed_label) }}</strong><StatusBadge :value="binding.binding_decision?.status || 'review_required'" /></header>
-            <p>原始标签已规范化为 {{ fullText(binding.normalized_label) }}；仅可选择当前数据结构中声明的候选字段。</p>
-            <div class="review-controls"><select v-model="bindingSelections[binding.evidence_id]" data-review-control :disabled="!canSubmitReview" @change="clearReviewError(reviewTarget('binding', binding.evidence_id))"><option value="">选择标准字段路径</option><option v-for="path in binding.candidate_field_paths" :key="path" :value="path">{{ path }}</option></select><input v-model="bindingReasons[binding.evidence_id]" :disabled="!canSubmitReview" placeholder="字段映射确认原因" @input="clearReviewError(reviewTarget('binding', binding.evidence_id))" /></div>
+            <p>原始标签已规范化为 {{ fullText(binding.normalized_label) }}；请根据当前原件选择对应的标准字段，或标记为非目标字段。</p>
+            <p class="context-note">{{ fieldBindingFeedback(binding, INVOICE_FIELDS) }}</p>
+            <div class="review-controls"><select v-model="bindingSelections[binding.evidence_id]" data-review-control :disabled="!canSubmitReview" @change="clearReviewError(reviewTarget('binding', binding.evidence_id))"><option value="">选择标准字段路径</option><option value="__not_invoice_field__">非目标字段（不映射）</option><option v-for="[path, name] in Object.entries(INVOICE_FIELDS)" :key="path" :value="path">{{ name }} · {{ path }}{{ binding.candidate_field_paths?.includes(path) ? '（候选）' : '' }}</option></select><input v-model="bindingReasons[binding.evidence_id]" :disabled="!canSubmitReview" placeholder="字段映射确认原因" @input="clearReviewError(reviewTarget('binding', binding.evidence_id))" /></div>
             <p v-if="reviewFieldErrors[reviewTarget('binding', binding.evidence_id)]" class="review-field-error">{{ reviewFieldErrors[reviewTarget('binding', binding.evidence_id)] }}</p>
           </article>
           <div v-if="state.reviewError" class="alert error review-submit-feedback" role="alert" aria-live="assertive"><AlertCircle :size="18" /><span>{{ state.reviewError }}</span></div>
@@ -600,24 +693,28 @@ onBeforeUnmount(() => { stopped = true; runGeneration++ })
           <div v-if="state.readOnlyReviewReason" class="alert neutral review-submit-feedback" role="status">
             <AlertCircle :size="18" /><span>{{ state.readOnlyReviewReason }}</span>
           </div>
+          <p v-if="state.reviewTask?.status === 'claimed'" class="context-note">领取人：{{ state.reviewTask.assigned_reviewer_id || '未报告' }} · 到期：{{ state.reviewTask.lease_expires_at ? new Date(state.reviewTask.lease_expires_at).toLocaleString('zh-CN') : '未报告' }}</p>
           <div class="button-row">
             <button
-              v-if="['pending_review', 'expired'].includes(state.reviewTask?.status)"
+              v-if="['pending_review', 'expired'].includes(state.reviewTask?.status) || canReclaimReview"
               type="button"
               class="secondary-btn"
               :disabled="state.loading || state.reviewClaiming"
               @click="claimReviewTask"
             ><LoaderCircle v-if="state.reviewClaiming" class="spin" :size="16" /><ShieldCheck v-else :size="16" />{{ state.reviewClaiming ? '正在领取...' : '领取审核任务' }}</button>
+            <button v-if="state.reviewTask?.can_resume && !state.leaseToken" type="button" class="secondary-btn" :disabled="state.reviewClaiming || state.loading" @click="resumeReviewTask"><ShieldCheck :size="16" />继续审核</button>
             <button type="button" class="primary-btn grow" :disabled="state.loading || !canSubmitReview" @click="submitReview"><LoaderCircle v-if="state.reviewSubmitting" class="spin" :size="16" /><ShieldCheck v-else :size="16" />{{ state.reviewSubmitting ? '正在提交...' : '提交审核' }}</button>
           </div>
         </div>
       </section>
     </div>
     <RunFieldsDialog :open="runDialogOpen" :run-id="state.run?.run_id || ''" :prefetched-result="state.result" @close="runDialogOpen = false" />
+    <div v-if="originalExpanded && originalPreview.url" class="dialog-backdrop" @click.self="originalExpanded = false"><section class="dialog original-preview-dialog" role="dialog" aria-modal="true" aria-label="查看发票原件"><header><strong>发票原件</strong><button class="icon-btn" type="button" title="关闭原件预览" aria-label="关闭原件预览" @click="originalExpanded = false"><X :size="17" /></button></header><img v-if="originalPreview.mimeType.startsWith('image/')" :src="originalPreview.url" alt="当前提取发票的完整原件" /><iframe v-else :src="originalPreview.url" title="当前提取发票 PDF 原件" referrerpolicy="no-referrer"></iframe></section></div>
     </template>
   </div>
 </template>
 
 <style scoped>
 .extraction-mode{display:inline-flex;border:1px solid var(--line,#d8dee6);border-radius:6px;overflow:hidden;margin:12px 0 4px}.extraction-mode button{border:0;background:transparent;padding:8px 14px;cursor:pointer}.extraction-mode button[aria-pressed="true"]{background:#206b65;color:#fff}
+.original-preview{margin-top:20px;padding-top:16px;border-top:1px solid var(--line,#d8dee6)}.original-preview-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.original-preview-head div{display:grid;gap:2px}.original-preview-head span{font-size:12px;color:var(--text-muted,#667085)}.original-preview-image{display:block;width:100%;max-height:360px;object-fit:contain;background:#f3f6f6}.original-preview-pdf{display:block;width:100%;height:360px;border:1px solid var(--line,#d8dee6)}.original-preview-dialog{width:min(1100px,96vw);max-height:94vh;display:flex;flex-direction:column}.original-preview-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px}.original-preview-dialog img{display:block;max-width:100%;max-height:calc(94vh - 80px);object-fit:contain;margin:auto}.original-preview-dialog iframe{width:100%;height:calc(94vh - 80px);border:0}
 </style>

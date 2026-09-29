@@ -5,7 +5,7 @@ const statusLabels = {
   pending: '待准入', approved: '已批准', quarantined: '已隔离', rejected: '已拒绝',
   suspended: '已暂停', invalidated: '已失效', processing: '处理中', completed: '已完成',
   failed: '失败', indexed: '已索引', open: '未解决', accepted: '已绑定',
-  review_required: '需审核', unresolved: '未解析', confirmed_correct: '确认正确',
+  review_required: '需审核', unresolved: '未解析', ignored: '已忽略', confirmed_correct: '确认正确',
   corrected: '已纠正', confirmed_incorrect: '确认错误', disabled: '已禁用',
   received: '已接收', pending_review: '待人工审核', idle: '未开始', active: '执行中',
   waiting: '等待后端', done: '已完成', not_reported: '未报告',
@@ -25,7 +25,7 @@ const statusLabels = {
   invalid: '无效',
   observed: '已观察到', not_observed: '未观察到',
   insufficient_evidence: '证据不足', demonstrated: '收益达标', not_demonstrated: '未证明收益',
-  segmenting: '正在分段', needs_boundary_review: '待确认边界',
+  segmenting: '正在分段', needs_boundary_review: '待确认边界', awaiting_submission: '待提交提取',
   too_many_invoices: '超过五张', extracting: '正在提取', dispatched: '已建立任务',
   queued: '排队中', proposed: '边界已确认', needs_review: '待确认边界',
 }

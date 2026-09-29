@@ -151,6 +151,14 @@ class FieldAliasRepository(Protocol):
 
         ...
 
+    async def list_matching_aliases(
+        self, tenant_id: str, schema_version: str, document_type: str,
+        canonical_field_path: str, normalized_alias: str,
+    ) -> tuple[FieldAlias, ...]:
+        """Find non-invalidated copies across tenant Catalog versions."""
+
+        ...
+
 
 class FieldAliasCandidateRepository(Protocol):
     """Persist candidate aggregates and support facts without indexing them."""
@@ -229,6 +237,11 @@ class FieldAliasCandidateRepository(Protocol):
         as_of: datetime,
     ) -> FieldAliasSupportSummary:
         """Compute distinct source counts inside the candidate's configured window."""
+
+        ...
+
+    async def count_sources(self, tenant_id: str, candidate_id: str) -> int:
+        """Count all persisted applications, independent of the support window."""
 
         ...
 

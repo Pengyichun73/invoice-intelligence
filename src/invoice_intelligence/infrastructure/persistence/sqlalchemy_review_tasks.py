@@ -98,6 +98,16 @@ class SQLAlchemyReviewTaskRepository:
             audit,
         )
 
+    async def resume_review_task(
+        self, tenant_id: str, review_id: str, *, reviewer_id: str,
+        expected_revision: int, lease_token: str, lease_expires_at: datetime,
+        now: datetime, audit: ReviewTaskAudit,
+    ) -> ReviewTask:
+        return await asyncio.to_thread(
+            self._resume_sync, tenant_id, review_id, reviewer_id,
+            expected_revision, lease_token, lease_expires_at, now, audit,
+        )
+
     async def reassign_review_task(
         self,
         tenant_id: str,
@@ -310,6 +320,22 @@ class SQLAlchemyReviewTaskRepository:
             "updated_at": now,
         }
         return self._transition(tenant_id, review_id, expected_revision, conditions, values, audit)
+
+    def _resume_sync(
+        self, tenant_id: str, review_id: str, reviewer_id: str,
+        expected_revision: int, lease_token: str, lease_expires_at: datetime,
+        now: datetime, audit: ReviewTaskAudit,
+    ) -> ReviewTask:
+        conditions = and_(
+            ReviewTaskRow.status == ReviewTaskStatus.CLAIMED.value,
+            ReviewTaskRow.assigned_reviewer_id == reviewer_id,
+            ReviewTaskRow.lease_expires_at > now,
+        )
+        return self._transition(
+            tenant_id, review_id, expected_revision, conditions,
+            {"lease_token": lease_token, "lease_expires_at": lease_expires_at,
+             "revision": expected_revision + 1, "updated_at": now}, audit,
+        )
 
     def _reassign_sync(
         self,

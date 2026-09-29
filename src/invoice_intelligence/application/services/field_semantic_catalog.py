@@ -19,6 +19,7 @@ from invoice_intelligence.domain.field_semantics import (
     FieldSemanticDefinition,
     FieldSemanticPromptCatalog,
     FieldSemanticPromptDefinition,
+    compact_field_label,
     normalize_field_label,
 )
 
@@ -205,27 +206,30 @@ class FieldSemanticCatalog(Generic[SchemaT]):
             catalog_version=catalog_version,
         )
         observed = normalize_field_label(evidence.normalized_label)
+        compact_observed = compact_field_label(observed)
         nearby = tuple(normalize_field_label(item) for item in evidence.nearby_text)
         direct: dict[str, tuple[FieldSemanticDefinition, tuple[str, ...], float]] = {}
         for definition in definitions:
             negative_matches = tuple(
                 alias
                 for alias in definition.negative_aliases
-                if normalize_field_label(alias.alias_text) == observed
+                if compact_field_label(alias.alias_text) == compact_observed
             )
             if negative_matches:
                 continue
             alias_ids = tuple(
                 alias.alias_id
                 for alias in definition.aliases
-                if normalize_field_label(alias.alias_text) == observed
+                if compact_field_label(alias.alias_text) == compact_observed
             )
             base_labels = {
                 normalize_field_label(definition.display_name),
                 normalize_field_label(definition.canonical_field_path),
                 normalize_field_label(definition.canonical_field_path.rsplit(".", 1)[-1]),
             }
-            base_match = observed in base_labels
+            base_match = compact_observed in {
+                compact_field_label(label) for label in base_labels
+            }
             if base_match or alias_ids:
                 direct[definition.canonical_field_path] = (
                     definition,

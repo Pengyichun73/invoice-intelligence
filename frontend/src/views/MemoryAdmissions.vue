@@ -55,6 +55,12 @@ const latestDeterministicAssessment = computed(() => detail.value?.assessments?.
 const failedSignals = computed(() => latestDeterministicAssessment.value?.signals?.filter(
   (signal) => signal.verdict === 'failed',
 ) || [])
+const approvalBlockers = computed(() => [
+  ...(!latestDeterministicAssessment.value ? ['缺少当前确定性质量评估'] : []),
+  ...(failedSignals.value.length ? [`确定性质量检查未通过：${failedSignals.value.map(signalLabel).join('、')}`] : []),
+  ...(detail.value?.open_conflicts?.length ? ['存在未解决的记忆冲突'] : []),
+  ...(detail.value && (!detail.value.is_reviewed || !detail.value.is_valid) ? ['案例审核事实无效'] : []),
+])
 
 async function refresh(detailId = null) {
   selectedIds.value = new Set()
@@ -84,11 +90,23 @@ const ADMISSION_FAILURES = Object.freeze({
   'Open memory conflicts must be resolved before approval': '存在未解决的记忆冲突',
   'Memory admission revision is stale': '修订号已变化',
   'Memory admission already has the requested status': '记录已处于目标状态',
+  'Only reviewed and valid examples may be approved': '案例审核事实无效，不能批准',
+})
+const ADMISSION_CONFLICT_CODES = Object.freeze({
+  assessment_missing: ADMISSION_FAILURES['A current deterministic quality assessment is required before approval'],
+  quality_failed: ADMISSION_FAILURES['Deterministic quality failures cannot be overridden by human approval'],
+  conflict_open: ADMISSION_FAILURES['Open memory conflicts must be resolved before approval'],
+  invalid_review_fact: ADMISSION_FAILURES['Only reviewed and valid examples may be approved'],
+  stale_revision: ADMISSION_FAILURES['Memory admission revision is stale'],
+  already_decided: ADMISSION_FAILURES['Memory admission already has the requested status'],
 })
 function failureLabel(item) {
   if (item instanceof ApiError) {
     if (item.status === 503 || item.status === 0) {
       return `服务端暂不可用，操作结果尚未确认；请先重新读取状态，勿重复提交。${item.traceId ? ` 技术关联标识：${item.traceId}` : ''}`
+    }
+    if (item.admissionConflict) {
+      return `${ADMISSION_CONFLICT_CODES[item.admissionConflict]}${item.traceId ? `；技术关联标识：${item.traceId}` : ''}`
     }
     return errorFeedback(item).message
   }
@@ -189,6 +207,7 @@ async function decide(reason) {
   action.busy = true
   operationMessage.value = ''
   operationError.value = ''
+  let persisted = false
   try {
     if (action.batch) {
       const result = await governanceApi.decideAdmissions(
@@ -196,11 +215,12 @@ async function decide(reason) {
         reason,
         selectedItems.value.map((item) => ({ admission_id: item.admission_id, expected_revision: item.revision })),
       )
-      operationMessage.value = `${action.type === 'reassess' ? '批量重新评估已入队' : '批量操作完成'}：成功 ${result.succeeded_count} 条，失败 ${result.failed_count} 条`
+      persisted = result.succeeded_count > 0
+      operationMessage.value = persisted ? `已保存 ${result.succeeded_count} 条治理决定；失败 ${result.failed_count} 条` : ''
       const failures = result.items.filter((item) => !item.succeeded)
       operationError.value = failures.map((item) => `${item.admission_id.slice(0, 8)}：${failureLabel(item)}`).join('；')
       if (failures.length) {
-        notices.warning('批量治理部分完成', `成功 ${result.succeeded_count} 条，失败 ${result.failed_count} 条。失败项仍保持原状态。`)
+        notices.warning(persisted ? '批量治理部分完成' : '批量治理全部失败', `成功 ${result.succeeded_count} 条，失败 ${result.failed_count} 条。失败项仍保持原状态。`)
       } else {
         notices.success('批量治理已完成', `已处理 ${result.succeeded_count} 条记忆准入记录。`, action.type === 'approve' ? {
           actionLabel: '查看案例库',
@@ -209,6 +229,7 @@ async function decide(reason) {
       }
     } else {
       const result = await governanceApi.decideAdmission(action.item.admission_id, action.type, reason, action.item.revision)
+      persisted = true
       operationMessage.value = result.trace_id
         ? `${action.type === 'reassess' ? '重新评估已入队' : '治理决定已保存'}，技术关联标识：${result.trace_id}`
         : `${action.type === 'reassess' ? '重新评估已入队' : '治理决定已保存'}；该历史重放未采集技术关联标识`
@@ -219,13 +240,13 @@ async function decide(reason) {
     }
     action.open = false
     await refresh(action.batch ? null : action.item.admission_id)
-    if (pager.state.error || detailError.value) {
+    if (persisted && (pager.state.error || detailError.value)) {
       notices.warning('操作已保存，但最新状态未读取', '请只刷新列表确认结果，不要重复提交治理决定。', {
         actionLabel: '重新读取',
         onAction: refresh,
       })
     }
-    if (action.type === 'reassess') {
+    if (persisted && action.type === 'reassess') {
       notices.warning('等待 Worker 评估', 'pending 是临时状态；若质量检查仍失败，记录会再次被隔离。')
     }
   } catch (error) {
@@ -239,7 +260,7 @@ async function decide(reason) {
         operationError.value = `确定性质量检查未通过：${failedSignals.value.map(signalLabel).join('、')}`
         notices.warning('批准已被质量门禁阻止', '请核对当前证据与失败信号。')
       } else {
-        notices.warning('数据已由其他治理人员更新', '已读取最新状态，请重新核对后提交。')
+        notices.warning('治理决定未保存', `${failureLabel(error)}；已读取最新状态。`)
       }
     } else {
       await refresh(action.batch ? null : action.item?.admission_id)
@@ -281,7 +302,8 @@ onMounted(refresh)
               <label class="record-selector" @click.stop><input type="checkbox" :checked="selectedIds.has(item.admission_id)" :disabled="!['pending','quarantined'].includes(item.status)" @change="toggleSelection(item, $event.target.checked)"><span>{{ String(index + 1).padStart(2, '0') }}</span></label>
               <article @click="select(item)">
                 <header><code>{{ item.field_path }}</code><StatusBadge :value="item.status" /></header>
-                <p class="value-preview">解析值：{{ formatFieldValue(item.field_path, item.model_value) }}</p>
+                <p class="value-preview">{{ item.label_type === 'confirmed_incorrect' ? '人工审核：已否定候选' : '人工审核值：' + (item.reviewed_value === null ? '已设为空' : formatFieldValue(item.field_path, item.reviewed_value)) }}</p>
+                <p v-if="item.label_type === 'corrected'">修正前模型值：{{ formatFieldValue(item.field_path, item.model_value) }}</p>
                 <p>文档 {{ item.document_id.slice(0, 8) }} · Run {{ item.run_id.slice(0, 12) }} · 第 {{ item.evidence_reference?.page_number || '?' }} 页</p>
                 <footer><span>{{ displayLabel(item.document_type, 'document_type') }} · {{ displayLabel(item.label_type, 'label_type') }}</span><span>修订号 {{ item.revision }} · {{ formatDate(item.updated_at) }}</span></footer>
               </article>
@@ -306,13 +328,13 @@ onMounted(refresh)
               <dl class="meta-list columns"><div><dt>准入记录</dt><dd>{{ detail.admission_id }}</dd></div><div><dt>原审核人</dt><dd>{{ detail.source_reviewer_id }}</dd></div><div><dt>策略版本</dt><dd>{{ detail.policy_version }}</dd></div><div><dt>数据结构版本</dt><dd>{{ detail.schema_version }}</dd></div><div><dt>修订号</dt><dd>{{ detail.revision }}</dd></div><div><dt>开放冲突</dt><dd>{{ detail.open_conflicts?.length || 0 }}</dd></div></dl>
             </details>
             <h3 class="subheading">质量评估（分数不是概率）</h3>
-            <div v-if="failedSignals.length" class="alert error"><span>当前确定性质量检查未通过：{{ failedSignals.map(signalLabel).join('、') }}。不能批准此案例。</span></div>
+            <div v-if="approvalBlockers.length" class="alert error"><span>当前不能批准：{{ approvalBlockers.join('；') }}。</span></div>
             <article v-for="assessment in detail.assessments" :key="assessment.assessment_id" class="assessment"><header><strong>{{ displayLabel(assessment.source, 'assessment_source') }}</strong><StatusBadge :value="assessment.recommendation" /></header><div class="score-line">质量分数 {{ formatScore(assessment.quality_score) }} · {{ assessment.advisory_only ? '仅模型建议' : '确定性评估' }}</div><div class="signal-list"><div v-for="signal in assessment.signals" :key="`${assessment.assessment_id}-${signal.code}`"><StatusBadge :value="signal.verdict" /><span>{{ signalLabel(signal) }}</span></div></div><footer>风险依据 {{ assessment.reason_codes.length }} 项 · {{ assessment.model_version || '无模型' }} · {{ assessment.prompt_version || '无提示词版本' }} · {{ formatDate(assessment.assessed_at) }}</footer></article>
             <h3 v-if="detail.open_conflicts?.length" class="subheading">开放冲突</h3>
             <div v-if="detail.open_conflicts?.length" class="record-list"><article v-for="conflict in detail.open_conflicts" :key="conflict.conflict_id"><header><strong>{{ displayLabel(conflict.conflict_type, 'conflict_type') }}</strong><StatusBadge :value="conflict.status" /></header><p>风险依据 {{ conflict.reason_codes.length }} 项；候选字段 {{ conflict.candidate_field_paths.join('、') || '未记录' }}</p><footer>证据引用 {{ conflict.evidence_references.length }} 条（敏感原值隐藏）</footer></article></div>
             <h3 class="subheading">最终决策历史</h3>
             <div class="timeline"><div v-for="decision in detail.decisions" :key="decision.decision_id"><StatusBadge :value="decision.status" /><div><strong>{{ decision.decided_by }}</strong><p>{{ decision.reason }}</p><small>修订号 {{ decision.revision }} · {{ formatDate(decision.decided_at) }}</small></div></div></div>
-            <div v-if="['pending','quarantined'].includes(detail.status)" class="button-row"><button v-if="detail.status === 'quarantined'" class="secondary-btn" @click="openAction('reassess', detail)"><RotateCcw :size="15" />重新评估</button><button v-if="detail.status === 'pending'" class="secondary-btn" @click="openAction('quarantine', detail)"><ShieldAlert :size="15" />隔离</button><button class="secondary-btn danger-text" @click="openAction('reject', detail)"><XCircle :size="15" />拒绝</button><button class="primary-btn" :disabled="failedSignals.length > 0" :title="failedSignals.length ? '确定性质量检查未通过' : undefined" @click="openAction('approve', detail)"><ShieldCheck :size="15" />批准准入</button></div>
+            <div v-if="['pending','quarantined'].includes(detail.status)" class="button-row"><button v-if="detail.status === 'quarantined'" class="secondary-btn" @click="openAction('reassess', detail)"><RotateCcw :size="15" />重新评估</button><button v-if="detail.status === 'pending'" class="secondary-btn" @click="openAction('quarantine', detail)"><ShieldAlert :size="15" />隔离</button><button class="secondary-btn danger-text" @click="openAction('reject', detail)"><XCircle :size="15" />拒绝</button><button class="primary-btn" :disabled="approvalBlockers.length > 0" :title="approvalBlockers.join('；') || undefined" @click="openAction('approve', detail)"><ShieldCheck :size="15" />批准准入</button></div>
           </template>
         </ResourceState>
       </section>

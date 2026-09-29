@@ -1,13 +1,22 @@
-import { DEFAULT_REQUEST_TIMEOUT_MS, get, write } from './client.js'
+import { DEFAULT_REQUEST_TIMEOUT_MS, get, getBlob, write } from './client.js'
 
 const memory = '/api/v1/memory'
 const semantics = '/api/v1/field-semantics'
+const aliasAnnotations = `${semantics}/annotations`
 const evaluations = '/api/v1/evaluations'
 const training = '/api/v1/training/jobs'
 const promotion = '/api/v1/model-promotion'
 const transactions = '/api/v1/transactions'
 
 export const governanceApi = {
+  aliasSources: (offset = 0) => get(`${aliasAnnotations}/sources`, { offset, limit: 30 }),
+  aliasSource: (runId) => get(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}`),
+  aliasPage: (runId, page) => getBlob(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}/pages/${page}`),
+  aliasOcr: (runId, page) => get(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}/pages/${page}/ocr`),
+  aliasLabels: (runId) => get(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}/labels`),
+  submitAliasLabel: (runId, body) => write(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}/labels`, { body }),
+  requestAliasSuggestions: (runId) => write(`${aliasAnnotations}/sources/${encodeURIComponent(runId)}/suggestions`),
+  aliasSuggestionJob: (jobId) => get(`${aliasAnnotations}/jobs/${encodeURIComponent(jobId)}`),
   admissions: (params, options = {}) => get(`${memory}/admissions`, params, {
     timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
     ...options,
@@ -54,6 +63,10 @@ export const governanceApi = {
     `${semantics}/aliases/${encodeURIComponent(id)}/${action}`,
     { body: { reason, expected_revision: expectedRevision } },
   ),
+  decideCatalogAlias: (id, action, reason) => write(
+    `${semantics}/catalog-aliases/${encodeURIComponent(id)}/${action}`,
+    { body: { reason } },
+  ),
   rebuildIndex: (body) => write(`${memory}/indexes/rebuild`, { body }),
   index: (version) => get(
     `${memory}/indexes/${encodeURIComponent(version)}`,
@@ -71,6 +84,11 @@ export const governanceApi = {
   rebuildFieldSemanticIndex: (body) => write(`${semantics}/indexes/rebuild`, { body }),
   fieldSemanticIndex: (version) => get(
     `${semantics}/indexes/${encodeURIComponent(version)}`,
+    undefined,
+    { timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
+  ),
+  fieldSemanticIndexHealth: (version) => get(
+    `${semantics}/indexes/${encodeURIComponent(version)}/health`,
     undefined,
     { timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
   ),

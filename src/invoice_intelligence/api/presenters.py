@@ -14,6 +14,7 @@ from invoice_intelligence.api.schemas.memory import (
     FieldContextAnchorResponse,
     FieldSemanticConflictListResponse,
     FieldSemanticDefinitionResponse,
+    FieldSemanticIndexHealthResponse,
     FieldSemanticIndexResponse,
     FieldSemanticListResponse,
     FieldSemanticProjectionExecutionResponse,
@@ -59,6 +60,9 @@ from invoice_intelligence.application.ports.business_persistence import (
     ReviewTaskRecord,
 )
 from invoice_intelligence.application.ports.observability import OCRMetricsSummary
+from invoice_intelligence.application.services.field_semantic_index_projection import (
+    FieldSemanticIndexHealth,
+)
 from invoice_intelligence.application.services.memory_governance import (
     FieldAliasDecisionResult,
     FieldAliasGovernanceItem,
@@ -491,6 +495,7 @@ def _present_field_alias_candidate(
             distinct_templates=support.distinct_templates,
             distinct_reviewers=support.distinct_reviewers,
         ),
+        application_count=item.application_count,
         source_reviewer_count=item.source_reviewer_count,
         conflict_ids=item.conflict_ids,
         submitted_at=candidate.submitted_at,
@@ -516,9 +521,9 @@ def _present_field_semantic_definition(
         display_name=definition.display_name,
         description=definition.description,
         value_type=definition.value_type,
-        aliases=tuple(_present_field_alias(item) for item in definition.aliases),
+        aliases=tuple(present_field_alias(item) for item in definition.aliases),
         negative_aliases=tuple(
-            _present_field_alias(item) for item in definition.negative_aliases
+            present_field_alias(item) for item in definition.negative_aliases
         ),
         context_anchors=tuple(
             _present_field_context_anchor(item) for item in definition.context_anchors
@@ -528,7 +533,7 @@ def _present_field_semantic_definition(
     )
 
 
-def _present_field_alias(alias: FieldAlias) -> FieldAliasResponse:
+def present_field_alias(alias: FieldAlias) -> FieldAliasResponse:
     return FieldAliasResponse(
         alias_id=alias.alias_id,
         alias_text=alias.alias_text,
@@ -709,6 +714,17 @@ def present_field_semantic_index(
         retired_at=index.retired_at,
         invalidated_at=index.invalidated_at,
         invalidated_reason=index.invalidated_reason,
+    )
+
+
+def present_field_semantic_index_health(
+    health: FieldSemanticIndexHealth,
+) -> FieldSemanticIndexHealthResponse:
+    return FieldSemanticIndexHealthResponse(
+        index_version=health.index_version.value,
+        status=health.status,
+        reason_code=health.reason_code,
+        checked_at=health.checked_at,
     )
 
 

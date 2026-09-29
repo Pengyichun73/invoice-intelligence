@@ -37,7 +37,7 @@ mock Adapter。外部失败追加 PostgreSQL attempt/audit，不回滚识别或�
 ## 2. 不可变架构原则
 
 1. Python 3.12 和 `src` layout。
-2. `InvoiceExtraction` 是只读的固定 19 字段业务 Entity Schema，字段和类型不能被技术元数据污染。
+2. `InvoiceExtraction` 是当前固定 18 字段业务 Entity Schema，字段和类型不能被技术元数据污染。
 3. `tenant_id`、模型版本、索引版本、Prompt 版本、审批状态和字段别名属于技术元数据。
 4. 使用一个确定性的 LangGraph Workflow，所有路由由 Python 条件决定。
 5. PostgreSQL 是审核事实、案例、目录、索引状态、评估和训练注册信息的唯一事实源。
@@ -77,7 +77,7 @@ mock Adapter。外部失败追加 PostgreSQL attempt/audit，不回滚识别或�
 
 ### 3.3 Vision Extraction
 
-Vision Provider 返回严格 Pydantic/JSON Schema 校验后的 `InvoiceExtraction`。当前 Schema 是 `docs/invoice-schema.md` 定义的固定 19 字段对象，字段采用 required-but-nullable。视觉证据不足时可以返回 `null`、候选和异常，不能用历史值填补。
+Vision Provider 返回严格 Pydantic/JSON Schema 校验后的 `InvoiceExtraction`。当前 Schema 是 `docs/invoice-schema.md` 定义的固定 18 字段对象，字段采用 required-but-nullable。视觉证据不足时可以返回 `null`、候选和异常，不能用历史值填补。
 
 当前支持 OpenAI Provider 和千问兼容 Provider。Provider 只在 `infrastructure` 层实现，支持超时、有限指数退避、临时错误重试、限流、熔断、脱敏和请求审计，不保存 Chain-of-Thought。
 
@@ -132,7 +132,7 @@ quarantined -> rejected
 
 状态含义：
 
-- `pending`：已形成候选，等待质量评估和二级审批；
+- `pending`：已形成候选，等待质量评估和具备模块权限的治理决定；
 - `approved`：满足策略、可投影到 Milvus；
 - `quarantined`：证据不足、风险高或存在冲突，暂不检索；
 - `rejected`：确定性门禁失败；
@@ -206,7 +206,7 @@ Dynamic Few-shot Prompt 固定分为：
 
 远程请求具备超时、指数退避、临时错误重试、限流、并发上限、熔断、脱敏和审计。日志不记录完整发票、Base64、API Key、完整 Prompt 或模型内部推理。每次检索生成 trace ID，并记录索引、模型、Prompt、阈值版本和阶段耗时。
 
-生产环境还需要接入真实认证/RBAC、二级审批人、租户删除和数据保留策略。开发环境的 `INVOICE_INTELLIGENCE_DEV_TENANT_ID` 只能用于本机测试。
+生产环境还需要接入真实认证/RBAC、租户删除和数据保留策略。开发环境的 `INVOICE_INTELLIGENCE_DEV_TENANT_ID` 只能用于本机测试。
 
 ## 8. 数据存储边界
 
@@ -321,7 +321,7 @@ Training RBAC、Compose 数据库 secret/DSN、Transaction 来源/幂等/CAS 与
 
 ### 阶段 B：启用可信记忆
 
-由治理人员处理 `pending` 准入任务，建立二级审批和 Reviewer 可靠性流程；启用 Milvus 投影、版本 Alias、重建和回滚；观察空检索、正负命中和误导检索指标。
+由具备模块权限的治理人员处理 `pending` 准入任务，建立 Reviewer 可靠性流程；启用 Milvus 投影、版本 Alias、重建和回滚；观察空检索、正负命中和误导检索指标。
 
 ### 阶段 C：启用字段语义绑定
 
@@ -346,7 +346,7 @@ Training RBAC、Compose 数据库 secret/DSN、Transaction 来源/幂等/CAS 与
 3. 将“公司名”等自然语言标签绑定到 Schema 候选，并在歧义时显示候选而不是误填；
 4. 在有足够证据时检索同租户已审批的正确例、纠错例和负例；
 5. 在证据不足或来源冲突时请求人工确认；
-6. 将明确审核事实沉淀为待准入记忆，由确定性规则和二级审批控制是否长期使用；
+6. 将明确审核事实沉淀为待准入记忆，由确定性规则和授权治理决定控制是否长期使用；
 7. 通过索引、模型、Prompt 和阈值版本追踪每次结果；
 8. 通过离线指标判断记忆是否真正减少错误，并支持回滚到上一版本。
 

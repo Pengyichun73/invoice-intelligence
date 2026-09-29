@@ -32,7 +32,7 @@ def summarize_paired_judgments(rows: Sequence[dict[str, Any]]) -> dict[str, Any]
             raise ValueError("Paired judgment has unavailable OCR")
         fields = row.get("fields")
         if not isinstance(fields, dict) or set(fields) != FIELD_PATHS:
-            raise ValueError("Paired judgment requires all 19 fields")
+            raise ValueError("Paired judgment requires every current Schema field")
         for judgment in fields.values():
             if not isinstance(judgment, dict) or any(
                 type(judgment.get(key)) is not bool

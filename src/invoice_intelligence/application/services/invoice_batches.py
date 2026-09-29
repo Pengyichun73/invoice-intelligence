@@ -1,6 +1,8 @@
 """Bounded invoice batch orchestration without changing the single-invoice workflow."""
 
+import logging
 from dataclasses import replace
+from hashlib import sha256
 
 from invoice_intelligence.application.errors import (
     BadRequestError,
@@ -20,6 +22,8 @@ from invoice_intelligence.application.services.idempotency import normalize_idem
 from invoice_intelligence.domain.document import DocumentProcessingLimits, UploadDocument
 from invoice_intelligence.domain.extraction import OCRProviderStatus
 from invoice_intelligence.domain.invoice_batch import InvoiceGroup, InvoiceRegion, validate_groups
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class InvoiceBatchService:
@@ -72,6 +76,12 @@ class InvoiceBatchService:
         await self._repository.submit(batch_id, tenant_id, revision)
         return await self.get(batch_id, tenant_id)
 
+    async def start_extraction(self, batch_id: str, tenant_id: str, revision: int) -> dict:
+        if self._extractor is None:
+            raise ServiceUnavailableError("Invoice batch extraction is not configured")
+        await self._repository.start_extraction(batch_id, tenant_id, revision)
+        return await self.get(batch_id, tenant_id)
+
     async def get(self, batch_id: str, tenant_id: str) -> dict:
         return await self._repository.get(batch_id, tenant_id)
 
@@ -89,7 +99,7 @@ class InvoiceBatchService:
         file = next((item for item in batch["files"] if item["file_id"] == file_id), None)
         if file is None:
             raise ResourceNotFoundError("Invoice batch file was not found")
-        if file["status"] != "needs_review" or file["page_count"] is None:
+        if file["status"] not in ("needs_review", "proposed") or file["page_count"] is None:
             raise ResourceConflictError("Invoice boundaries are not awaiting confirmation")
         validate_groups(groups, file["page_count"])
         await self._repository.confirm(
@@ -164,14 +174,26 @@ class InvoiceBatchService:
         if self._extractor is None:
             raise ServiceUnavailableError("Invoice batch extraction is not configured")
         for batch_id, tenant_id in await self._repository.ready_batches():
-            items = await self._repository.prepare_items(batch_id, tenant_id)
-            if items is None:
+            try:
+                await self._dispatch_batch(batch_id, tenant_id)
+            except Exception as exc:
+                _LOGGER.error("Invoice batch dispatch failed", extra={
+                    "batch_id": batch_id, "error_type": type(exc).__name__,
+                })
+
+    async def _dispatch_batch(self, batch_id: str, tenant_id: str) -> None:
+        items = await self._repository.prepare_items(batch_id, tenant_id)
+        if items is None:
+            return
+        batch = await self.get(batch_id, tenant_id)
+        files = {file["file_id"]: file for file in batch["files"]}
+        for item in items:
+            if item["run_id"]:
                 continue
-            batch = await self.get(batch_id, tenant_id)
-            files = {file["file_id"]: file for file in batch["files"]}
-            for item in items:
-                if item["run_id"]:
-                    continue
+            derived_pages = item.get("derived_pages") or []
+            if item["document_id"]:
+                child_document_id = item["document_id"]
+            else:
                 source = files[item["file_id"]]
                 document = await self._documents.get_document(source["document_id"], tenant_id)
                 if document is None:
@@ -206,20 +228,21 @@ class InvoiceBatchService:
                 )]
                 child = await self._ingestion.ingest(
                     UploadDocument(crop.filename, crop.mime_type, crop.content),
-                    idempotency_key=f"{item['item_id']}-document",
+                    idempotency_key=f"{item['item_id']}-document-{sha256(crop.content).hexdigest()}",
                     tenant_id=tenant_id,
                 )
+                child_document_id = child.document_id
                 await self._repository.set_item(
-                    item["item_id"], tenant_id, child.document_id, None, derived_pages,
+                    item["item_id"], tenant_id, child_document_id, None, derived_pages,
                 )
-                run = await self._extractor.extract_document(
-                    child.document_id, tenant_id,
-                    idempotency_key=f"{item['item_id']}-run-{item['run_attempt']}",
-                )
-                await self._repository.set_item(
-                    item["item_id"], tenant_id, child.document_id, run.run_id,
-                    derived_pages,
-                )
+            run = await self._extractor.extract_document(
+                child_document_id, tenant_id,
+                idempotency_key=f"{item['item_id']}-run-{item['run_attempt']}-{child_document_id}",
+            )
+            await self._repository.set_item(
+                item["item_id"], tenant_id, child_document_id, run.identity.run_id,
+                derived_pages,
+            )
 
     @staticmethod
     def _encode_groups(groups: tuple[InvoiceGroup, ...]) -> list[dict]:

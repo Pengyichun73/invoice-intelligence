@@ -160,6 +160,31 @@ class ReviewTaskService:
             ),
         )
 
+    async def resume(
+        self, context: TrustedTenantContext, identifier: str, *,
+        expected_revision: int,
+    ) -> ReviewTask:
+        task = await self.get_task(context, identifier)
+        now = self._now()
+        if (
+            task.status is not ReviewTaskStatus.CLAIMED
+            or task.assigned_reviewer_id != context.actor_id
+            or task.lease_expires_at is None
+            or task.lease_expires_at <= now
+        ):
+            raise ResourceConflictError("Review task cannot be resumed by this reviewer")
+        return await self._repository.resume_review_task(
+            context.tenant_id, task.review_id, reviewer_id=context.actor_id,
+            expected_revision=expected_revision, lease_token=token_hex(32),
+            lease_expires_at=now + timedelta(seconds=self._config.default_lease_seconds),
+            now=now,
+            audit=self._audit(
+                context, task, ReviewTaskAuditAction.RESUME,
+                ReviewTaskStatus.CLAIMED, expected_revision + 1,
+                "review_resumed", target_reviewer_id=context.actor_id, now=now,
+            ),
+        )
+
     async def reassign(
         self,
         context: TrustedTenantContext,

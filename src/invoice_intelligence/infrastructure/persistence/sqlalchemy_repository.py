@@ -1404,13 +1404,21 @@ class SQLAlchemyBusinessRepository:
             evidence_id = item.get("evidence_id")
             field_path = item.get("selected_canonical_field_path")
             reason = item.get("reason")
-            if not all(isinstance(value, str) for value in (evidence_id, field_path, reason)):
+            action = item.get("action", "map")
+            if (
+                not isinstance(evidence_id, str)
+                or not isinstance(reason, str)
+                or action not in ("map", "ignore")
+                or (action == "map" and not isinstance(field_path, str))
+                or (action == "ignore" and field_path is not None)
+            ):
                 raise WorkflowPersistenceError("Persisted field binding is invalid")
             bindings.append(
                 FieldBindingReviewDecision(
                     evidence_id=cast(str, evidence_id),
-                    selected_canonical_field_path=cast(str, field_path),
+                    selected_canonical_field_path=cast(str | None, field_path),
                     reason=cast(str, reason),
+                    action="ignore" if action == "ignore" else "map",
                 )
             )
         return HumanCorrection(
@@ -1624,6 +1632,7 @@ class SQLAlchemyBusinessRepository:
                     "evidence_id": item.evidence_id,
                     "selected_canonical_field_path": (item.selected_canonical_field_path),
                     "reason": item.reason,
+                    "action": item.action,
                 }
                 for item in correction.field_bindings
             ],

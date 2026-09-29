@@ -118,6 +118,19 @@ async def get_batch(
     return InvoiceBatchResponse.model_validate(await service.get(batch_id, context.tenant_id))
 
 
+@router.post("/{batch_id}/start-extraction", status_code=status.HTTP_202_ACCEPTED,
+             response_model=InvoiceBatchResponse)
+async def start_batch_extraction(
+    batch_id: Annotated[str, Path(min_length=1)],
+    body: _Revision,
+    service: BatchServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> InvoiceBatchResponse:
+    return InvoiceBatchResponse.model_validate(
+        await service.start_extraction(batch_id, context.tenant_id, body.expected_revision)
+    )
+
+
 @router.get("/{batch_id}/files/{file_id}/pages/{page_number}", response_class=Response)
 async def preview_page(
     batch_id: Annotated[str, Path(min_length=1)],

@@ -2,7 +2,7 @@ import { accessToken } from '../auth/session.js'
 
 const STATUS_MESSAGES = {
   400: '请求参数不符合接口要求',
-  403: '无权限执行此操作，或二级审批人与原审核人冲突',
+  403: '无权限执行此操作',
   404: '请求的记录不存在',
   409: '数据已发生变化，请刷新后重试',
   422: '请求字段校验失败',
@@ -37,7 +37,7 @@ export const INVOICE_FIELDS = Object.freeze({
   invoice_number: '发票号', po_number: 'PO号', bookkeeping_datetime: '入账日期', buyer_name: '购方名称',
   attribute_1: '供应商编号', seller_name: '销货方名称', invoice_total_amount: '金额',
   invoice_total_tax_amount: '税额', invoice_total_tax_price: '价税合计', invoice_date: '开票日期',
-  currency: '币种', is_seal: 'DN/CN', attribute_2: '其他', invoice_remark: '发票备注',
+  currency: '币种', is_seal: 'DN/CN', invoice_remark: '发票备注',
   batch_code: '批次号', voucher_number: '凭证号',
 })
 
@@ -72,7 +72,7 @@ const DISPLAY_LABELS = {
     pending: '待准入', approved: '已批准', quarantined: '已隔离', rejected: '已拒绝',
     suspended: '已暂停', invalidated: '已失效', processing: '处理中', completed: '已完成',
     failed: '失败', indexed: '已登记索引', open: '待处理', resolved: '已解决', dismissed: '已忽略',
-    segmenting: '识别票据边界', needs_boundary_review: '待确认边界', too_many_invoices: '超过五张',
+    segmenting: '识别票据边界', needs_boundary_review: '待确认边界', awaiting_submission: '待提交提取', too_many_invoices: '超过五张',
     extracting: '正在登记提取', dispatched: '已登记提取', queued: '排队中', proposed: '边界已识别',
     needs_review: '待确认边界', received: '已接收', pending_review: '待人工审核',
   },
@@ -132,6 +132,23 @@ export class ApiError extends Error {
     this.status = status
     this.code = code
     this.payload = null
+    const safeAliasReasons = {
+      'Alias already exists in the current field catalog': 'already_exists',
+      'Alias already has a governance candidate': 'already_exists',
+      'Alias candidate has unresolved competing field mappings': 'unresolved_mapping',
+      'Alias collides with a canonical field label and cannot be promoted': 'canonical_collision',
+      'Alias candidate revision is stale': 'stale_revision',
+    }
+    this.aliasConflict = status === 409 ? safeAliasReasons[payload?.message] || null : null
+    const safeAdmissionReasons = {
+      'A current deterministic quality assessment is required before approval': 'assessment_missing',
+      'Deterministic quality failures cannot be overridden by human approval': 'quality_failed',
+      'Open memory conflicts must be resolved before approval': 'conflict_open',
+      'Only reviewed and valid examples may be approved': 'invalid_review_fact',
+      'Memory admission revision is stale': 'stale_revision',
+      'Memory admission already has the requested status': 'already_decided',
+    }
+    this.admissionConflict = status === 409 ? safeAdmissionReasons[payload?.message] || null : null
     this.fieldErrors = fieldErrors
     this.traceId = traceId
     this.recovery = code === 'request_timeout'

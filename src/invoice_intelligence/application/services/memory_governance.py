@@ -33,6 +33,7 @@ from invoice_intelligence.application.ports.business_persistence import (
     IdempotencyStatus,
 )
 from invoice_intelligence.application.ports.evaluation import EvaluationRunRepository
+from invoice_intelligence.application.ports.field_alias_annotations import FieldAliasAnnotationRepository
 from invoice_intelligence.application.ports.examples import IndexProjectionRepository
 from invoice_intelligence.application.ports.field_semantics import (
     FieldAliasCandidateRepository,
@@ -56,6 +57,7 @@ from invoice_intelligence.application.services.field_semantic_catalog import (
     FieldSemanticCatalog,
 )
 from invoice_intelligence.application.services.field_semantic_index_projection import (
+    FieldSemanticIndexHealth,
     FieldSemanticIndexProjectionService,
     FieldSemanticProjectionBatchResult,
 )
@@ -84,6 +86,7 @@ from invoice_intelligence.domain.examples import (
     ReviewedExample,
 )
 from invoice_intelligence.domain.field_semantics import (
+    FieldAlias,
     FieldAliasCandidate,
     FieldAliasStatus,
     FieldAliasSupportSummary,
@@ -293,6 +296,7 @@ class MemoryAdmissionBatchDecisionResult:
 class FieldAliasGovernanceItem:
     candidate: FieldAliasCandidate
     support: FieldAliasSupportSummary
+    application_count: int
     source_reviewer_count: int
     conflict_ids: tuple[str, ...]
 
@@ -351,11 +355,11 @@ class MemoryGovernanceService:
         admission_policy_version: str,
         conflict_resolution_policy_version: str,
         schema_version: str,
-        require_distinct_second_reviewer: bool,
         ocr_metrics_repository: OCRMetricsRepository | None = None,
         field_semantic_projection_service: (
             FieldSemanticIndexProjectionService[Any] | None
         ) = None,
+        alias_annotation_repository: FieldAliasAnnotationRepository | None = None,
     ) -> None:
         self._examples = example_repository
         self._governance = governance_repository
@@ -380,9 +384,9 @@ class MemoryGovernanceService:
             "schema_version",
             schema_version,
         )
-        self._require_distinct_second_reviewer = require_distinct_second_reviewer
         self._ocr_metrics = ocr_metrics_repository
         self._field_semantic_projection = field_semantic_projection_service
+        self._alias_annotations = alias_annotation_repository
 
     async def get_ocr_metrics(
         self,
@@ -434,28 +438,45 @@ class MemoryGovernanceService:
         service = self._field_semantic_projection
         if service is None:
             raise ServiceUnavailableError("Field semantic projection is not configured")
-        version = IndexVersion(self._normalize_identifier("index_version", index_version))
-        await service.register_index_version(
-            context.tenant_id,
-            version,
-            self._normalize_identifier("schema_version", schema_version),
-            FieldSemanticCatalogVersion(
-                self._normalize_identifier("catalog_version", catalog_version)
-            ),
-            ModelVersion(
-                self._normalize_identifier("dense_model_version", dense_model_version)
-            ),
-            (
-                ModelVersion(
-                    self._normalize_identifier(
-                        "sparse_model_version",
-                        sparse_model_version,
-                    )
-                )
-                if sparse_model_version is not None
-                else None
-            ),
+        normalized_schema_version = self._normalize_identifier(
+            "schema_version", schema_version
         )
+        if normalized_schema_version != self._schema_version:
+            raise BadRequestError(
+                f"schema_version must match the current Schema: {self._schema_version}"
+            )
+        version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        try:
+            await service.register_index_version(
+                context.tenant_id,
+                version,
+                normalized_schema_version,
+                FieldSemanticCatalogVersion(
+                    self._normalize_identifier("catalog_version", catalog_version)
+                ),
+                ModelVersion(
+                    self._normalize_identifier("dense_model_version", dense_model_version)
+                ),
+                (
+                    ModelVersion(
+                        self._normalize_identifier(
+                            "sparse_model_version",
+                            sparse_model_version,
+                        )
+                    )
+                    if sparse_model_version is not None
+                    else None
+                ),
+            )
+        except ValueError as exc:
+            if str(exc) not in {
+                "Field semantic catalog version is absent or invalidated",
+                "Field semantic catalog contains no projectable definitions",
+            }:
+                raise
+            raise BadRequestError(
+                "Field semantic catalog version has no projectable definitions"
+            ) from exc
         index = await service.get_index_version(context.tenant_id, version)
         if index is None:
             raise ResourceNotFoundError("Field semantic index version was not found")
@@ -476,6 +497,20 @@ class MemoryGovernanceService:
             raise ResourceNotFoundError("Field semantic index version was not found")
         return index
 
+    async def get_field_semantic_index_health(
+        self,
+        context: TrustedTenantContext,
+        index_version: str,
+    ) -> FieldSemanticIndexHealth:
+        self._require(context, MemoryPermission.READ)
+        service = self._field_semantic_projection
+        if service is None:
+            raise ServiceUnavailableError("Field semantic projection is not configured")
+        version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        if await service.get_index_version(context.tenant_id, version) is None:
+            raise ResourceNotFoundError("Field semantic index version was not found")
+        return await service.check_index_health(context.tenant_id, version)
+
     async def activate_field_semantic_index(
         self,
         context: TrustedTenantContext,
@@ -486,6 +521,16 @@ class MemoryGovernanceService:
         if service is None:
             raise ServiceUnavailableError("Field semantic projection is not configured")
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        index = await service.get_index_version(context.tenant_id, version)
+        if index is None:
+            raise ResourceNotFoundError("Field semantic index version was not found")
+        contains_new_annotations = (
+            await self._alias_annotations.has_promoted_annotation(
+                context.tenant_id, index.catalog_version.value)
+            if self._alias_annotations is not None else False
+        )
+        if contains_new_annotations:
+            raise ResourceConflictError("Alias catalog holdout evaluation is not configured")
         try:
             await service.activate_index_version(context.tenant_id, version)
         except ValueError as exc:
@@ -502,8 +547,9 @@ class MemoryGovernanceService:
             raise ServiceUnavailableError("Field semantic projection is not configured")
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
         target = await service.get_index_version(context.tenant_id, version)
-        if target is None or not target.is_valid or not target.ready_for_activation:
-            raise ResourceConflictError("Rollback target is not a fully verified valid index")
+        if (target is None or not target.is_valid or not target.ready_for_activation
+                or target.activated_at is None):
+            raise ResourceConflictError("Rollback target is not a previously activated valid index")
         await service.activate_index_version(context.tenant_id, version)
         return target
 
@@ -805,14 +851,6 @@ class MemoryGovernanceService:
         if current.status is target_status:
             raise ResourceConflictError("Memory admission already has the requested status")
         self._validate_human_admission_transition(current.status, target_status)
-        if (
-            self._require_distinct_second_reviewer
-            and context.actor_id == example.reviewer_id
-        ):
-            raise ResourceConflictError(
-                "The second reviewer must differ from the original reviewer"
-            )
-
         assessments = await self._admissions.list_assessments(
             context.tenant_id,
             current.example_id,
@@ -1164,22 +1202,6 @@ class MemoryGovernanceService:
             )
         if conflict.status is not expected_status:
             raise ResourceConflictError("Memory conflict status is stale")
-        if self._require_distinct_second_reviewer:
-            source_reviewers: set[str] = set()
-            for example_id in conflict.example_ids:
-                example = await self._get_example(context.tenant_id, example_id)
-                source_reviewers.add(example.reviewer_id)
-            for candidate_id in conflict.field_alias_candidate_ids:
-                source_reviewers.update(
-                    await self._field_alias_candidates.list_source_reviewer_ids(
-                        context.tenant_id,
-                        candidate_id,
-                    )
-                )
-            if context.actor_id in source_reviewers:
-                raise ResourceConflictError(
-                    "The conflict reviewer must differ from the source reviewer"
-                )
         is_field_mapping_conflict = bool(conflict.candidate_field_paths)
         if target_status is MemoryConflictStatus.RESOLVED:
             if is_field_mapping_conflict and selected_path is None:
@@ -1340,17 +1362,6 @@ class MemoryGovernanceService:
             context.tenant_id,
             alias_id,
         )
-        source_reviewers = await self._field_alias_candidates.list_source_reviewer_ids(
-            context.tenant_id,
-            alias_id,
-        )
-        if (
-            self._require_distinct_second_reviewer
-            and context.actor_id in source_reviewers
-        ):
-            raise ResourceConflictError(
-                "The alias approver must differ from every source mapping reviewer"
-            )
         idempotency_hash = sha256(key.encode("utf-8")).hexdigest()
         action = GovernanceAction.APPROVE_FIELD_ALIAS
         audit_event = self._audit_event_from_hash(
@@ -1383,6 +1394,41 @@ class MemoryGovernanceService:
                 context.tenant_id,
                 action,
                 idempotency_hash,
+            ),
+        )
+
+    async def reject_field_alias(
+        self,
+        context: TrustedTenantContext,
+        alias_id: str,
+        reason: str,
+        expected_revision: int,
+        idempotency_key: str | None,
+    ) -> FieldAliasDecisionResult:
+        self._require(context, MemoryPermission.GOVERN_FIELD_ALIAS)
+        alias_id = self._normalize_identifier("alias_id", alias_id)
+        reason = self._normalize_reason(reason)
+        if expected_revision <= 0:
+            raise BadRequestError("expected_revision must be greater than zero")
+        key = normalize_idempotency_key(idempotency_key)
+        await self._require_field_alias_candidate(context.tenant_id, alias_id)
+        idempotency_hash = sha256(key.encode("utf-8")).hexdigest()
+        action = GovernanceAction.REJECT_FIELD_ALIAS
+        audit_event = self._audit_event_from_hash(
+            context, action, "field_alias_candidate", alias_id, reason,
+            idempotency_hash, str(expected_revision + 1), datetime.now(UTC),
+        )
+        try:
+            rejected = await self._field_alias_learning.reject_tenant_candidate(
+                context, alias_id, reason, key, expected_revision, audit_event,
+            )
+        except WorkflowPersistenceError as exc:
+            raise ResourceConflictError("Field alias rejection conflicts with current state") from exc
+        return FieldAliasDecisionResult(
+            item=await self._field_alias_item(context.tenant_id, rejected),
+            promoted_catalog_version=None,
+            audit_event=await self._governance.get_audit_by_idempotency_hash(
+                context.tenant_id, action, idempotency_hash,
             ),
         )
 
@@ -1434,6 +1480,50 @@ class MemoryGovernanceService:
                 action,
                 idempotency_hash,
             ),
+        )
+
+    async def delete_field_alias(
+        self, context: TrustedTenantContext, alias_id: str, reason: str,
+        expected_revision: int, idempotency_key: str | None,
+    ) -> FieldAliasDecisionResult:
+        self._require(context, MemoryPermission.GOVERN_FIELD_ALIAS)
+        alias_id = self._normalize_identifier("alias_id", alias_id)
+        reason = self._normalize_reason(reason)
+        if expected_revision <= 0:
+            raise BadRequestError("expected_revision must be greater than zero")
+        key = normalize_idempotency_key(idempotency_key)
+        await self._require_field_alias_candidate(context.tenant_id, alias_id)
+        idempotency_hash = sha256(key.encode("utf-8")).hexdigest()
+        action = GovernanceAction.DELETE_FIELD_ALIAS
+        audit_event = self._audit_event_from_hash(
+            context, action, "field_alias_candidate", alias_id, reason,
+            idempotency_hash, str(expected_revision + 1), datetime.now(UTC),
+        )
+        try:
+            candidate = await self._field_alias_learning.delete_tenant_alias(
+                context, alias_id, reason, key, expected_revision, audit_event,
+            )
+        except WorkflowPersistenceError as exc:
+            raise ResourceConflictError(
+                "Field alias deletion conflicts with current state"
+            ) from exc
+        return FieldAliasDecisionResult(
+            item=await self._field_alias_item(context.tenant_id, candidate),
+            promoted_catalog_version=None,
+            audit_event=await self._governance.get_audit_by_idempotency_hash(
+                context.tenant_id, action, idempotency_hash,
+            ),
+        )
+
+    async def govern_catalog_alias(
+        self, context: TrustedTenantContext, alias_id: str, reason: str,
+        idempotency_key: str | None, *, delete: bool,
+    ) -> FieldAlias:
+        self._require(context, MemoryPermission.GOVERN_FIELD_ALIAS)
+        return await self._field_alias_learning.govern_catalog_alias(
+            context, self._normalize_identifier("alias_id", alias_id),
+            self._normalize_reason(reason), normalize_idempotency_key(idempotency_key),
+            FieldAliasStatus.INVALIDATED if delete else FieldAliasStatus.SUSPENDED,
         )
 
     @_release_claim_on_exception
@@ -2019,6 +2109,9 @@ class MemoryGovernanceService:
         return FieldAliasGovernanceItem(
             candidate=candidate,
             support=support,
+            application_count=await self._field_alias_candidates.count_sources(
+                tenant_id, candidate.candidate_id,
+            ),
             source_reviewer_count=len(reviewers),
             conflict_ids=tuple(item.conflict_id for item in conflicts),
         )

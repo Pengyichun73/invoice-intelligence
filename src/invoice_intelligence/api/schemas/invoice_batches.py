@@ -49,7 +49,7 @@ class InvoiceBatchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     batch_id: str
     status: Literal[
-        "open", "segmenting", "needs_boundary_review", "too_many_invoices",
+        "open", "segmenting", "needs_boundary_review", "awaiting_submission", "too_many_invoices",
         "extracting", "dispatched", "pending_review", "completed", "failed",
     ]
     revision: int

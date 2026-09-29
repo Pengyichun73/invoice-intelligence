@@ -50,9 +50,13 @@ class DocumentAccessService:
         content = await self._storage.read(document.storage_uri)
         return DownloadContent(content=content, media_type=document.mime_type)
 
+    async def read_preview_content(self, document_id: str, tenant_id: str) -> DownloadContent:
+        document = await self._get(document_id, tenant_id)
+        content = await self._storage.read(document.storage_uri)
+        return DownloadContent(content=content, media_type=document.mime_type)
+
     async def _get(self, document_id: str, tenant_id: str):
         document = await self._repository.get_document(document_id, tenant_id)
         if document is None or document.storage_status != "available":
             raise ResourceNotFoundError("Document does not exist")
         return document
-

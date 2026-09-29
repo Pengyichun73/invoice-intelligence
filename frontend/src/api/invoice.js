@@ -16,6 +16,10 @@ export const invoiceApi = {
     `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/submit`,
     { body: { expected_revision: expectedRevision }, idempotencyKey },
   ),
+  startBatchExtraction: (batchId, expectedRevision) => write(
+    `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/start-extraction`,
+    { body: { expected_revision: expectedRevision } },
+  ),
   batch: (batchId) => get(`/api/v1/invoice-batches/${encodeURIComponent(batchId)}`),
   recentBatches: () => get('/api/v1/invoice-batches'),
   confirmBatchFile: (batchId, fileId, expectedRevision, groups) => write(
@@ -28,6 +32,10 @@ export const invoiceApi = {
   ),
   batchPage: (batchId, fileId, page) => getBlob(
     `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/files/${encodeURIComponent(fileId)}/pages/${page}`,
+  ),
+  documentPreview: (documentId, signal) => getBlob(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/preview`,
+    signal,
   ),
   upload: (file) => {
     const body = new FormData()
@@ -45,6 +53,10 @@ export const invoiceApi = {
   claimReview: (identifier, expectedRevision, leaseSeconds) => write(
     `/api/v1/reviews/${encodeURIComponent(identifier)}/claim`,
     { body: { expected_revision: expectedRevision, ...(leaseSeconds ? { lease_seconds: leaseSeconds } : {}) } },
+  ),
+  resumeReview: (identifier, expectedRevision) => write(
+    `/api/v1/reviews/${encodeURIComponent(identifier)}/resume`,
+    { body: { expected_revision: expectedRevision } },
   ),
   submitClaimedReview: (identifier, body) => write(
     `/api/v1/reviews/${encodeURIComponent(identifier)}/submit`,

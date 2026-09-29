@@ -1,10 +1,12 @@
 """Project approved PostgreSQL field semantics into a dedicated hybrid index."""
 
 import json
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Literal
 from uuid import uuid4
 
 from invoice_intelligence.application.errors import FieldSemanticIndexError
@@ -38,6 +40,8 @@ from invoice_intelligence.domain.field_semantics import (
     FieldSemanticVectorProjection,
 )
 
+_LOGGER = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class FieldSemanticProjectionBatchResult:
@@ -46,6 +50,14 @@ class FieldSemanticProjectionBatchResult:
     claimed: int
     indexed: int
     failed: int
+
+
+@dataclass(frozen=True, slots=True)
+class FieldSemanticIndexHealth:
+    index_version: IndexVersion
+    status: Literal["healthy", "inconsistent", "not_ready", "check_failed"]
+    reason_code: str
+    checked_at: datetime
 
 
 class FieldSemanticIndexProjectionService[SchemaT]:
@@ -227,6 +239,62 @@ class FieldSemanticIndexProjectionService[SchemaT]:
                 tenant_id, index_version, expected_sources
             )
         return True
+
+    async def check_index_health(
+        self, tenant_id: str, index_version: IndexVersion,
+    ) -> FieldSemanticIndexHealth:
+        record = await self._projections.get_version(tenant_id, index_version)
+        if record is None:
+            raise ValueError("Field semantic index version is unavailable")
+        status: Literal["healthy", "inconsistent", "not_ready", "check_failed"] = "not_ready"
+        reason_code = "projection_incomplete"
+        if not record.is_valid:
+            reason_code = "index_invalidated"
+        elif record.ready_for_activation:
+            if self._integrity_verifier is None:
+                status, reason_code = "check_failed", "integrity_verifier_unconfigured"
+            else:
+                try:
+                    definitions = await self._catalog.list_definitions(
+                        tenant_id, catalog_version=record.catalog_version,
+                    )
+                    tasks = tuple(
+                        self._task_for_definition(tenant_id, definition, index_version)
+                        for definition in definitions
+                        if definition.is_valid
+                        and definition.tenant_scope == tenant_id
+                        and definition.schema_version == record.schema_version
+                        and definition.catalog_version == record.catalog_version
+                    )
+                    expected_sources = {
+                        task.semantic_id: task.source_fingerprint for task in tasks
+                    }
+                    matching = bool(tasks) and len(expected_sources) == len(tasks) and (
+                        await self._integrity_verifier.verify_field_semantics(
+                            tenant_id, index_version, expected_sources,
+                        )
+                    )
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "field_semantic_index_health_check_failed",
+                        extra={
+                            "tenant_id": tenant_id,
+                            "index_version": index_version.value,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    status, reason_code = "check_failed", "integrity_check_failed"
+                else:
+                    if matching:
+                        status, reason_code = "healthy", "manifest_matched"
+                    else:
+                        status, reason_code = "inconsistent", "manifest_mismatch"
+        return FieldSemanticIndexHealth(
+            index_version=index_version,
+            status=status,
+            reason_code=reason_code,
+            checked_at=datetime.now(UTC),
+        )
 
     async def requeue_stale(
         self,

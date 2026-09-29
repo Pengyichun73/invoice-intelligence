@@ -3,12 +3,36 @@
 本文是 Invoice Intelligence 当前实现进度的唯一状态基线。README、方案与架构文档描述设计和使用方式；
 当它们与本文的完成度判断冲突时，以本文和当前代码、migration 为准。
 
-状态核对日期：`2026-09-28`。验收数据已迁入默认 Compose 项目 `invoice-intelligence`；
+状态核对日期：`2026-09-29`（审核续领与字段同义名增量仅静态核对）。验收数据已迁入默认 Compose 项目 `invoice-intelligence`；
 业务、Checkpoint、Keycloak 计数与源一致，案例投影清单比对通过。OCR 与提取 Worker
 未在目标项目重验，记忆带来的识别收益仍无配对数据支持。
 旧 `invoice-acceptance` 容器和七个原卷已删除；源与目标迁移前的 13 份卷归档及
 SHA-256 清单保存在 Git 忽略的本地 `artifacts/acceptance-to-main-20260928/`，
 包含敏感数据，不得上传或提交。Keycloak realm 名仍为 `invoice-acceptance`。
+
+发票 Schema 增量：用户确认移除无意义的 `attribute_2`，当前 `InvoiceExtraction` 为
+`4.0.0` 的 18 字段对象；其余字段的 `title` 保留显示名，`description` 提供已确认的
+业务含义，供视觉输出 Schema、视觉 Prompt、轻量标签匹配和记忆质量评估读取。
+本机非凭据版本配置已同步；旧 `3.0.0` 结果仅通过只读响应类型查询，旧 Gold 与索引
+不得作为新版本证据。代码尚未重建部署，也未完成真实发票隔离验收。
+
+审核续领增量：同一可信审核人可按 revision 原子轮换有效租约 token，前端刷新后提供主动
+“继续审核”，到期使用原 claim 路径；旧页面 token 不再可提交。字段同义名增量：新增同租户
+历史/新 Run 选择、逐页原件与 OCR 框选、异步建议任务及原件绑定标注，标注复用现有
+pending 候选与独立审批。`0052` migration 尚未执行；新目录版本的专属留出样本评估
+契约未实现，因此含新标注的目录版本激活被拒绝。此增量未运行测试、构建或隔离验收，
+不宣称已上线或已产生识别收益。
+
+待治理别名增量：页面加入同意/拒绝决定，展示默认支持门槛的差额，并区分 409 的阻塞原因；
+后端拒绝入口使用租户作用域、revision CAS、幂等审计，`0053` migration 尚未执行。
+新标注增加无字段值的模板位置特征；既有标注不回填。此增量尚未隔离验收，
+新目录版本仍不能激活。
+
+同义字段治理增量：已移除同意/拒绝的来源多样性门槛，同义字段列表展示全期申请次数及
+状态；已批准候选的后续标注累计来源，不重复审批。锁定与软删除使相关目录版本的索引失效，
+历史标注和审计保留。无候选聚合的当前目录历史别名也可从列表锁定或撤销，
+其申请次数不作推算。新增生命周期单元测试和前端构建通过；`0054` migration 尚未执行，
+真实目录投影与前端交互仍待隔离验收；专属留出评估和线上激活仍未实现。
 
 多票批次增量：批次、源文件及子票据持久化表、分段 Worker、五票上限、逐票 Run、
 边界确认与前端逐票审核入口已加入代码；跨页 OCR 异值会触发字段审核，并保留原页区域与
@@ -16,7 +40,7 @@ SHA-256 清单保存在 Git 忽略的本地 `artifacts/acceptance-to-main-202609
 OCR 故障、重启恢复及页面审核闭环尚未隔离验收；当前不得宣称多票识别准确或生产可用。
 
 记忆增强增量：值盲 Prompt 与 `field-pattern-v1-` 派生索引代码、默认关闭的 OCR 定向区域
-重读、三人 19 字段标注的离线冻结脚本及逐样本三变体真实提取服务已加入；
+重读、三人按当时 19 字段标注的离线冻结脚本及逐样本三变体真实提取服务已加入；
 新增四个只读效果查询端点、三人可信身份标注 API、私有对象/PG 冻结事实边界、
 现有 Evaluation Job 队列的批量三变体入口、五类受控场景聚合、脱敏判定持久化及 `0046` 至 `0049`
 migration 源码。标注 Bucket 尚未配置并验收，migration 未在目标库执行；
@@ -57,7 +81,8 @@ shadow 差异与按租户/字段/模板/索引版本受控 `apply` 尚未完成�
 |---|---|---|
 | Vision Prompt 与 Schema Validation | 完成 | Prompt 分离并版本化；本地 Pydantic 校验、exact evidence coverage、脱敏 retry diagnostic 和可选 LangSmith Registry 已实现 |
 | OIDC/JWT、可信租户与 RBAC | 受限可用 | OIDC/JWT、TrustedTenantContext、权限策略和审计基础已实现；Training 四个端点已绑定 `training:submit`，生产部署仍受数据库凭据链路等缺口限制 |
-| Human Review Task Service | 完成 | 列表、详情、claim/release/reassign、lease 恢复、幂等提交、可信 Reviewer、跨租户 404 和 Workflow resume 已实现 |
+| Human Review Task Service | 受限可用 | 列表、详情、claim/release/reassign、lease 恢复、幂等提交、可信 Reviewer、跨租户 404 和 Workflow resume 已实现；同账号刷新续领代码已接入，尚待隔离验收 |
+| 字段同义名标注 | 部分实现 | 原件框选、建议任务、pending 候选及独立审批已接入；`0052` 未迁移，专属留出评估与新版本激活尚未完成 |
 | 对象存储 | 受限可用 | Local 与 S3-compatible Adapter、HEAD/checksum/presigned URL、生命周期和迁移 Worker 已实现；生产 Compose 仍需容器连接及其余安全配置验收 |
 | 索引重建与投影 | 受限可用 | 两类 projection 已有 lease/fencing；激活门禁比对合格源、PostgreSQL 投影与 Milvus ID/checksum；双进程及真实隔离 Milvus 合成数据、恢复后新 Collection 重建与失配阻断验收通过，持续漂移和生产规模未验收 |
 | 离线评估 | 受限可用 | 诊断型 Snapshot Job、冻结 Suite Job、续租/确认链、HTTPS Adapter 与独立只读服务边界已实现；缺真实变体引擎、隔离证据快照与环境验收时 Suite Job 隔离，无 Stub 回退或晋升 |

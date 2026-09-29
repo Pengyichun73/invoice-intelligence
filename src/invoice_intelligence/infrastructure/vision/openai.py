@@ -58,7 +58,7 @@ class OpenAIVisionExtractionProvider:
         requests_per_minute: int,
         circuit_failure_threshold: int,
         circuit_recovery_seconds: float,
-        prompt_version: str = "invoice-vision-extraction-v2",
+        prompt_version: str = "invoice-vision-extraction-v4-field-notes",
         prompt_registry: VisionPromptRegistry | None = None,
     ) -> None:
         if schema_max_retries < 0:

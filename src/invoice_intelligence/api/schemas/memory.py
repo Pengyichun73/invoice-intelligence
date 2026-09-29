@@ -377,6 +377,7 @@ class FieldAliasCandidateResponse(BaseModel):
     status: FieldAliasStatus
     canonical_collision: bool
     support: FieldAliasSupportResponse
+    application_count: int = Field(ge=0)
     source_reviewer_count: int
     conflict_ids: tuple[str, ...]
     submitted_at: datetime
@@ -656,6 +657,15 @@ class FieldSemanticIndexResponse(BaseModel):
     retired_at: datetime | None
     invalidated_at: datetime | None
     invalidated_reason: str | None
+
+
+class FieldSemanticIndexHealthResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index_version: str
+    status: Literal["healthy", "inconsistent", "not_ready", "check_failed"]
+    reason_code: str
+    checked_at: datetime
 
 
 class FieldSemanticProjectionExecutionResponse(BaseModel):

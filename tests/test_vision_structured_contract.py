@@ -234,7 +234,6 @@ def test_current_failure_shape_reports_old_branch_fields_without_values() -> Non
         "attribute_1",
         "currency",
         "is_seal",
-        "attribute_2",
     ):
         invoice.pop(field_path)
     invoice.update(

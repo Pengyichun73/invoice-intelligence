@@ -158,7 +158,7 @@ class MemoryGoldService:
             not isinstance(value, str) or not value.strip() for value in versions.values()
         ):
             raise BadRequestError("Gold case requires every version binding")
-        if versions["schema_version"] != "3.0.0":
+        if versions["schema_version"] != "4.0.0":
             raise BadRequestError("Gold case Schema version is not supported")
 
     @staticmethod

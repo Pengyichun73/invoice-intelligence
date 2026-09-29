@@ -217,6 +217,15 @@ class SQLAlchemyFieldAliasRepository:
             tuple(canonical_field_paths),
         )
 
+    async def list_matching_aliases(
+        self, tenant_id: str, schema_version: str, document_type: str,
+        canonical_field_path: str, normalized_alias: str,
+    ) -> tuple[FieldAlias, ...]:
+        return await asyncio.to_thread(
+            self._list_matching_aliases_sync, tenant_id, schema_version,
+            document_type, canonical_field_path, normalized_alias,
+        )
+
     def _register_catalog_version_sync(
         self,
         tenant_id: str,
@@ -763,6 +772,36 @@ class SQLAlchemyFieldAliasRepository:
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to list approved field aliases") from exc
 
+    def _list_matching_aliases_sync(
+        self, tenant_id: str, schema_version: str, document_type: str,
+        canonical_field_path: str, normalized_alias: str,
+    ) -> tuple[FieldAlias, ...]:
+        for name, value in (
+            ("tenant_id", tenant_id), ("schema_version", schema_version),
+            ("document_type", document_type),
+            ("canonical_field_path", canonical_field_path),
+            ("normalized_alias", normalized_alias),
+        ):
+            self._require_text(name, value)
+        try:
+            with self._sessions() as session:
+                rows = session.scalars(select(FieldSemanticAliasRow).where(
+                    FieldSemanticAliasRow.tenant_id == tenant_id,
+                    FieldSemanticAliasRow.schema_version == schema_version,
+                    FieldSemanticAliasRow.document_type == document_type,
+                    FieldSemanticAliasRow.canonical_field_path == canonical_field_path,
+                    FieldSemanticAliasRow.normalized_alias == normalized_alias,
+                    FieldSemanticAliasRow.is_negative.is_(False),
+                    FieldSemanticAliasRow.status.in_((
+                        FieldAliasStatus.APPROVED.value,
+                        FieldAliasStatus.SUSPENDED.value,
+                        FieldAliasStatus.INVALIDATED.value,
+                    )),
+                ).order_by(FieldSemanticAliasRow.alias_id)).all()
+                return tuple(self._alias_from_row(session, row) for row in rows)
+        except (ValueError, SQLAlchemyError) as exc:
+            raise WorkflowPersistenceError("Unable to list matching field aliases") from exc
+
     def _require_catalog_version(
         self,
         session: Session,
@@ -1055,6 +1094,9 @@ class SQLAlchemyFieldAliasCandidateRepository:
             candidate_id,
             as_of,
         )
+
+    async def count_sources(self, tenant_id: str, candidate_id: str) -> int:
+        return await asyncio.to_thread(self._count_sources_sync, tenant_id, candidate_id)
 
     async def get_global_support(
         self,
@@ -1419,6 +1461,26 @@ class SQLAlchemyFieldAliasCandidateRepository:
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to summarize alias support") from exc
 
+    def _count_sources_sync(self, tenant_id: str, candidate_id: str) -> int:
+        self._require_text("tenant_id", tenant_id)
+        self._require_text("candidate_id", candidate_id)
+        try:
+            with self._sessions() as session:
+                candidate = session.get(FieldAliasCandidateRow, candidate_id)
+                if candidate is None or not self._row_in_scope(candidate, tenant_id):
+                    raise ResourceNotFoundError("Alias candidate does not exist")
+                count = session.scalar(
+                    select(func.count(FieldAliasCandidateSourceRow.support_id)).where(
+                        FieldAliasCandidateSourceRow.tenant_id == tenant_id,
+                        FieldAliasCandidateSourceRow.candidate_id == candidate_id,
+                    )
+                )
+                return int(count or 0)
+        except (ResourceNotFoundError, ValueError):
+            raise
+        except SQLAlchemyError as exc:
+            raise WorkflowPersistenceError("Unable to count alias applications") from exc
+
     def _get_global_support_sync(
         self,
         candidate_id: str,
@@ -1571,7 +1633,9 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 if audit_event is not None:
                     expected_action = {
                         FieldAliasStatus.APPROVED: GovernanceAction.APPROVE_FIELD_ALIAS,
+                        FieldAliasStatus.REJECTED: GovernanceAction.REJECT_FIELD_ALIAS,
                         FieldAliasStatus.SUSPENDED: GovernanceAction.DISABLE_FIELD_ALIAS,
+                        FieldAliasStatus.INVALIDATED: GovernanceAction.DELETE_FIELD_ALIAS,
                     }.get(decision.status)
                     if (
                         expected_action is None

@@ -293,8 +293,8 @@ class Settings(BaseSettings):
     sqlite_checkpoint_path: Path = Path(".data/checkpoints.sqlite")
     postgres_checkpoint_dsn: SecretStr | None = None
     postgres_checkpoint_password_file: Path | None = None
-    invoice_schema_version: str = "3.0.0"
-    field_semantic_base_catalog_version: str = "field-semantics-base-v3"
+    invoice_schema_version: str = "4.0.0"
+    field_semantic_base_catalog_version: str = "field-semantics-base-v4"
     field_semantic_index_enabled: bool = False
     field_semantic_index_collection_prefix: str = "invoice_field_semantics"
     field_semantic_index_alias: str = "invoice_field_semantics_current"
@@ -341,6 +341,11 @@ class Settings(BaseSettings):
     field_semantic_binding_value_type_weight: float = Field(default=0.05, ge=0.0)
     field_semantic_binding_require_value_type_for_acceptance: bool = True
     field_semantic_binding_policy_version: str = "field-semantic-binding-v1"
+    field_label_matching_mode: Literal["off", "shadow", "apply"] = "off"
+    field_label_matching_model: str = "qwen3.8-flash"
+    field_label_matching_prompt_version: str = "field-label-matching-v2"
+    field_label_matching_min_score: float = Field(default=0.85, ge=0.0, le=1.0)
+    field_label_matching_min_margin: float = Field(default=0.15, ge=0.0, le=1.0)
     field_alias_learning_policy_version: str = "field-alias-learning-v1"
     field_alias_support_window_days: int = Field(default=90, gt=0)
     field_alias_min_distinct_documents: int = Field(default=2, ge=0)
@@ -349,7 +354,7 @@ class Settings(BaseSettings):
     field_alias_global_min_distinct_tenants: int = Field(default=3, ge=2)
     field_alias_global_hash_salt: SecretStr | None = None
     field_alias_global_hash_salt_version: str = "field-alias-global-salt-v1"
-    vision_prompt_version: str = "invoice-vision-extraction-v3-value-blind"
+    vision_prompt_version: str = "invoice-vision-extraction-v4-field-notes"
     vision_prompt_max_examples_total: int = Field(default=12, gt=0, le=100)
     vision_prompt_max_examples_per_region: int = Field(default=6, gt=0, le=50)
     vision_prompt_max_correction_events: int = Field(default=6, gt=0, le=50)
@@ -393,7 +398,6 @@ class Settings(BaseSettings):
     evaluation_suite_timeout_seconds: float = Field(default=3600.0, gt=0)
     review_task_default_lease_seconds: int = Field(default=900, gt=0, le=86_400)
     review_task_maximum_lease_seconds: int = Field(default=3600, gt=0, le=86_400)
-    memory_admission_require_distinct_second_reviewer: bool = True
     memory_admission_auto_approval_risk_levels: tuple[
         Literal["low", "standard", "high", "critical"], ...
     ] = ("low",)
@@ -487,7 +491,7 @@ class Settings(BaseSettings):
     example_retrieval_policy_version: str = "hybrid-retrieval-v1"
     example_retrieval_threshold_version: str = "hybrid-thresholds-v1"
     example_retrieval_feature_fingerprint_salt: SecretStr | None = None
-    example_retrieval_max_fields: int = Field(default=19, gt=0, le=200)
+    example_retrieval_max_fields: int = Field(default=18, gt=0, le=200)
     milvus_enabled: bool = False
     milvus_uri: str | None = None
     milvus_token: SecretStr | None = None
@@ -1220,6 +1224,10 @@ class Settings(BaseSettings):
             )
         if self.field_semantic_binding_enabled and self.reranking_provider == "disabled":
             raise ValueError("Field semantic binding requires a reranking provider")
+        if self.field_label_matching_mode != "off" and not self.field_semantic_binding_enabled:
+            raise ValueError("Field label matching requires field semantic binding")
+        if self.field_label_matching_mode != "off" and self.qwen_api_key is None:
+            raise ValueError("Field label matching requires a Qwen API key")
         if (
             self.field_semantic_binding_result_limit
             > self.field_semantic_binding_candidate_k

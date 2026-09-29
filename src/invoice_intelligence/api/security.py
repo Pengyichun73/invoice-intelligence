@@ -34,7 +34,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
     ),
     (
         "GET",
-        re.compile(r"^/documents/[^/]+/(?:download-url|content)$"),
+        re.compile(r"^/documents/[^/]+/(?:download-url|content|preview)$"),
         Permission.DOCUMENT_READ,
     ),
     ("GET", re.compile(r"^/runs/[^/]+(?:/result)?$"), Permission.DOCUMENT_READ),
@@ -42,10 +42,13 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
     (
         "POST",
         re.compile(
-            r"^/reviews/(?:recover-expired|[^/]+(?:/(?:claim|release|reassign|cancel|submit))?)$"
+            r"^/reviews/(?:recover-expired|[^/]+(?:/(?:claim|resume|release|reassign|cancel|submit))?)$"
         ),
         Permission.REVIEW_SUBMIT,
     ),
+    ("GET", re.compile(r"^/field-semantics/annotations/(?:sources(?:/[^/]+(?:/(?:pages/[0-9]+|labels(?:/[^/]+)?))?)?|jobs/[^/]+)$"), Permission.DOCUMENT_READ),
+    ("GET", re.compile(r"^/field-semantics/annotations/sources/[^/]+/pages/[0-9]+/ocr$"), Permission.REVIEW_SUBMIT),
+    ("POST", re.compile(r"^/field-semantics/annotations/sources/[^/]+/(?:labels|suggestions)$"), Permission.REVIEW_SUBMIT),
     ("GET", re.compile(r"^/(?:memory|field-semantics)(?:/.*)?$"), Permission.MEMORY_READ),
     ("POST", re.compile(r"^/memory/indexes/[^/]+/(?:activate|rollback)$"), Permission.INDEX_ACTIVATE),
     ("POST", re.compile(r"^/field-semantics/indexes/[^/]+/(?:activate|rollback)$"), Permission.INDEX_ACTIVATE),

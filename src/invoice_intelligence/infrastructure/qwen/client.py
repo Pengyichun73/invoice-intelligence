@@ -457,6 +457,8 @@ class QwenRemoteClient:
         if message is None:
             message = QwenRemoteClient._safe_error_value(getattr(error, "message", None))
         details: dict[str, object] = {}
+        if error.__cause__ is not None:
+            details["cause_type"] = type(error.__cause__).__name__
         if isinstance(status_code, int):
             details["remote_status_code"] = status_code
         for name, value in (

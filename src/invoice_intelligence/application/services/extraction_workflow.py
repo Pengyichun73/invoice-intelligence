@@ -312,6 +312,7 @@ class ExtractionWorkflowService:
                     "evidence_id": item.evidence_id,
                     "selected_canonical_field_path": (item.selected_canonical_field_path),
                     "reason": item.reason,
+                    "action": item.action,
                 }
                 for item in correction.field_bindings
             ],

@@ -64,6 +64,7 @@ class FieldBindingStatus(StrEnum):
     ACCEPTED = "accepted"
     REVIEW_REQUIRED = "review_required"
     UNRESOLVED = "unresolved"
+    IGNORED = "ignored"
 
 
 @dataclass(frozen=True, slots=True)
@@ -851,6 +852,13 @@ class FieldBindingDecisionSummary:
         if self.status is FieldBindingStatus.ACCEPTED:
             if self.requires_review or self.selected_canonical_field_path is None:
                 raise ValueError("Accepted binding summaries require one selected field")
+        elif self.status is FieldBindingStatus.IGNORED:
+            if (
+                self.selected_canonical_field_path is not None
+                or self.requires_review
+                or self.authority is not FieldBindingDecisionAuthority.HUMAN_REVIEWER
+            ):
+                raise ValueError("Ignored bindings cannot select a field or require review")
         elif self.selected_canonical_field_path is not None or not self.requires_review:
             raise ValueError("Non-accepted binding summaries must remain unselected")
 
@@ -917,16 +925,23 @@ class FieldBindingReviewDecision:
     """Explicit human mapping decision, separate from invoice value correction."""
 
     evidence_id: str
-    selected_canonical_field_path: str
+    selected_canonical_field_path: str | None
     reason: str
+    action: Literal["map", "ignore"] = "map"
 
     def __post_init__(self) -> None:
         for name, value in (
             ("evidence_id", self.evidence_id),
-            ("selected_canonical_field_path", self.selected_canonical_field_path),
             ("reason", self.reason),
         ):
             _require_normalized(name, value)
+        if self.action == "map":
+            _require_normalized("selected_canonical_field_path", self.selected_canonical_field_path or "")
+        elif self.action == "ignore":
+            if self.selected_canonical_field_path is not None:
+                raise ValueError("Ignored label cannot select a canonical field")
+        else:
+            raise ValueError("Unknown field binding review action")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1126,6 +1141,23 @@ def normalize_field_label(value: str) -> str:
         for character in normalized
     )
     return " ".join(punctuation_normalized.split())
+
+
+def compact_field_label(value: str) -> str:
+    """Ignore layout whitespace between Han characters for label comparison only."""
+
+    normalized = normalize_field_label(value)
+    return "".join(
+        character
+        for index, character in enumerate(normalized)
+        if character != " "
+        or index == 0
+        or index == len(normalized) - 1
+        or not (
+            "\u4e00" <= normalized[index - 1] <= "\u9fff"
+            and "\u4e00" <= normalized[index + 1] <= "\u9fff"
+        )
+    )
 
 
 def canonical_field_path_template(field_path: str) -> str:

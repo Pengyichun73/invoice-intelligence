@@ -35,6 +35,7 @@ class ReviewTaskSummaryResponse(BaseModel):
 class ReviewTaskDetailResponse(ReviewTaskSummaryResponse):
     request: ReviewRequestResponse
     current_invoice: InvoiceExtraction | None = None
+    can_resume: bool = False
 
 
 class ReviewTaskListResponse(BaseModel):

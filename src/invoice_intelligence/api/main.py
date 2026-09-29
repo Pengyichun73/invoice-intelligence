@@ -14,6 +14,7 @@ from invoice_intelligence.api.routes.documents import router as documents_router
 from invoice_intelligence.api.routes.invoice_batches import router as invoice_batches_router
 from invoice_intelligence.api.routes.evaluations import router as evaluations_router
 from invoice_intelligence.api.routes.field_semantics import router as field_semantics_router
+from invoice_intelligence.api.routes.field_alias_annotations import router as field_alias_annotations_router
 from invoice_intelligence.api.routes.health import router as health_router
 from invoice_intelligence.api.routes.memory import router as memory_router
 from invoice_intelligence.api.routes.memory_effectiveness import (
@@ -109,6 +110,7 @@ def create_app(
     app.include_router(memory_effectiveness_router, prefix=settings.api_prefix)
     app.include_router(memory_gold_router, prefix=settings.api_prefix)
     app.include_router(field_semantics_router, prefix=settings.api_prefix)
+    app.include_router(field_alias_annotations_router, prefix=settings.api_prefix)
     app.include_router(transactions_router, prefix=settings.api_prefix)
     app.include_router(accounting_router, prefix=settings.api_prefix)
     app.include_router(promotion_router, prefix=settings.api_prefix)

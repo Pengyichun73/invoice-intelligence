@@ -8,7 +8,10 @@ from typing import Any
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _ROUTE = re.compile(r"^/[A-Za-z0-9_./{}:-]{1,255}$")
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[.\d]*(?:Z|[+-]\d{2}:\d{2})$")
+_TIMESTAMP = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[.\d]*(?:Z|[+-]\d{2}:\d{2})"
+    r"|\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2})$"
+)
 _ROTATED_LOG = re.compile(r"^[a-z][a-z0-9-]{0,63}-\d+\.jsonl(?:\.[1-9]\d?)?$")
 _FIELDS = (
     "timestamp", "stage", "operation", "outcome", "error_code", "error_type",
@@ -114,6 +117,8 @@ def _event_time(event: dict[str, str | int | float | bool]) -> float:
     if not isinstance(value, str):
         return float("inf")
     try:
+        if value[4:5] == ":":
+            return datetime.strptime(value, "%Y:%m:%d %H:%M:%S %z").timestamp()
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return float("inf")

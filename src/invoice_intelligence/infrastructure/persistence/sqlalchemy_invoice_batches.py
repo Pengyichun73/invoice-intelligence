@@ -141,6 +141,29 @@ class SQLAlchemyInvoiceBatchRepository:
             batch.revision += 1
             batch.updated_at = datetime.now(UTC)
 
+    async def start_extraction(self, batch_id: str, tenant_id: str, revision: int) -> None:
+        await asyncio.to_thread(self._start_extraction, batch_id, tenant_id, revision)
+
+    def _start_extraction(self, batch_id: str, tenant_id: str, revision: int) -> None:
+        with self._sessions.begin() as session:
+            batch = self._get_locked(session, batch_id, tenant_id)
+            if batch.status in ("extracting", "dispatched"):
+                return
+            if batch.revision != revision or batch.status not in (
+                "awaiting_submission", "segmenting", "needs_boundary_review",
+            ):
+                raise ResourceConflictError("Invoice batch revision is stale or not ready")
+            files = session.scalars(select(InvoiceBatchFileRow).where(
+                InvoiceBatchFileRow.batch_id == batch_id,
+                InvoiceBatchFileRow.tenant_id == tenant_id,
+            ).with_for_update()).all()
+            count = sum(len(file.groups_json or []) for file in files)
+            if not files or any(file.status != "proposed" for file in files) or not 1 <= count <= 5:
+                raise ResourceConflictError("Invoice boundaries are not all confirmed")
+            batch.status = "extracting"
+            batch.revision += 1
+            batch.updated_at = datetime.now(UTC)
+
     async def get(self, batch_id: str, tenant_id: str) -> dict:
         return await asyncio.to_thread(self._get, batch_id, tenant_id)
 
@@ -229,7 +252,7 @@ class SQLAlchemyInvoiceBatchRepository:
                 raise ResourceConflictError("Invoice segmentation lease was lost")
             row.page_count = page_count
             row.groups_json = groups
-            row.status = "needs_review" if uncertain else "proposed"
+            row.status = "needs_review"
             row.revision += 1
             row.lease_token = None
             row.lease_expires_at = None
@@ -245,7 +268,7 @@ class SQLAlchemyInvoiceBatchRepository:
             if sum(len(file.groups_json or []) for file in files) > 5:
                 batch.status = "too_many_invoices"
                 batch.revision += 1
-            elif uncertain:
+            else:
                 batch.status = "needs_boundary_review"
                 batch.revision += 1
 
@@ -278,13 +301,26 @@ class SQLAlchemyInvoiceBatchRepository:
             row = session.get(InvoiceBatchFileRow, file_id, with_for_update=True)
             if row is None or row.batch_id != batch_id or row.tenant_id != tenant_id:
                 raise ResourceNotFoundError("Invoice batch file was not found")
-            if batch.status != "needs_boundary_review" or row.status != "needs_review":
+            if batch.status not in (
+                "segmenting", "needs_boundary_review", "awaiting_submission", "too_many_invoices",
+            ) or row.status not in ("needs_review", "proposed"):
                 raise ResourceConflictError("Invoice boundaries cannot be changed now")
             if row.revision != revision or row.page_count != page_count:
                 raise ResourceConflictError("Invoice boundary revision is stale")
             row.groups_json = groups
             row.status = "proposed"
             row.revision += 1
+            files = session.scalars(select(InvoiceBatchFileRow).where(
+                InvoiceBatchFileRow.batch_id == batch_id,
+                InvoiceBatchFileRow.tenant_id == tenant_id,
+            )).all()
+            count = sum(len(file.groups_json or []) for file in files)
+            if count > 5:
+                batch.status = "too_many_invoices"
+            elif files and all(file.status == "proposed" for file in files) and count:
+                batch.status = "awaiting_submission"
+            else:
+                batch.status = "needs_boundary_review"
             batch.revision += 1
             batch.updated_at = datetime.now(UTC)
 
@@ -294,7 +330,7 @@ class SQLAlchemyInvoiceBatchRepository:
     def _prepare_items(self, batch_id: str, tenant_id: str) -> list[dict] | None:
         with self._sessions.begin() as session:
             batch = self._get_locked(session, batch_id, tenant_id)
-            if batch.status not in ("segmenting", "needs_boundary_review", "extracting"):
+            if batch.status != "extracting":
                 return None
             files = session.scalars(select(InvoiceBatchFileRow).where(
                 InvoiceBatchFileRow.batch_id == batch_id,
@@ -332,6 +368,7 @@ class SQLAlchemyInvoiceBatchRepository:
             ).order_by(InvoiceBatchItemRow.ordinal)).all()
             return [{"item_id": item.item_id, "file_id": item.file_id,
                      "regions": item.regions_json, "document_id": item.document_id,
+                     "derived_pages": item.derived_pages_json or [],
                      "run_id": item.run_id, "run_attempt": item.run_attempt} for item in items]
 
     async def retry_item(self, batch_id: str, item_id: str, tenant_id: str,
@@ -370,7 +407,7 @@ class SQLAlchemyInvoiceBatchRepository:
     def _ready_batches(self) -> list[tuple[str, str]]:
         with self._sessions() as session:
             rows = session.scalars(select(InvoiceBatchRow).where(
-                InvoiceBatchRow.status.in_(("segmenting", "needs_boundary_review", "extracting")),
+                InvoiceBatchRow.status == "extracting",
             ).order_by(InvoiceBatchRow.created_at).limit(20)).all()
             return [(row.batch_id, row.tenant_id) for row in rows]
 

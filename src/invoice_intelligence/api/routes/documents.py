@@ -46,6 +46,21 @@ async def download_local_document(
     return Response(content=result.content, media_type=result.media_type)
 
 
+@router.get("/{document_id}/preview", response_class=Response,
+            responses=STANDARD_ERROR_RESPONSES)
+async def preview_document(
+    document_id: Annotated[str, Path(min_length=1)],
+    service: DocumentAccessDependency,
+    context: TrustedTenantContextDependency,
+) -> Response:
+    result = await service.read_preview_content(document_id, context.tenant_id)
+    return Response(
+        content=result.content,
+        media_type=result.media_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 @router.post(
     "",
     response_model=DocumentResponse,

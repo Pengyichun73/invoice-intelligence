@@ -6,6 +6,33 @@ export class ReviewSubmissionError extends Error {
   }
 }
 
+const BINDING_REASONS = Object.freeze({
+  'field_binding.compact_label_conflict': '标签可能对应多个标准字段',
+  'field_binding.model_ambiguous': '标签含义不明确',
+  'field_binding.model_candidate_not_top': '模型建议与综合排序不一致',
+  'field_binding.model_retrieval_disagrees': '目录检索与模型建议不一致',
+  'field_binding.model_rerank_disagrees': '候选重排与模型建议不一致',
+  'field_binding.current_position_or_value_missing': '当前原件缺少可定位的标签或相邻值',
+  'field_binding.current_context_missing': '当前原件缺少相邻位置证据',
+  'field_binding.model_score_below_acceptance': '匹配得分不足',
+  'field_binding.model_margin_below_acceptance': '候选区分度不足',
+  'field_binding.negative_alias_match': '命中排除用别名',
+  'field_binding.negative_context_anchor': '当前上下文与字段冲突',
+  'field_binding.value_type_incompatible': '字段值类型不匹配',
+  'field_binding.value_type_unavailable': '无法核对字段值类型',
+})
+
+export function fieldBindingFeedback(binding, fieldNames) {
+  const decision = binding.binding_decision
+  const path = binding.candidate_field_paths?.[0]
+  const suggestion = path ? `${fieldNames[path] || path} · ${path}` : '暂无可靠候选'
+  const score = Number.isFinite(decision?.top1_score)
+    ? `匹配得分 ${decision.top1_score.toFixed(2)}` : '匹配得分未提供'
+  const reasons = decision?.reason_codes?.filter((code) => code !== 'field_binding.model_guarded_match')
+    .map((code) => BINDING_REASONS[code] || code) || []
+  return `${suggestion}；${score}${reasons.length ? `；${reasons.join('、')}` : ''}`
+}
+
 const REVIEW_INPUTS = Object.freeze({
   bookkeeping_datetime: Object.freeze({ type: 'datetime-local', hint: '请选择日期和时间' }),
   invoice_date: Object.freeze({ type: 'date', hint: '请选择日期' }),
@@ -91,7 +118,7 @@ export function buildReviewSubmission({
   )
   if (incompleteBinding) {
     throw new ReviewSubmissionError(
-      '每条字段绑定都必须选择标准字段路径并填写原因',
+      '每条字段绑定都必须选择标准字段或非目标字段，并填写原因',
       `binding:${incompleteBinding.evidence_id}`,
     )
   }
@@ -100,6 +127,9 @@ export function buildReviewSubmission({
     const fieldPath = field.field_path
     const action = reviewActions[fieldPath]
     const reason = reviewReasons[fieldPath]?.trim() || null
+    if (!['confirm_correct', 'correct', 'confirm_incorrect'].includes(action)) {
+      throw new ReviewSubmissionError('请先选择该字段的审核决定', `field:${fieldPath}`)
+    }
     if (['correct', 'confirm_incorrect'].includes(action) && !reason) {
       throw new ReviewSubmissionError('修正或否定字段必须填写原因', `field:${fieldPath}`)
     }
@@ -123,7 +153,10 @@ export function buildReviewSubmission({
     fields,
     field_bindings: reviewBindings.map((item) => ({
       evidence_id: item.evidence_id,
-      selected_canonical_field_path: bindingSelections[item.evidence_id],
+      action: bindingSelections[item.evidence_id] === '__not_invoice_field__' ? 'ignore' : 'map',
+      selected_canonical_field_path: bindingSelections[item.evidence_id] === '__not_invoice_field__'
+        ? null
+        : bindingSelections[item.evidence_id],
       reason: bindingReasons[item.evidence_id].trim(),
     })),
   }

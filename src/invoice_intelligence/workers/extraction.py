@@ -55,6 +55,8 @@ async def _run() -> None:
             while not stop.is_set():
                 lease = await repository.claim(worker_id, _LEASE_SECONDS)
                 if lease is None:
+                    if await container.field_alias_annotation_service.process_one():
+                        continue
                     try:
                         await asyncio.wait_for(stop.wait(), timeout=2.0)
                     except TimeoutError:

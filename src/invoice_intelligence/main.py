@@ -49,6 +49,7 @@ app = create_app(
         document_ingestion_service=_container.document_ingestion_service,
         invoice_batch_service=_container.invoice_batch_service,
         document_access_service=_container.document_access_service,
+        field_alias_annotation_service=_container.field_alias_annotation_service,
         memory_governance_service=_container.memory_governance_service,
         memory_effectiveness_service=_container.memory_effectiveness_service,
         memory_gold_service=_container.memory_gold_service,

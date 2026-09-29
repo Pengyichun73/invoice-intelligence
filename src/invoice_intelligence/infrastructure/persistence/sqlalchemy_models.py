@@ -360,6 +360,45 @@ class ReviewTaskAuditRow(Base):
     )
 
 
+class FieldAliasAnnotationRow(Base):
+    __tablename__ = "field_alias_annotations"
+
+    annotation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False)
+    document_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    reviewer_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    box_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    observed_label: Mapped[str] = mapped_column(String(256), nullable=False)
+    canonical_field_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False)
+    candidate_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (Index("ix_field_alias_annotations_source", "tenant_id", "run_id", "created_at"),)
+
+
+class FieldAliasSuggestionJobRow(Base):
+    __tablename__ = "field_alias_suggestion_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    suggestions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (Index("ix_field_alias_suggestion_jobs_pending", "status", "lease_expires_at", "created_at"),)
+
+
 class HumanCorrectionRow(Base):
     __tablename__ = "human_corrections"
 
@@ -2803,7 +2842,8 @@ class MemoryGovernanceAuditRow(Base):
         CheckConstraint(
             "action IN ('approve_admission', 'reject_admission', "
             "'quarantine_admission', 'requeue_admission', 'approve_field_alias', "
-            "'disable_field_alias', 'resolve_conflict', 'dismiss_conflict', "
+            "'reject_field_alias', "
+            "'disable_field_alias', 'delete_field_alias', 'resolve_conflict', 'dismiss_conflict', "
             "'disable_example', 'invalidate_schema', 'rebuild_index', "
             "'submit_feedback')",
             name="ck_memory_governance_audits_action",

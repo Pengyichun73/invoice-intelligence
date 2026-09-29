@@ -20,7 +20,6 @@ EXPECTED_FIELDS = (
     "invoice_date",
     "currency",
     "is_seal",
-    "attribute_2",
     "invoice_remark",
     "batch_code",
     "voucher_number",

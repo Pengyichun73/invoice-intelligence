@@ -60,7 +60,7 @@ class FrozenInvoiceGold:
             raise ValueError("Gold case document checksum does not match evidence")
         fields = row.get("fields")
         if not isinstance(fields, dict) or set(fields) != FIELD_PATHS:
-            raise ValueError("Gold case must contain exactly 19 fields")
+            raise ValueError("Gold case must contain every current Schema field")
         case_id, template = row.get("case_id"), row.get("template_group")
         if not isinstance(case_id, str) or not case_id.strip():
             raise ValueError("Gold case identifier is missing")
@@ -135,7 +135,7 @@ class MemoryBenefitEvaluationService:
     ) -> tuple[dict[str, object], ...]:
         if not tenant_id.strip() or tenant_id != tenant_id.strip():
             raise ValueError("Evaluation requires a trusted tenant scope")
-        if gold.versions["schema_version"] != "3.0.0":
+        if gold.versions["schema_version"] != self._runtime_versions["schema_version"]:
             raise ValueError("Gold case Schema version is not supported")
         if not gold.versions["index_version"].startswith("field-pattern-v1-"):
             raise ValueError("Paired evaluation requires a value-blind index")

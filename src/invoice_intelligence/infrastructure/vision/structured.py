@@ -471,7 +471,7 @@ def render_untrusted_prompt_section(
 def schema_retry_instruction(
     diagnostics: Sequence[str],
     *,
-    prompt_version: str = "invoice-vision-extraction-v2",
+    prompt_version: str = "invoice-vision-extraction-v4-field-notes",
 ) -> str:
     """Build a bounded, field-only retry instruction from local diagnostics."""
 

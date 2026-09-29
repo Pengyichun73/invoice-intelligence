@@ -357,6 +357,7 @@ def human_correction_to_state(correction: HumanCorrection) -> dict[str, JsonValu
                 "evidence_id": item.evidence_id,
                 "selected_canonical_field_path": item.selected_canonical_field_path,
                 "reason": item.reason,
+                "action": item.action,
             }
             for item in correction.field_bindings
         ],
@@ -418,15 +419,19 @@ def human_correction_from_state(payload: object) -> HumanCorrection:
     for raw_binding in raw_bindings:
         if not isinstance(raw_binding, dict):
             raise HumanCorrectionError("Human field binding must be an object")
+        action = raw_binding.get("action", "map")
+        field_path = raw_binding.get("selected_canonical_field_path")
+        if action not in ("map", "ignore") or (
+            field_path is not None and not isinstance(field_path, str)
+        ):
+            raise HumanCorrectionError("Human field binding is invalid")
         try:
             bindings.append(
                 FieldBindingReviewDecision(
                     evidence_id=_required_state_string(raw_binding, "evidence_id"),
-                    selected_canonical_field_path=_required_state_string(
-                        raw_binding,
-                        "selected_canonical_field_path",
-                    ),
+                    selected_canonical_field_path=field_path,
                     reason=_required_state_string(raw_binding, "reason"),
+                    action="ignore" if action == "ignore" else "map",
                 )
             )
         except ValueError as exc:

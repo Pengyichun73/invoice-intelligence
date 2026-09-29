@@ -662,7 +662,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             item
             for item in result.field_binding_evidence
             if item.binding_decision is None
-            or item.binding_decision.status is not FieldBindingStatus.ACCEPTED
+            or item.binding_decision.status not in (FieldBindingStatus.ACCEPTED, FieldBindingStatus.IGNORED)
         )
         if not pending or outcome.rejected:
             return outcome
@@ -804,7 +804,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 item
                 for item in result.field_binding_evidence
                 if item.binding_decision is None
-                or item.binding_decision.status is not FieldBindingStatus.ACCEPTED
+                or item.binding_decision.status not in (FieldBindingStatus.ACCEPTED, FieldBindingStatus.IGNORED)
             ),
             evidence_sources=cls._review_evidence_sources(result, review_paths),
         )

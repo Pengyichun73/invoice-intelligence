@@ -13,6 +13,7 @@ from invoice_intelligence.application.ports.observability import PrivacyTelemetr
 from invoice_intelligence.application.services.accounting import AccountingService
 from invoice_intelligence.application.services.authorization import AuthorizationPolicy
 from invoice_intelligence.application.services.document_access import DocumentAccessService
+from invoice_intelligence.application.services.field_alias_annotations import FieldAliasAnnotationService
 from invoice_intelligence.application.services.document_ingestion import (
     DocumentIngestionService,
 )
@@ -82,6 +83,7 @@ class ApiDependencies:
     accounting_service: AccountingService
     tenant_context_resolver: TenantContextResolver
     authorization_policy: AuthorizationPolicy
+    field_alias_annotation_service: FieldAliasAnnotationService | None = None
     invoice_batch_service: InvoiceBatchService | None = None
     memory_effectiveness_service: MemoryEffectivenessService | None = None
     memory_gold_service: MemoryGoldService | None = None
@@ -118,6 +120,14 @@ def get_max_upload_bytes(dependencies: ApiDependencyBundle) -> int:
 
 def get_document_access_service(dependencies: ApiDependencyBundle) -> DocumentAccessService:
     return dependencies.document_access_service
+
+
+def get_field_alias_annotation_service(
+    dependencies: ApiDependencyBundle,
+) -> FieldAliasAnnotationService:
+    if dependencies.field_alias_annotation_service is None:
+        raise ServiceUnavailableError("Field alias annotation is not configured")
+    return dependencies.field_alias_annotation_service
 
 
 def get_extraction_workflow_service(request: Request) -> ExtractionWorkflowService:
@@ -219,6 +229,9 @@ DocumentIngestionDependency = Annotated[
 DocumentAccessDependency = Annotated[
     DocumentAccessService,
     Depends(get_document_access_service),
+]
+FieldAliasAnnotationServiceDependency = Annotated[
+    FieldAliasAnnotationService, Depends(get_field_alias_annotation_service),
 ]
 MaxUploadBytesDependency = Annotated[int, Depends(get_max_upload_bytes)]
 ExtractionWorkflowServiceDependency = Annotated[

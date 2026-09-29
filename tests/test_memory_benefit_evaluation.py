@@ -26,7 +26,7 @@ from invoice_intelligence.domain.workflow import (
 )
 
 VERSIONS = {
-    "schema_version": "3.0.0",
+    "schema_version": "4.0.0",
     "model_version": "test-model",
     "prompt_version": "test-prompt",
     "catalog_version": "test-catalog",
@@ -109,7 +109,7 @@ class _Retrieval:
         assert fail_on_error is True
         reference = ReviewedExamplePromptReference(
             example_id="example-1", document_type="invoice",
-            field_path="invoice_number", schema_version="3.0.0",
+            field_path="invoice_number", schema_version="4.0.0",
             label_type=ExampleLabelType.CONFIRMED_CORRECT,
             model_value=None, reviewed_value=None, correction_reason=None,
             index_version=IndexVersion(self.version),
@@ -203,7 +203,7 @@ def test_gold_requires_current_image_evidence_and_runtime_versions():
             extraction_service=_Extraction(), validator=_Validator(),
             example_retrieval=_Retrieval(), leakage_repository=_Leakage(),
             field_semantic_catalog=_Catalog(),
-            runtime_versions={"schema_version": "3.0.0"},
+            runtime_versions={"schema_version": "4.0.0"},
         )
     assert gold.invoice.invoice_number == "PRIVATE-INVOICE-ANSWER"
 

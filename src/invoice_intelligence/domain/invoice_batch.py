@@ -9,6 +9,7 @@ class BatchStatus(StrEnum):
     OPEN = "open"
     SEGMENTING = "segmenting"
     NEEDS_BOUNDARY_REVIEW = "needs_boundary_review"
+    AWAITING_SUBMISSION = "awaiting_submission"
     TOO_MANY_INVOICES = "too_many_invoices"
     EXTRACTING = "extracting"
     DISPATCHED = "dispatched"

@@ -26,6 +26,8 @@ import GovernanceOperations from './views/GovernanceOperations.vue'
 import ExampleGovernance from './views/ExampleGovernance.vue'
 import ExtractionWorkbench from './views/ExtractionWorkbench.vue'
 import FieldSemantics from './views/FieldSemantics.vue'
+import FieldAliasAnnotations from './views/FieldAliasAnnotations.vue'
+import FieldAliasList from './views/FieldAliasList.vue'
 import IndexGovernance from './views/IndexGovernance.vue'
 import MemoryAdmissions from './views/MemoryAdmissions.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
@@ -84,6 +86,8 @@ const groups = [
     label: '字段语义',
     items: [
       { key: 'semantics', label: '字段目录', icon: BookOpenCheck, component: FieldSemantics },
+      { key: 'alias-annotations', label: '字段同义名', icon: BookOpenCheck, component: FieldAliasAnnotations },
+      { key: 'alias-list', label: '同义字段列表', icon: BookOpenCheck, component: FieldAliasList },
       { key: 'conflicts', label: '冲突处理', icon: GitCompareArrows, component: ConflictGovernance },
     ],
   },
@@ -196,7 +200,7 @@ function handleAuthExpired() {
       <h1>发票智能中枢</h1>
       <p v-if="authLoading">正在确认身份…</p>
       <p v-else-if="authError" role="alert">{{ authError }}</p>
-      <p v-else>请使用验收环境账号登录</p>
+      <p v-else>请使用本地项目账号登录</p>
       <button v-if="!authLoading" type="button" class="auth-command" @click="beginSignIn"><LogIn :size="18" />登录</button>
     </div>
   </main>

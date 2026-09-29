@@ -9,9 +9,11 @@ from invoice_intelligence.api.dependencies import (
     TrustedTenantContextDependency,
 )
 from invoice_intelligence.api.presenters import (
+    present_field_alias,
     present_field_alias_decision,
     present_field_semantic_conflicts,
     present_field_semantic_index,
+    present_field_semantic_index_health,
     present_field_semantic_projection_execution,
     present_field_semantics,
     present_memory_conflict_resolution,
@@ -20,11 +22,14 @@ from invoice_intelligence.api.schemas.common import STANDARD_ERROR_RESPONSES
 from invoice_intelligence.api.schemas.memory import (
     FieldAliasDecisionRequest,
     FieldAliasDecisionResponse,
+    FieldAliasResponse,
     FieldSemanticConflictListResponse,
     FieldSemanticIndexRebuildRequest,
+    FieldSemanticIndexHealthResponse,
     FieldSemanticIndexResponse,
     FieldSemanticListResponse,
     FieldSemanticProjectionExecutionResponse,
+    GovernanceReasonRequest,
     IndexProjectionRequest,
     MemoryConflictResolutionRequest,
     MemoryConflictResolutionResultResponse,
@@ -72,6 +77,21 @@ async def get_field_semantic_index(
     )
 
 
+@router.get(
+    "/indexes/{index_version}/health",
+    response_model=FieldSemanticIndexHealthResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_field_semantic_index_health(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> FieldSemanticIndexHealthResponse:
+    return present_field_semantic_index_health(
+        await service.get_field_semantic_index_health(context, index_version)
+    )
+
+
 @router.post(
     "/indexes/{index_version}/project",
     response_model=FieldSemanticProjectionExecutionResponse,
@@ -107,7 +127,11 @@ async def activate_field_semantic_index(
     )
 
 
-@router.post("/indexes/{index_version}/rollback", response_model=FieldSemanticIndexResponse, responses=STANDARD_ERROR_RESPONSES)
+@router.post(
+    "/indexes/{index_version}/rollback",
+    response_model=FieldSemanticIndexResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
 async def rollback_field_semantic_index(
     index_version: Annotated[str, Path(min_length=1, max_length=256)],
     service: MemoryGovernanceServiceDependency,
@@ -257,6 +281,25 @@ async def approve_field_alias(
 
 
 @router.post(
+    "/aliases/{alias_id}/reject",
+    response_model=FieldAliasDecisionResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def reject_field_alias(
+    alias_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: FieldAliasDecisionRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> FieldAliasDecisionResponse:
+    return present_field_alias_decision(
+        await service.reject_field_alias(
+            context, alias_id, request.reason, request.expected_revision, idempotency_key,
+        )
+    )
+
+
+@router.post(
     "/aliases/{alias_id}/disable",
     response_model=FieldAliasDecisionResponse,
     responses=STANDARD_ERROR_RESPONSES,
@@ -277,3 +320,56 @@ async def disable_field_alias(
             idempotency_key,
         )
     )
+
+
+@router.post(
+    "/aliases/{alias_id}/delete",
+    response_model=FieldAliasDecisionResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def delete_field_alias(
+    alias_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: FieldAliasDecisionRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> FieldAliasDecisionResponse:
+    return present_field_alias_decision(
+        await service.delete_field_alias(
+            context, alias_id, request.reason, request.expected_revision, idempotency_key,
+        )
+    )
+
+
+@router.post(
+    "/catalog-aliases/{alias_id}/disable",
+    response_model=FieldAliasResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def disable_catalog_alias(
+    alias_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: GovernanceReasonRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> FieldAliasResponse:
+    return present_field_alias(await service.govern_catalog_alias(
+        context, alias_id, request.reason, idempotency_key, delete=False,
+    ))
+
+
+@router.post(
+    "/catalog-aliases/{alias_id}/delete",
+    response_model=FieldAliasResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def delete_catalog_alias(
+    alias_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: GovernanceReasonRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> FieldAliasResponse:
+    return present_field_alias(await service.govern_catalog_alias(
+        context, alias_id, request.reason, idempotency_key, delete=True,
+    ))

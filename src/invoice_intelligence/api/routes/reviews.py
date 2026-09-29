@@ -3,6 +3,7 @@
 import base64
 import json
 from datetime import datetime
+from datetime import UTC
 from typing import Annotated, cast
 
 from fastapi import APIRouter, Header, Path, Query
@@ -22,6 +23,7 @@ from invoice_intelligence.api.schemas.reviews import (
     ReviewTaskMutationResponse,
     ReviewTaskReassignRequest,
     ReviewTaskRecoveryResponse,
+    ReviewTaskRevisionRequest,
     ReviewTaskSubmissionResponse,
     ReviewTaskSubmitRequest,
     ReviewTaskSummaryResponse,
@@ -150,6 +152,23 @@ async def release_review(
 
 
 @router.post(
+    "/{identifier}/resume",
+    response_model=ReviewTaskMutationResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def resume_review(
+    identifier: Annotated[str, Path(min_length=1)],
+    request: ReviewTaskRevisionRequest,
+    service: ReviewTaskServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> ReviewTaskMutationResponse:
+    task = await service.resume(context, identifier, expected_revision=request.expected_revision)
+    return ReviewTaskMutationResponse(
+        task=await _detail(service, context, task), lease_token=task.lease_token,
+    )
+
+
+@router.post(
     "/{identifier}/reassign",
     response_model=ReviewTaskMutationResponse,
     responses=STANDARD_ERROR_RESPONSES,
@@ -254,6 +273,12 @@ async def _detail(
         **_summary(task).model_dump(),
         request=ReviewRequestResponse.model_validate(task.request_payload),
         current_invoice=current_invoice,
+        can_resume=(
+            task.status is ReviewTaskStatus.CLAIMED
+            and task.assigned_reviewer_id == context.actor_id
+            and task.lease_expires_at is not None
+            and task.lease_expires_at > datetime.now(UTC)
+        ),
     )
 
 
@@ -301,6 +326,7 @@ def _correction_from_request(
                 evidence_id=item.evidence_id,
                 selected_canonical_field_path=item.selected_canonical_field_path,
                 reason=item.reason,
+                action=item.action,
             )
             for item in request.field_bindings
         ),
