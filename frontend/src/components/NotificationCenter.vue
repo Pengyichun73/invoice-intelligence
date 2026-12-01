@@ -17,12 +17,8 @@ function runAction(item) {
       <article
         v-for="item in notifications"
         :key="item.id"
-        v-motion
         class="notification-item"
         :class="item.type"
-        :initial="{ opacity: 0, x: 18 }"
-        :enter="{ opacity: 1, x: 0, transition: { type: 'spring', stiffness: 250, damping: 25 } }"
-        :leave="{ opacity: 0, x: 18, transition: { duration: 0.16 } }"
         :role="item.type === 'error' ? 'alert' : 'status'"
         :aria-live="item.type === 'error' ? 'assertive' : 'polite'"
       >

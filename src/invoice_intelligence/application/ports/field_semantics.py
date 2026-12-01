@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol, TypeAlias, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from invoice_intelligence.application.ports.memory import EmbeddingProvider
 from invoice_intelligence.application.ports.projection_lease import ProjectionLease
@@ -27,7 +27,40 @@ from invoice_intelligence.domain.field_semantics import (
 from invoice_intelligence.domain.governance import GovernanceAuditEvent
 
 SchemaT = TypeVar("SchemaT")
-FieldSemanticSparseEmbedding: TypeAlias = SparseVector
+type FieldSemanticSparseEmbedding = SparseVector
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogVersionSummary:
+    catalog_version: str
+    is_active: bool
+    is_valid: bool
+    approved_alias_count: int
+    created_at: datetime
+    source_alias_ids: tuple[str, ...] = ()
+    activated_at: datetime | None = None
+    publication_status: Literal[
+        "unknown", "active", "included", "partial", "pending", "historical", "empty", "invalid"
+    ] = "unknown"
+    included_alias_count: int = 0
+    pending_alias_count: int = 0
+    active_catalog_version: str | None = None
+    active_index_version: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogAliasSource:
+    alias: FieldAlias
+    decision_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogMergeRecord:
+    catalog_version: str
+    source_digest: str
+    source_alias_ids: tuple[str, ...]
+    source_decision_ids: tuple[str, ...]
+    status: str
 
 
 class FieldSemanticSchemaReader(Protocol):
@@ -43,8 +76,54 @@ class FieldSemanticSchemaReader(Protocol):
 
         ...
 
+
 class FieldAliasRepository(Protocol):
     """Persist tenant alias submissions and immutable approval decisions in PostgreSQL."""
+
+    async def list_catalog_versions(
+        self, tenant_id: str, schema_version: str
+    ) -> tuple[CatalogVersionSummary, ...]: ...
+
+    async def discard_unused_catalog(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        reason: str,
+        invalidated_at: datetime,
+        audit: GovernanceAuditEvent,
+    ) -> bool:
+        """事务内仅作废无索引及发布引用、从未激活的草稿；保留所有事实。"""
+        ...
+
+    async def list_catalog_sources(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        versions: tuple[str, ...],
+    ) -> tuple[CatalogAliasSource, ...]: ...
+
+    async def begin_catalog_merge(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        source_digest: str,
+        sources: tuple[CatalogAliasSource, ...],
+        projected_alias_count: int,
+        actor_id: str,
+        reason: str,
+        idempotency_key: str,
+        created_at: datetime,
+    ) -> CatalogMergeRecord: ...
+
+    async def complete_catalog_merge(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord: ...
+
+    async def get_catalog_merge(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord | None: ...
 
     async def register_catalog_version(
         self,
@@ -57,7 +136,6 @@ class FieldAliasRepository(Protocol):
         """Idempotently register a tenant-scoped draft catalog version."""
 
         ...
-
 
     async def activate_catalog_version(
         self,
@@ -152,8 +230,12 @@ class FieldAliasRepository(Protocol):
         ...
 
     async def list_matching_aliases(
-        self, tenant_id: str, schema_version: str, document_type: str,
-        canonical_field_path: str, normalized_alias: str,
+        self,
+        tenant_id: str,
+        schema_version: str,
+        document_type: str,
+        canonical_field_path: str,
+        normalized_alias: str,
     ) -> tuple[FieldAlias, ...]:
         """Find non-invalidated copies across tenant Catalog versions."""
 
@@ -162,6 +244,24 @@ class FieldAliasRepository(Protocol):
 
 class FieldAliasCandidateRepository(Protocol):
     """Persist candidate aggregates and support facts without indexing them."""
+
+    async def save_schema_proposal(
+        self,
+        candidate: FieldAliasCandidate,
+        source_alias_id: str,
+    ) -> FieldAliasCandidate:
+        """保存旧批准标签的新版待治理候选，不生成客户映射事实。"""
+
+        ...
+
+    async def save_context_proposal(
+        self,
+        candidate: FieldAliasCandidate,
+        source_alias_id: str,
+    ) -> FieldAliasCandidate:
+        """保存独立上下文修订候选，锁定同Schema批准来源，不创建人工支持事实。"""
+
+        ...
 
     async def save_pending(
         self,
@@ -242,6 +342,15 @@ class FieldAliasCandidateRepository(Protocol):
 
     async def count_sources(self, tenant_id: str, candidate_id: str) -> int:
         """Count all persisted applications, independent of the support window."""
+
+        ...
+
+    async def list_sources(
+        self,
+        tenant_id: str,
+        candidate_id: str,
+    ) -> tuple[FieldAliasCandidateSupport, ...]:
+        """Return tenant-scoped source facts for governance evidence display."""
 
         ...
 
@@ -342,6 +451,11 @@ class FieldSemanticIndexStore(Protocol):
 
         ...
 
+    async def clear_alias(self, tenant_id: str) -> None:
+        """Remove the newly created alias when first activation cannot commit."""
+
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class FieldSemanticSearchOptions:
@@ -408,8 +522,7 @@ class FieldSemanticSparseEmbeddingProvider(Protocol):
     async def embed(
         self,
         texts: Sequence[str],
-    ) -> tuple[FieldSemanticSparseEmbedding, ...]:
-        ...
+    ) -> tuple[FieldSemanticSparseEmbedding, ...]: ...
 
 
 class FieldSemanticProjectionRepository(Protocol):
@@ -423,16 +536,14 @@ class FieldSemanticProjectionRepository(Protocol):
         catalog_version: FieldSemanticCatalogVersion,
         dense_model_version: ModelVersion,
         sparse_model_version: ModelVersion | None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     async def schedule(
         self,
         tenant_id: str,
         index_version: IndexVersion,
         tasks: Sequence[FieldSemanticProjectionTask],
-    ) -> None:
-        ...
+    ) -> None: ...
 
     async def claim_pending(
         self,
@@ -441,22 +552,24 @@ class FieldSemanticProjectionRepository(Protocol):
         limit: int,
         worker_id: str,
         lease_seconds: float,
-    ) -> tuple[ProjectionLease[FieldSemanticProjectionTask], ...]:
-        ...
+    ) -> tuple[ProjectionLease[FieldSemanticProjectionTask], ...]: ...
 
     async def requeue_stale(
         self,
         tenant_id: str,
         index_version: IndexVersion,
         stale_before: datetime,
-    ) -> int:
-        ...
+    ) -> int: ...
 
     async def renew_lease(
-        self, tenant_id: str, semantic_id: str, index_version: IndexVersion,
-        worker_id: str, lease_token: str, lease_seconds: float,
-    ) -> None:
-        ...
+        self,
+        tenant_id: str,
+        semantic_id: str,
+        index_version: IndexVersion,
+        worker_id: str,
+        lease_token: str,
+        lease_seconds: float,
+    ) -> None: ...
 
     async def mark_projected(
         self,
@@ -466,8 +579,7 @@ class FieldSemanticProjectionRepository(Protocol):
         projection_checksum: str,
         worker_id: str,
         lease_token: str,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     async def mark_failed(
         self,
@@ -477,44 +589,47 @@ class FieldSemanticProjectionRepository(Protocol):
         error_code: str,
         worker_id: str,
         lease_token: str,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     async def get_version(
         self,
         tenant_id: str,
         index_version: IndexVersion,
-    ) -> FieldSemanticIndexVersionRecord | None:
-        ...
+    ) -> FieldSemanticIndexVersionRecord | None: ...
 
     async def get_active_version(
         self,
         tenant_id: str,
         schema_version: str,
-    ) -> FieldSemanticIndexVersionRecord | None:
-        ...
+    ) -> FieldSemanticIndexVersionRecord | None: ...
 
     async def list_versions(
         self,
         tenant_id: str,
         *,
         schema_version: str | None = None,
-    ) -> tuple[IndexVersion, ...]:
-        ...
+    ) -> tuple[IndexVersion, ...]: ...
 
     async def activate_version(
         self,
         tenant_id: str,
         index_version: IndexVersion,
-    ) -> None:
+        *,
+        catalog_actor: str | None = None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+        restore_published_catalog: bool = False,
+    ) -> None: ...
+
+    async def clear_active_version(self, tenant_id: str, schema_version: str) -> None:
+        """仅供首次发布补偿，清除活动状态而保留目录与投影事实。"""
         ...
 
     async def reset_version(
         self,
         tenant_id: str,
         index_version: IndexVersion,
-    ) -> int:
-        ...
+    ) -> int: ...
 
     async def invalidate_catalog(
         self,
@@ -522,16 +637,13 @@ class FieldSemanticProjectionRepository(Protocol):
         schema_version: str,
         catalog_version: FieldSemanticCatalogVersion,
         reason: str,
-    ) -> tuple[IndexVersion, ...]:
-        ...
+    ) -> tuple[IndexVersion, ...]: ...
 
     async def invalidate_schema(
         self,
         tenant_id: str,
         schema_version: str,
         reason: str,
-    ) -> tuple[IndexVersion, ...]:
-        ...
+    ) -> tuple[IndexVersion, ...]: ...
 
-    async def delete_tenant(self, tenant_id: str) -> tuple[IndexVersion, ...]:
-        ...
+    async def delete_tenant(self, tenant_id: str) -> tuple[IndexVersion, ...]: ...

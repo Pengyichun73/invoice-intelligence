@@ -6,12 +6,13 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from ...application.ports.source_registry import HarnessSourceRegistry
-from ...domain.errors import HarnessError, HarnessErrorCode
-from ...domain.repository import RepositorySource
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CodeHarnessSourceRow,
 )
+
+from ...application.ports.source_registry import HarnessSourceRegistry
+from ...domain.errors import HarnessError, HarnessErrorCode
+from ...domain.repository import RepositorySource
 
 
 class SQLAlchemyHarnessSourceRegistry(HarnessSourceRegistry):

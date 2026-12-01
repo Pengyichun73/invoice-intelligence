@@ -6,6 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from invoice_intelligence.domain.examples import (
+    ExampleProjectionContract,
     IndexProjectionStatus,
     IndexVersion,
     ModelVersion,
@@ -58,11 +59,18 @@ class GovernanceAction(StrEnum):
     REJECT_FIELD_ALIAS = "reject_field_alias"
     DISABLE_FIELD_ALIAS = "disable_field_alias"
     DELETE_FIELD_ALIAS = "delete_field_alias"
+    DISCARD_FIELD_CATALOG = "discard_field_catalog"
     RESOLVE_CONFLICT = "resolve_conflict"
     DISMISS_CONFLICT = "dismiss_conflict"
     DISABLE_EXAMPLE = "disable_example"
     INVALIDATE_SCHEMA = "invalidate_schema"
     REBUILD_INDEX = "rebuild_index"
+    CREATE_CATALOG_VALIDATION = "create_catalog_validation"
+    ISSUE_CATALOG_ACCEPTANCE = "issue_catalog_acceptance"
+    CREATE_MEMORY_VALIDATION = "create_memory_validation"
+    ISSUE_MEMORY_ACCEPTANCE = "issue_memory_acceptance"
+    REVISE_SOURCE_EVIDENCE = "revise_source_evidence"
+    REVISE_REVIEWED_VALUE = "revise_reviewed_value"
     SUBMIT_FEEDBACK = "submit_feedback"
 
 
@@ -157,6 +165,7 @@ class IndexGovernanceRecord:
     activated_at: datetime | None
     retired_at: datetime | None
     invalidated_at: datetime | None
+    projection_contract: ExampleProjectionContract = ExampleProjectionContract.LEGACY_VALUES_V1
 
     def __post_init__(self) -> None:
         _require_normalized("tenant_id", self.tenant_id)

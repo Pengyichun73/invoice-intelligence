@@ -1,0 +1,13 @@
+ARG BASE_IMAGE=invoice-intelligence-application-base:local
+FROM ${BASE_IMAGE}
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN --network=none python -m pip install --no-index --no-build-isolation --no-deps . \
+    && python -m pip check
+COPY migrations ./migrations
+COPY alembic.ini ./
+COPY docker/entrypoint.sh /usr/local/bin/invoice-entrypoint
+RUN --network=none chmod 0755 /usr/local/bin/invoice-entrypoint
+ENTRYPOINT ["invoice-entrypoint"]
+CMD ["uvicorn", "invoice_intelligence.main:app", "--host", "0.0.0.0", "--port", "8000"]

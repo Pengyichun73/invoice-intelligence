@@ -247,6 +247,15 @@ class MemoryAdmissionRepository(Protocol):
 
         ...
 
+    async def get_many(
+        self,
+        tenant_id: str,
+        example_ids: Sequence[str],
+    ) -> tuple[MemoryAdmissionRecord, ...]:
+        """读取当前租户记录，按 ID 首次出现顺序去重，忽略缺失项；空集合不查库。"""
+
+        ...
+
     async def save_assessment(
         self,
         assessment: MemoryQualityAssessment,

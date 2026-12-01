@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import math
 import time
@@ -206,6 +207,8 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
             raise ValueError("OCR circuit threshold and max_input_bytes must be positive")
 
         self._url = f"{base_url.rstrip('/')}{endpoint_path}"
+        self._readiness_url = f"{base_url.rstrip('/')}/openapi.json"
+        self._endpoint_path = endpoint_path
         self._provider_name = provider_name
         self._provider_version = provider_version
         self._model_version = model_version
@@ -228,6 +231,27 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def check_ready(self) -> bool:
+        """限时、限长读取服务契约；不发送 OCR 推理请求。"""
+        try:
+            async with asyncio.timeout(3):
+                async with self._client.stream("GET", self._readiness_url, timeout=3) as response:
+                    if response.status_code != 200:
+                        return False
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        content.extend(chunk)
+                        if len(content) > 131072:
+                            return False
+                    payload = json.loads(content)
+                    paths = payload.get("paths", {}) if isinstance(payload, dict) else {}
+                    endpoint = (
+                        paths.get(self._endpoint_path, {}) if isinstance(paths, dict) else {}
+                    )
+                    return isinstance(endpoint, dict) and "post" in endpoint
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            return False
 
     async def observe_raw(self, images: Sequence[VisionImage]) -> RawOCRResult:
         """Observe each normalized page, degrading to an explicit unavailable result."""

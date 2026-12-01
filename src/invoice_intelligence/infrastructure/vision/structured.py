@@ -2,22 +2,34 @@
 
 import json
 import logging
+import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict
+from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    create_model,
+    field_validator,
+    model_validator,
+)
 
 from invoice_intelligence.application.errors import (
     VisionExtractionError,
     VisionProviderConfigurationError,
 )
 from invoice_intelligence.application.ports.prompt_registry import VisionPromptTemplate
+from invoice_intelligence.application.services.null_semantics import normalize_nullable_values
+from invoice_intelligence.domain.amounts import AMOUNT_FIELDS, parse_amount
 from invoice_intelligence.domain.document import VisionImage
 from invoice_intelligence.domain.examples import ReviewedExamplePromptReference
 from invoice_intelligence.domain.extraction import (
@@ -25,7 +37,6 @@ from invoice_intelligence.domain.extraction import (
     ExtractionAnomaly,
     ExtractionResult,
     FieldEvidence,
-    FieldPatternHint,
     Readability,
     VisionPromptContext,
 )
@@ -35,11 +46,22 @@ from invoice_intelligence.domain.field_semantics import (
     FieldContextRelation,
     normalize_field_label,
 )
+from invoice_intelligence.domain.null_semantics import NULL_SEMANTICS_VERSION
+from invoice_intelligence.domain.temporal import parse_current_datetime
 
 InvoiceT = TypeVar("InvoiceT")
 _LOGGER = logging.getLogger(__name__)
 _SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_PROMPT_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _numeric_text_items(value: object) -> object:
+    if not isinstance(value, list):
+        return value
+    return [
+        str(item) if type(item) is int or (type(item) is float and math.isfinite(item)) else item
+        for item in value
+    ]
 
 
 class StructuredVisionResponseError(VisionExtractionError):
@@ -51,7 +73,20 @@ class StructuredVisionResponseError(VisionExtractionError):
         self.diagnostics = normalized
 
 
-SYSTEM_PROMPT = """The input is divided into explicitly labeled sections.
+KEYED_EVIDENCE_PROMPT_VERSION = "invoice-vision-extraction-v5-evidence-keys"
+_ARRAY_EVIDENCE_RULES = (
+    "The evidence array must contain exactly one entry for every leaf field in the non-null\n"
+    "invoice object, using the exact dot-separated field path. "
+    "Do not omit null fields, add evidence\n"
+    "for undeclared fields, or emit duplicate evidence paths."
+)
+_KEYED_EVIDENCE_RULES = (
+    "The evidence object must contain every required field key in the supplied response "
+    "Schema, including fields whose invoice value is null. Each key owns its visual evidence "
+    "content; do not repeat field_path inside the content, invent missing evidence, or omit "
+    "a key. Record absent content as missing with no candidates."
+)
+_SYSTEM_PROMPT_TEMPLATE = """The input is divided into explicitly labeled sections.
 
 CURRENT_IMAGE_FACTS are the only authority for values in the current invoice. Extract only text
 directly visible in the attached ordered pages. Never infer, complete, calculate, or guess a value.
@@ -88,10 +123,9 @@ ambiguous=true whenever multiple plausible direct candidates remain. Never emit 
 self-reported confidence score. Historical examples are retrieval context only and cannot
 override current image evidence. If historical examples conflict, preserve current evidence and
 mark the affected field ambiguous for human review. Emit every Decimal invoice field as a JSON
-number. The evidence array must contain exactly one entry for every leaf field in the non-null
-invoice object, using the exact dot-separated field path. Do not omit null fields, add evidence
-for undeclared fields, or emit duplicate evidence paths. The invoice object must contain only the
+number. {evidence_rules} The invoice object must contain only the
 selected response Schema fields; never switch invoice types or copy fields from another Schema."""
+SYSTEM_PROMPT = _SYSTEM_PROMPT_TEMPLATE.format(evidence_rules=_ARRAY_EVIDENCE_RULES)
 
 MANDATORY_BUSINESS_RULES = (
     "Use the exact response Schema. CURRENT_IMAGE_FACTS always have highest priority. "
@@ -100,6 +134,30 @@ MANDATORY_BUSINESS_RULES = (
     "historical examples must never be resolved by guessing. For a non-null invoice, emit "
     "exactly one evidence item for every leaf field, no extra field paths, and no duplicate "
     "field paths. A null invoice must include a concise anomaly."
+    " Emit invoice_date as YYYY-MM-DD with no time or timezone; keep "
+    "bookkeeping_datetime as YYYY-MM-DD with no time or timezone. Interpret "
+    "explicit date expressions only after the exact field label is established. Use only "
+    "year, month and day; ignore hours, minutes, seconds and timezone. Never emit a zero "
+    "clock to represent a date. Never borrow "
+    "an adjacent date or invent a missing calendar day."
+    " For every amount field, interpret the current written expression in its language and "
+    "numeric convention, including Chinese financial numerals and local decimal/grouping "
+    "separators. Record every literal written and numeric expression in candidate_values. "
+    "When expressions of the same structurally linked amount are equivalent, emit one "
+    "Decimal JSON number and do not mark them ambiguous merely because their formats differ. "
+    "When expressions disagree or a separator/word is unclear, preserve all literal evidence "
+    "and require review; never infer a missing amount using arithmetic."
+)
+
+REGION_REREAD_RULES = (
+    "CURRENT_REGION_HINT gives current-image pixel boxes. Respect each region's page_number "
+    "and coordinate_space (attached_page_pixels or attached_crop_pixels), never historical "
+    "coordinates. Read the visible label inside label_box and the visible value inside "
+    "value_box for each focused field. When value_box is null, locate a value only if "
+    "its association to the current label is explicit. If either region is unreadable, contains "
+    "only a unit/header, or the two do not belong together, return null for that field "
+    "and mark its evidence ambiguous or missing. Never use a historical value or infer "
+    "the value from the field name. Other invoice fields remain null in this focused pass."
 )
 
 USER_INSTRUCTION = (
@@ -111,11 +169,20 @@ USER_INSTRUCTION = (
 def build_vision_prompt_set(prompt_version: str) -> VisionPromptTemplate:
     """Return the immutable prompt parts for one configured version."""
 
+    keyed = prompt_version == KEYED_EVIDENCE_PROMPT_VERSION
     return VisionPromptTemplate(
         prompt_version=prompt_version,
-        system=SYSTEM_PROMPT,
+        system=(
+            _SYSTEM_PROMPT_TEMPLATE.format(evidence_rules=_KEYED_EVIDENCE_RULES)
+            if keyed
+            else SYSTEM_PROMPT
+        ),
         user_instruction=USER_INSTRUCTION,
-        mandatory_rules=MANDATORY_BUSINESS_RULES,
+        mandatory_rules=(
+            MANDATORY_BUSINESS_RULES + " " + _KEYED_EVIDENCE_RULES
+            if keyed
+            else MANDATORY_BUSINESS_RULES
+        ),
     )
 
 
@@ -124,6 +191,7 @@ class PromptDataSection(StrEnum):
 
     FIELD_SEMANTIC_CATALOG = "FIELD_SEMANTIC_CATALOG"
     FOCUS_FIELDS = "FOCUS_FIELDS"
+    CURRENT_REGION_HINT = "CURRENT_REGION_HINT"
     VERIFIED_CORRECT_EXAMPLES = "VERIFIED_CORRECT_EXAMPLES"
     REVIEWED_CORRECTION_EXAMPLES = "REVIEWED_CORRECTION_EXAMPLES"
     REVIEWED_NEGATIVE_EXAMPLES = "REVIEWED_NEGATIVE_EXAMPLES"
@@ -141,6 +209,11 @@ class FieldEvidenceOutput(BaseModel):
     readability: Readability
     validation_signals: list[str]
     ambiguous: bool
+
+    @field_validator("candidate_values", mode="before")
+    @classmethod
+    def normalize_numeric_candidates(cls, value: object) -> object:
+        return _numeric_text_items(value)
 
     @field_validator("field_path")
     @classmethod
@@ -195,6 +268,18 @@ class FieldBindingEvidenceOutput(BaseModel):
     observed_value_type: str | None = Field(max_length=128)
     context_observations: list[FieldContextObservationOutput] = Field(max_length=8)
 
+    @field_validator("nearby_text", mode="before")
+    @classmethod
+    def normalize_numeric_nearby_text(cls, value: object) -> object:
+        return _numeric_text_items(value)
+
+    @field_validator("context_observations", mode="before")
+    @classmethod
+    def omit_empty_context_observations(cls, value: object) -> object:
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict) and item]
+        return value
+
 
 class VisionResponseBase(BaseModel):
     """Technical response envelope kept separate from InvoiceExtraction."""
@@ -205,24 +290,229 @@ class VisionResponseBase(BaseModel):
     anomalies: list[ExtractionAnomalyOutput]
     field_binding_evidence: list[FieldBindingEvidenceOutput]
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_numeric_temporal_values(cls, value: object) -> object:
+        if not isinstance(value, dict) or not isinstance(value.get("invoice"), dict):
+            return value
+        invoice_field = cls.model_fields.get("invoice")
+        if invoice_field is None:
+            return value
+        output_schema = next(
+            (
+                item
+                for item in get_args(invoice_field.annotation)
+                if isinstance(item, type) and issubclass(item, BaseModel)
+            ),
+            None,
+        )
+        if output_schema is None:
+            return value
+        normalized_invoice, null_paths = normalize_nullable_values(output_schema, value["invoice"])
+        if null_paths:
+            value = deepcopy(value)
+            value["invoice"] = normalized_invoice
+            for item in value.get("evidence", ()):
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("field_path", "")).removeprefix("invoice.")
+                signals = item.get("validation_signals")
+                if path in null_paths and isinstance(signals, list):
+                    if NULL_SEMANTICS_VERSION not in signals:
+                        item["validation_signals"] = [*signals, NULL_SEMANTICS_VERSION]
+        invoice = value["invoice"]
+        decimal_updates = {
+            path: str(parsed)
+            for path, field in output_schema.model_fields.items()
+            if Decimal in get_args(field.annotation)
+            and isinstance(invoice.get(path), str)
+            and (parsed := parse_amount(invoice[path])) is not None
+        }
+        temporal_updates = {}
+        for path, field in output_schema.model_fields.items():
+            if not any(kind in get_args(field.annotation) for kind in (date, datetime)):
+                continue
+            raw = invoice.get(path)
+            parsed_day = parse_current_datetime(
+                raw.isoformat()
+                if isinstance(raw, (date, datetime))
+                else raw
+                if isinstance(raw, str)
+                else None,
+            )
+            if parsed_day is not None:
+                temporal_updates[path] = (
+                    parsed_day.isoformat()
+                    if datetime in get_args(field.annotation)
+                    else parsed_day.date().isoformat()
+                )
+        amount_conflicts = set()
+        for item in value.get("evidence", ()):
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("field_path", "")).removeprefix("invoice.")
+            if path not in AMOUNT_FIELDS:
+                continue
+            candidates = item.get("candidate_values", ())
+            if not isinstance(candidates, list):
+                continue
+            parsed_values = {
+                parsed
+                for raw in candidates
+                if isinstance(raw, str) and (parsed := parse_amount(raw)) is not None
+            }
+            current = parse_amount(str(invoice.get(path)))
+            if current is not None:
+                parsed_values.add(current)
+            if len(parsed_values) > 1:
+                amount_conflicts.add(path)
+        invalid_fields = {
+            path
+            for path, field in output_schema.model_fields.items()
+            if any(kind in get_args(field.annotation) for kind in (date, datetime))
+            and (
+                isinstance(invoice.get(path), (int, float))
+                or isinstance(invoice.get(path), str)
+                and re.fullmatch(
+                    r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+                    invoice[path].strip(),
+                )
+                or invoice.get(path) is not None
+                and path not in temporal_updates
+            )
+        }
+        invalid_fields.update(amount_conflicts)
+        if not invalid_fields:
+            if not decimal_updates and not temporal_updates:
+                return value
+            normalized = deepcopy(value)
+            normalized["invoice"].update(decimal_updates)
+            normalized["invoice"].update(temporal_updates)
+            for item in normalized.get("evidence", ()):
+                if isinstance(item, dict):
+                    path = str(item.get("field_path", "")).removeprefix("invoice.")
+                    if path in decimal_updates and isinstance(item.get("candidate_values"), list):
+                        if invoice[path] not in item["candidate_values"]:
+                            item["candidate_values"].append(invoice[path])
+            return normalized
+        if not isinstance(value.get("anomalies"), list) or not isinstance(
+            value.get("evidence"),
+            list,
+        ):
+            return value
+        # 数字日期可能被 Pydantic 当作 Unix 时间戳，不能替当前图补造日期或时间。
+        sanitized = deepcopy(value)
+        sanitized["invoice"].update(decimal_updates)
+        sanitized["invoice"].update(temporal_updates)
+        for path in sorted(invalid_fields):
+            sanitized["invoice"][path] = None
+            sanitized["anomalies"].append(
+                {
+                    "code": (
+                        "vision_amount_representation_conflict"
+                        if path in amount_conflicts
+                        else "vision_provider_type_mismatch"
+                    ),
+                    "message": (
+                        "当前金额文字与数字不一致，字段需人工核对"
+                        if path in amount_conflicts
+                        else "模型日期输出缺少有效年月日，字段需人工核对"
+                    ),
+                    "field_path": path,
+                    "page_number": None,
+                }
+            )
+        for item in sanitized["evidence"]:
+            if isinstance(item, dict) and isinstance(item.get("field_path"), str):
+                if item["field_path"].removeprefix("invoice.") in invalid_fields:
+                    item["ambiguous"] = True
+                    path = item["field_path"].removeprefix("invoice.")
+                    if path in amount_conflicts and str(invoice[path]) not in item.get(
+                        "candidate_values",
+                        (),
+                    ):
+                        item.setdefault("candidate_values", []).append(str(invoice[path]))
+                    elif not item.get("candidate_values"):
+                        item["candidate_values"] = [str(invoice[path])]
+        return sanitized
+
+    @model_validator(mode="before")
+    @classmethod
+    def decode_evidence_keys(cls, value: object) -> object:
+        return normalize_evidence_payload(value)
+
+
+def normalize_evidence_payload(value: object) -> object:
+    """只将传输字段键转为内部引用，不补充候选、页码或缺失证据。"""
+    if not isinstance(value, dict) or not isinstance(value.get("evidence"), dict):
+        return value
+    items = []
+    for path, evidence in value["evidence"].items():
+        if not isinstance(path, str) or not isinstance(evidence, dict):
+            raise ValueError("Evidence keys require field paths and evidence objects")
+        if "field_path" in evidence:
+            raise ValueError("Keyed evidence must not repeat field_path")
+        items.append({**evidence, "field_path": path})
+    return {**value, "evidence": items}
+
+
+def load_vision_response_json(content: str) -> object:
+    """拒绝重复JSON键，避免后一个证据对象静默覆盖前一个。"""
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key in vision response")
+            result[key] = value
+        return result
+
+    return json.loads(content, object_pairs_hook=unique_object)
+
 
 def build_vision_response_model[ResponseT](
     output_schema: type[ResponseT],
+    *,
+    keyed_evidence: bool = False,
 ) -> type[BaseModel]:
     """Create an immutable-business-schema response envelope for one request."""
 
     if not isinstance(output_schema, type) or not issubclass(output_schema, BaseModel):
         raise VisionProviderConfigurationError("output_schema must be a Pydantic BaseModel")
     validate_strict_schema(output_schema)
+
+    def evidence_schema(schema: dict[str, Any]) -> None:
+        item_schema = deepcopy(FieldEvidenceOutput.model_json_schema())
+        definitions = item_schema.pop("$defs", {})
+        item_schema["properties"]["readability"] = deepcopy(definitions["Readability"])
+        item_schema["properties"].pop("field_path")
+        item_schema["required"].remove("field_path")
+        paths = list(output_schema.model_fields)
+        schema.clear()
+        schema.update(
+            type="object",
+            additionalProperties=False,
+            properties={path: deepcopy(item_schema) for path in paths},
+            required=paths,
+        )
+
+    evidence_fields: dict[str, Any] = (
+        {"evidence": (list[FieldEvidenceOutput], Field(json_schema_extra=evidence_schema))}
+        if keyed_evidence
+        else {}
+    )
     return create_model(
         f"{output_schema.__name__}VisionResponse",
         __base__=VisionResponseBase,
         invoice=(output_schema | None, ...),
+        **evidence_fields,
     )
 
 
 def build_qwen_response_format[ResponseT](
     output_schema: type[ResponseT],
+    *,
+    keyed_evidence: bool = False,
 ) -> Mapping[str, object]:
     """Build Qwen JSON Schema while retaining final validation in Pydantic.
 
@@ -233,7 +523,7 @@ def build_qwen_response_format[ResponseT](
     InvoiceExtraction model remains the source of truth during local validation.
     """
 
-    response_model = build_vision_response_model(output_schema)
+    response_model = build_vision_response_model(output_schema, keyed_evidence=keyed_evidence)
     schema = deepcopy(response_model.model_json_schema())
     _restrict_decimal_values_to_json_numbers(schema)
     _remove_regex_constraints(schema)
@@ -265,9 +555,7 @@ def _restrict_decimal_values_to_json_numbers(value: object) -> None:
                 and isinstance(variant.get("pattern"), str)
             )
             if has_number and decimal_strings:
-                value["anyOf"] = [
-                    variant for variant in variants if variant not in decimal_strings
-                ]
+                value["anyOf"] = [variant for variant in variants if variant not in decimal_strings]
         for child in value.values():
             _restrict_decimal_values_to_json_numbers(child)
     elif isinstance(value, list):
@@ -293,21 +581,40 @@ def prompt_example_sections(
     """Build the three isolated, non-authoritative historical Prompt regions."""
 
     reviewed = prompt_context.reviewed_examples
+    catalog = prompt_context.field_semantic_catalog
+    approved = (
+        {
+            item.canonical_field_path: item
+            for item in catalog.definitions
+            if item.approved_aliases or item.negative_aliases or item.context_anchors
+        }
+        if catalog is not None
+        else {}
+    )
 
     def reference_payload(
         reference: ReviewedExamplePromptReference,
-    ) -> dict[str, object]:
-        hint = FieldPatternHint(
-            example_id=reference.example_id,
-            field_path=reference.field_path,
-            label_type=reference.label_type.value,
-            index_version=reference.index_version.value,
-        )
-        return {"source": "approved_field_pattern", **asdict(hint)}
+    ) -> dict[str, object] | None:
+        definition = approved.get(reference.field_path)
+        pattern = reference.field_pattern
+        if pattern is None:
+            return None
+        return {
+            "source": "approved_reviewed_field_pattern",
+            "field_path": reference.field_path,
+            "label_type": reference.label_type.value,
+            "field_pattern": pattern.payload(),
+            "approved_aliases": list(definition.approved_aliases) if definition else [],
+            "negative_aliases": list(definition.negative_aliases) if definition else [],
+        }
 
     budget = prompt_context.budget
+
     def bounded(items: list[dict[str, object]]) -> list[dict[str, object]]:
-        selected = items[: budget.max_examples_per_region]
+        serialized = list(dict.fromkeys(_serialize_json(item) for item in items))[
+            : budget.max_examples_per_region
+        ]
+        selected: list[dict[str, object]] = [json.loads(item) for item in serialized]
         while selected and len(_serialize_json(selected)) > budget.max_section_chars:
             selected.pop()
         return selected
@@ -319,16 +626,27 @@ def prompt_example_sections(
             "REVIEWED_NEGATIVE_EXAMPLES": [],
         }
     sections = {
-        "VERIFIED_CORRECT_EXAMPLES": bounded([
-            reference_payload(item) for item in reviewed.verified_correct_examples
-        ]),
-        "REVIEWED_CORRECTION_EXAMPLES": bounded([
-            reference_payload(item)
-            for item in reviewed.reviewed_correction_examples
-        ]),
-        "REVIEWED_NEGATIVE_EXAMPLES": bounded([
-            reference_payload(item) for item in reviewed.reviewed_negative_examples
-        ]),
+        "VERIFIED_CORRECT_EXAMPLES": bounded(
+            [
+                payload
+                for item in reviewed.verified_correct_examples
+                if (payload := reference_payload(item)) is not None
+            ]
+        ),
+        "REVIEWED_CORRECTION_EXAMPLES": bounded(
+            [
+                payload
+                for item in reviewed.reviewed_correction_examples
+                if (payload := reference_payload(item)) is not None
+            ]
+        ),
+        "REVIEWED_NEGATIVE_EXAMPLES": bounded(
+            [
+                payload
+                for item in reviewed.reviewed_negative_examples
+                if (payload := reference_payload(item)) is not None
+            ]
+        ),
     }
     # Keep the strongest historical regions when the global budget is tight.
     remaining = budget.max_examples_total
@@ -393,6 +711,31 @@ def compile_prompt_context_sections(
     try:
         examples = prompt_example_sections(prompt_context)
         sections: list[tuple[PromptDataSection, str]] = []
+        hint = prompt_context.current_region_hint
+        hints = prompt_context.current_region_hints or ((hint,) if hint is not None else ())
+        hints = tuple(item for item in hints if item.field_path in prompt_context.focus_field_paths)
+        if hints:
+            region_payload = [
+                {
+                    "field_path": item.field_path,
+                    "page_number": item.page_number,
+                    "label_box": item.label_box,
+                    "value_box": item.value_box,
+                    "coordinate_space": item.coordinate_space,
+                }
+                for item in hints
+            ]
+            hint_payload = (
+                {"hint_version": "current-region-batch-v1", "regions": region_payload}
+                if prompt_context.current_region_hints
+                else {"hint_version": "current-region-v1", **region_payload[0]}
+            )
+            sections.append(
+                (
+                    PromptDataSection.CURRENT_REGION_HINT,
+                    _serialize_json(hint_payload),
+                )
+            )
         catalog = field_semantic_catalog_payload(prompt_context)
         if catalog is not None:
             sections.append(
@@ -420,11 +763,7 @@ def compile_prompt_context_sections(
         used = 0
         for name, payload in sections:
             lowered = payload.casefold()
-            if (
-                "base64," in lowered
-                or "data:image" in lowered
-                or "data:application/pdf" in lowered
-            ):
+            if "base64," in lowered or "data:image" in lowered or "data:application/pdf" in lowered:
                 _LOGGER.warning("Vision Prompt section rejected by binary-data guard")
                 continue
             if len(payload) > prompt_context.budget.max_section_chars:
@@ -462,16 +801,13 @@ def render_untrusted_prompt_section(
     )
     for marker in ("BEGIN_UNTRUSTED_DATA", "END_UNTRUSTED_DATA"):
         envelope = envelope.replace(marker, "[UNTRUSTED_MARKER_REMOVED]")
-    return (
-        f"{section.value}\nBEGIN_UNTRUSTED_DATA\n"
-        f"{envelope}\nEND_UNTRUSTED_DATA"
-    )
+    return f"{section.value}\nBEGIN_UNTRUSTED_DATA\n{envelope}\nEND_UNTRUSTED_DATA"
 
 
 def schema_retry_instruction(
     diagnostics: Sequence[str],
     *,
-    prompt_version: str = "invoice-vision-extraction-v4-field-notes",
+    prompt_version: str = "invoice-vision-extraction-v4-date-only",
 ) -> str:
     """Build a bounded, field-only retry instruction from local diagnostics."""
 
@@ -544,9 +880,7 @@ def schema_retry_instruction(
         )
     if schema_extra:
         requirements.append(
-            "Remove these undeclared invoice fields: "
-            + ", ".join(sorted(set(schema_extra)))
-            + "."
+            "Remove these undeclared invoice fields: " + ", ".join(sorted(set(schema_extra))) + "."
         )
     if coverage_missing:
         requirements.append(
@@ -568,26 +902,21 @@ def schema_retry_instruction(
         )
     if type_errors:
         requirements.append(
-            "Correct these invoice field type errors: "
-            + "; ".join(sorted(set(type_errors)))
-            + "."
+            "Correct these invoice field type errors: " + "; ".join(sorted(set(type_errors))) + "."
         )
     if generic_contract_failure:
         requirements.append(
             "The previous response failed local contract validation; regenerate it without "
             "copying the previous response."
         )
-    return (
-        f"SCHEMA_RETRY_REQUIREMENT\nPROMPT_VERSION={normalized_prompt_version}\n"
-        + " ".join(requirements)
+    return f"SCHEMA_RETRY_REQUIREMENT\nPROMPT_VERSION={normalized_prompt_version}\n" + " ".join(
+        requirements
     )
 
 
 def _safe_diagnostic_paths(value: str) -> tuple[str, ...]:
     return tuple(
-        path
-        for item in value.split(",")[:20]
-        if (path := safe_contract_path(item)) is not None
+        path for item in value.split(",")[:20] if (path := safe_contract_path(item)) is not None
     )
 
 
@@ -599,8 +928,7 @@ def safe_contract_path(value: str) -> str | None:
         return None
     segments = normalized.split(".")
     if not all(
-        segment.isdecimal() or _SAFE_PATH_SEGMENT.fullmatch(segment)
-        for segment in segments
+        segment.isdecimal() or _SAFE_PATH_SEGMENT.fullmatch(segment) for segment in segments
     ):
         return None
     return normalized
@@ -633,6 +961,21 @@ def vision_error_diagnostics(error: VisionExtractionError) -> tuple[str, ...]:
     return (f"response:{type(error).__name__}",)
 
 
+def _contract_failure(
+    rule: str,
+    path: str,
+    expected: str,
+    *,
+    field_path: str | None = None,
+) -> StructuredVisionResponseError:
+    safe_path = safe_contract_path(path) or "response"
+    field = safe_contract_path(field_path) if field_path is not None else None
+    detail = f"contract:rule={rule}:path={safe_path}:expected={expected}"
+    if field is not None:
+        detail += f":field={field}"
+    return StructuredVisionResponseError((detail,))
+
+
 def build_extraction_result(
     parsed: BaseModel,
     images: Sequence[VisionImage],
@@ -645,29 +988,45 @@ def build_extraction_result(
     response = cast(Any, parsed)
     normalized_document_id = document_id.strip()
     if not normalized_document_id or normalized_document_id != document_id:
-        raise VisionExtractionError("Vision document_id must be non-empty and normalized")
+        raise _contract_failure("document_identity", "document_id", "normalized_nonempty")
     page_numbers = {image.page_number for image in images}
     if response.invoice is None and not response.evidence:
-        raise VisionExtractionError("Structured output omitted required field-level evidence")
+        raise _contract_failure("evidence_missing", "evidence", "nonempty_evidence")
     if response.invoice is None and not response.anomalies:
-        raise VisionExtractionError("A null invoice must include at least one anomaly")
-    for item in response.evidence:
+        raise _contract_failure("null_invoice_anomaly", "anomalies", "nonempty_anomalies")
+    for ordinal, item in enumerate(response.evidence):
         if item.page_number is not None and item.page_number not in page_numbers:
-            raise VisionExtractionError("Field evidence references an unknown document page")
+            raise _contract_failure(
+                "page_unknown",
+                f"evidence.{ordinal}.page_number",
+                "input_page",
+                field_path=item.field_path,
+            )
         if item.readability in {Readability.READABLE, Readability.PARTIALLY_READABLE}:
             if not item.candidate_values:
-                raise VisionExtractionError(
-                    "Readable field evidence must include a direct candidate value"
+                raise _contract_failure(
+                    "readable_without_candidate",
+                    f"evidence.{ordinal}.candidate_values",
+                    "nonempty_candidates",
+                    field_path=item.field_path,
                 )
-    evidence_paths = [item.field_path for item in response.evidence]
-    duplicate_paths = sorted(
-        path for path, count in Counter(evidence_paths).items() if count > 1
+    selected_invoice_paths = (
+        leaf_paths(response.invoice.model_dump(mode="json"))
+        if response.invoice is not None
+        else None
     )
-    selected_invoice_paths: set[str] | None = None
+
+    def canonical_path(path: str) -> str:
+        if selected_invoice_paths is not None and path.startswith("invoice."):
+            leaf = path[len("invoice.") :]
+            if leaf in selected_invoice_paths:
+                return leaf
+        return path
+
+    evidence_paths = [canonical_path(item.field_path) for item in response.evidence]
+    duplicate_paths = sorted(path for path, count in Counter(evidence_paths).items() if count > 1)
     coverage_diagnostics: list[str] = []
-    if response.invoice is not None:
-        invoice_payload = response.invoice.model_dump(mode="json")
-        selected_invoice_paths = leaf_paths(invoice_payload)
+    if selected_invoice_paths is not None:
         missing_evidence_paths = selected_invoice_paths - set(evidence_paths)
         extra_evidence_paths = set(evidence_paths) - selected_invoice_paths
         if missing_evidence_paths:
@@ -681,37 +1040,44 @@ def build_extraction_result(
             )
         if extra_evidence_paths:
             safe_extra_paths = tuple(
-                path
-                for item in sorted(extra_evidence_paths)
-                if (path := safe_contract_path(item))
+                path for item in sorted(extra_evidence_paths) if (path := safe_contract_path(item))
             )
             coverage_diagnostics.append(
-                "coverage:extra="
-                + ",".join(safe_extra_paths[:20] or ("invalid_path",))
+                "coverage:extra=" + ",".join(safe_extra_paths[:20] or ("invalid_path",))
             )
     if duplicate_paths:
         safe_duplicate_paths = tuple(
             path for item in duplicate_paths if (path := safe_contract_path(item))
         )
         coverage_diagnostics.append(
-            "coverage:duplicate="
-            + ",".join(safe_duplicate_paths[:20] or ("invalid_path",))
+            "coverage:duplicate=" + ",".join(safe_duplicate_paths[:20] or ("invalid_path",))
         )
     if coverage_diagnostics:
         raise StructuredVisionResponseError(coverage_diagnostics)
-    for item in response.anomalies:
+    for ordinal, item in enumerate(response.anomalies):
         if item.page_number is not None and item.page_number not in page_numbers:
-            raise VisionExtractionError("An anomaly references an unknown document page")
-    for item in response.field_binding_evidence:
+            raise _contract_failure(
+                "page_unknown",
+                f"anomalies.{ordinal}.page_number",
+                "input_page",
+                field_path=item.field_path,
+            )
+    for ordinal, item in enumerate(response.field_binding_evidence):
         if item.page_number not in page_numbers:
-            raise VisionExtractionError(
-                "Field binding evidence references an unknown document page"
+            raise _contract_failure(
+                "page_unknown",
+                f"field_binding_evidence.{ordinal}.page_number",
+                "input_page",
             )
         if item.bounding_box is not None and (
             item.bounding_box.right <= item.bounding_box.left
             or item.bounding_box.bottom <= item.bounding_box.top
         ):
-            raise VisionExtractionError("Field binding bounding box must have positive area")
+            raise _contract_failure(
+                "box_area_invalid",
+                f"field_binding_evidence.{ordinal}.bounding_box",
+                "positive_area",
+            )
 
     invoice = cast(InvoiceT | None, response.invoice)
     try:
@@ -719,7 +1085,7 @@ def build_extraction_result(
             invoice=invoice,
             field_evidence=tuple(
                 FieldEvidence(
-                    field_path=item.field_path,
+                    field_path=canonical_path(item.field_path),
                     source=EvidenceSource(item.source),
                     page_number=item.page_number,
                     candidate_values=tuple(item.candidate_values),
@@ -729,14 +1095,16 @@ def build_extraction_result(
                 )
                 for item in response.evidence
                 if selected_invoice_paths is None
-                or item.field_path in selected_invoice_paths
+                or canonical_path(item.field_path) in selected_invoice_paths
             ),
             anomalies=(
                 *(
                     ExtractionAnomaly(
                         code=item.code,
                         message=item.message,
-                        field_path=item.field_path,
+                        field_path=(
+                            canonical_path(item.field_path) if item.field_path is not None else None
+                        ),
                         page_number=item.page_number,
                     )
                     for item in response.anomalies
@@ -752,9 +1120,7 @@ def build_extraction_result(
             ),
         )
     except (TypeError, ValueError) as exc:
-        raise VisionExtractionError(
-            f"{provider_name} returned an invalid structured extraction"
-        ) from exc
+        raise _contract_failure("result_invariant", "response", "valid_extraction_result") from exc
 
 
 def _field_binding_evidence(
@@ -765,7 +1131,11 @@ def _field_binding_evidence(
 ) -> FieldBindingEvidence:
     normalized_label = normalize_field_label(item.observed_label)
     if not normalized_label:
-        raise VisionExtractionError("Observed field label normalizes to empty text")
+        raise _contract_failure(
+            "label_empty",
+            f"field_binding_evidence.{ordinal}.observed_label",
+            "normalized_nonempty",
+        )
     bounding_box = (
         (
             item.bounding_box.left,
@@ -798,8 +1168,7 @@ def _field_binding_evidence(
         nearby_text=tuple(dict.fromkeys(text.strip() for text in item.nearby_text if text.strip())),
         observed_value_type=(
             item.observed_value_type.strip()
-            if item.observed_value_type is not None
-            and item.observed_value_type.strip()
+            if item.observed_value_type is not None and item.observed_value_type.strip()
             else None
         ),
         bounding_box=bounding_box,

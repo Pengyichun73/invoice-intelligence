@@ -1,9 +1,9 @@
 """Pydantic implementation of schema-valid human correction application."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Callable, TypeVar, cast
+from typing import TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -59,6 +59,7 @@ class PydanticHumanCorrectionApplier:
             raise HumanCorrectionError("Invoice output schema must be a Pydantic BaseModel")
 
         decision_by_path = self._index_decisions(correction)
+        original_data = self._invoice_data(result.invoice)
         required_paths = {
             field.field_path for field in review_request.fields if field.field_path is not None
         }
@@ -71,7 +72,6 @@ class PydanticHumanCorrectionApplier:
             unexpected = ", ".join(sorted(unexpected_paths))
             raise HumanCorrectionError(f"Human review contains unexpected fields: {unexpected}")
 
-        original_data = self._invoice_data(result.invoice)
         corrected_invoice = self._validated_invoice(correction, result, output_schema)
         corrected_business_invoice = (
             self._business_model(corrected_invoice)
@@ -120,9 +120,7 @@ class PydanticHumanCorrectionApplier:
         )
         evidence_by_path = {item.field_path: item for item in result.field_evidence}
         review_by_path = {
-            item.field_path: item
-            for item in review_request.fields
-            if item.field_path is not None
+            item.field_path: item for item in review_request.fields if item.field_path is not None
         }
         events: list[CorrectionEvent] = []
         replacement_evidence: dict[str, FieldEvidence] = {}
@@ -132,9 +130,7 @@ class PydanticHumanCorrectionApplier:
             if decision.action is not HumanReviewAction.CONFIRM_INCORRECT
         }
         anomalies = [
-            anomaly
-            for anomaly in result.anomalies
-            if anomaly.field_path not in resolved_paths
+            anomaly for anomaly in result.anomalies if anomaly.field_path not in resolved_paths
         ]
 
         for field_path, decision in decision_by_path.items():
@@ -143,9 +139,7 @@ class PydanticHumanCorrectionApplier:
             if self._canonical_json(review_field.current_value) != self._canonical_json(
                 previous_value
             ):
-                raise HumanCorrectionError(
-                    f"Review request is stale for field: {field_path}"
-                )
+                raise HumanCorrectionError(f"Review request is stale for field: {field_path}")
             existing_evidence = evidence_by_path.get(field_path)
             page_number = existing_evidence.page_number if existing_evidence else None
             image_reference = (
@@ -191,7 +185,11 @@ class PydanticHumanCorrectionApplier:
                     validation_signals=tuple(
                         dict.fromkeys(
                             (
-                                *(existing_evidence.validation_signals if existing_evidence else ()),
+                                *(
+                                    existing_evidence.validation_signals
+                                    if existing_evidence
+                                    else ()
+                                ),
                                 "human_rejected_candidate",
                             )
                         )
@@ -205,9 +203,7 @@ class PydanticHumanCorrectionApplier:
                 if corrected_data is None:
                     raise HumanCorrectionError("Correct action requires corrected_invoice")
                 reviewed_value = self._resolve_path(corrected_data, field_path)
-                if self._canonical_json(reviewed_value) == self._canonical_json(
-                    previous_value
-                ):
+                if self._canonical_json(reviewed_value) == self._canonical_json(previous_value):
                     raise HumanCorrectionError(
                         f"Correct action must change the model value: {field_path}"
                     )

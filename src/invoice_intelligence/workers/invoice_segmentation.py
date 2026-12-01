@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import signal
+from contextlib import AsyncExitStack
 
 from invoice_intelligence.bootstrap import build_container, close_application_container
 from invoice_intelligence.config.logging import configure_logging
@@ -16,18 +17,28 @@ async def _run() -> None:
     service = container.invoice_batch_service
     repository = container.invoice_batch_repository
     stop = asyncio.Event()
+    runtime_scope = AsyncExitStack()
     for name in ("SIGINT", "SIGTERM"):
         signum = getattr(signal, name, None)
         if signum is not None:
             signal.signal(signum, lambda *_: stop.set())
     try:
+        if container.catalog_publication_runtime is not None:
+            await runtime_scope.enter_async_context(
+                container.catalog_publication_runtime.serve("invoice-segmentation-worker"),
+            )
         while not stop.is_set():
             claim = await repository.claim()
             if claim is not None:
                 done = asyncio.Event()
                 renew = asyncio.create_task(_renew(repository, claim, done))
                 try:
-                    await service.process_claim(claim)
+                    async with container.model_call_recorder.bind(
+                        claim["tenant_id"], "segmentation", claim["file_id"],
+                        batch_id=claim["batch_id"],
+                        trace_id=claim.get("trace_id"),
+                    ):
+                        await service.process_claim(claim)
                 except Exception as exc:
                     _LOGGER.error("Invoice segmentation failed", extra={
                         "batch_id": claim["batch_id"], "file_id": claim["file_id"],
@@ -48,6 +59,7 @@ async def _run() -> None:
             except TimeoutError:
                 pass
     finally:
+        await runtime_scope.aclose()
         await close_application_container(container)
 
 

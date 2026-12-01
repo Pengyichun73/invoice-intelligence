@@ -1,7 +1,7 @@
 """Executable application entrypoint and outer composition boundary."""
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 
@@ -28,17 +28,22 @@ configure_logging(_container.settings, component="api")
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
-        async with open_extraction_workflow_service(_container) as service:
-            app.state.extraction_workflow_service = service
-            app.state.review_task_service = ReviewTaskService(
-                repository=_container.review_task_repository,
-                workflow_service=service,
-                config=ReviewTaskServiceConfig(
-                    default_lease_seconds=(_container.settings.review_task_default_lease_seconds),
-                    maximum_lease_seconds=(_container.settings.review_task_maximum_lease_seconds),
-                ),
-            )
-            yield
+        async with AsyncExitStack() as runtime_scope:
+            if _container.catalog_publication_runtime is not None:
+                await runtime_scope.enter_async_context(
+                    _container.catalog_publication_runtime.serve("api")
+                )
+            async with open_extraction_workflow_service(_container) as service:
+                app.state.extraction_workflow_service = service
+                app.state.review_task_service = ReviewTaskService(
+                    repository=_container.review_task_repository,
+                    workflow_service=service,
+                    config=ReviewTaskServiceConfig(
+                        default_lease_seconds=_container.settings.review_task_default_lease_seconds,
+                        maximum_lease_seconds=_container.settings.review_task_maximum_lease_seconds,
+                    ),
+                )
+                yield
     finally:
         await close_application_container(_container)
 
@@ -46,12 +51,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = create_app(
     ApiDependencies(
         settings=_container.settings,
+        review_revision_service=_container.review_revision_service,
         document_ingestion_service=_container.document_ingestion_service,
         invoice_batch_service=_container.invoice_batch_service,
         document_access_service=_container.document_access_service,
         field_alias_annotation_service=_container.field_alias_annotation_service,
         memory_governance_service=_container.memory_governance_service,
+        catalog_accuracy_validation_service=_container.catalog_accuracy_validation_service,
+        catalog_publication_service=_container.catalog_publication_service,
+        memory_accuracy_validation_service=_container.memory_accuracy_validation_service,
         memory_effectiveness_service=_container.memory_effectiveness_service,
+        model_effectiveness_service=_container.model_effectiveness_service,
+        model_call_recorder=_container.model_call_recorder,
         memory_gold_service=_container.memory_gold_service,
         accounting_service=_container.accounting_service,
         promotion_candidate_service=_container.promotion_candidate_service,

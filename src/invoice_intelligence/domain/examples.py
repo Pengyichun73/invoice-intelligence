@@ -4,11 +4,12 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal, TypeAlias
+from typing import Literal
 
+from invoice_intelligence.domain.field_patterns import FieldPattern
 from invoice_intelligence.domain.json_types import JsonValue
 
-SparseVector: TypeAlias = tuple[tuple[int, float], ...]
+type SparseVector = tuple[tuple[int, float], ...]
 
 
 class ExampleLabelType(StrEnum):
@@ -27,6 +28,11 @@ class IndexProjectionStatus(StrEnum):
     INDEXED = "indexed"
     FAILED = "failed"
     INVALIDATED = "invalidated"
+
+
+class ExampleProjectionContract(StrEnum):
+    LEGACY_VALUES_V1 = "legacy_values_v1"
+    FIELD_PATTERN_V1 = "field_pattern_v1"
 
 
 class RetrievalRecallSource(StrEnum):
@@ -272,9 +278,7 @@ class ReviewedExample:
             self.invalidated_reason is not None or self.invalidated_at is not None
         ):
             raise ValueError("Valid reviewed examples cannot contain invalidation metadata")
-        if not self.is_valid and (
-            self.invalidated_reason is None or self.invalidated_at is None
-        ):
+        if not self.is_valid and (self.invalidated_reason is None or self.invalidated_at is None):
             raise ValueError("Invalid reviewed examples require reason and timestamp")
 
     @property
@@ -359,6 +363,7 @@ class RetrievalScore:
     sparse: float | None
     fusion: float | None
     rerank: float | None
+    value_shape: float | None = None
 
     def __post_init__(self) -> None:
         values = (self.dense, self.sparse, self.fusion, self.rerank)
@@ -366,6 +371,8 @@ class RetrievalScore:
             raise ValueError("At least one retrieval score must be present")
         if any(value is not None and not math.isfinite(value) for value in values):
             raise ValueError("Retrieval scores must be finite")
+        if self.value_shape is not None and not 0 <= self.value_shape <= 1:
+            raise ValueError("Value shape score must be between zero and one")
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,8 +491,17 @@ class ReviewedExamplePromptReference:
     reviewed_value: JsonValue
     correction_reason: str | None
     index_version: IndexVersion
+    field_pattern: FieldPattern | None = None
+    value_shape_score: float | None = None
 
     def __post_init__(self) -> None:
+        if self.value_shape_score is not None and not 0 <= self.value_shape_score <= 1:
+            raise ValueError("Value shape score must be between zero and one")
+        if self.field_pattern is not None and (
+            self.field_pattern.field_path != self.field_path
+            or self.field_pattern.schema_version != self.schema_version
+        ):
+            raise ValueError("Prompt pattern must match the field scope")
         for name, value in (
             ("example_id", self.example_id),
             ("document_type", self.document_type),

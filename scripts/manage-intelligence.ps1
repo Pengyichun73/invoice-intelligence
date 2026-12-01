@@ -1,9 +1,14 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('start', 'status', 'stop')]
+    [ValidateSet('start', 'update', 'cleanup', 'start-ocr', 'status', 'stop')]
     [string]$Action = 'start',
     [switch]$Build,
-    [switch]$IncludeFrontend
+    [switch]$RebuildDependencies,
+    [switch]$IncludeFrontend,
+    [ValidateSet('migration', 'api', 'extraction-worker', 'invoice-segmentation-worker',
+        'memory-admission', 'index-rebuild', 'conflict-reevaluation',
+        'transaction-analysis-worker', 'storage-lifecycle-worker', 'evaluation-worker')]
+    [string[]]$UpdateServices = @('api', 'extraction-worker', 'invoice-segmentation-worker')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +17,7 @@ $RunRoot = Join-Path $ProjectRoot '.data\run'
 $LogRoot = Join-Path $ProjectRoot '.data\logs'
 $OcrExecutable = Join-Path $ProjectRoot '.venv-ocr\Scripts\paddlex.exe'
 $OcrPipeline = Join-Path $ProjectRoot 'conf\ocr\ppocrv6_small_v1.yaml'
+$OcrPort = 8277
 $FrontendRoot = Join-Path $ProjectRoot 'frontend'
 $ViteEntry = Join-Path $FrontendRoot 'node_modules\vite\bin\vite.js'
 $compose = @(
@@ -22,15 +28,30 @@ $compose = @(
 )
 $services = @(
     'postgres', 'postgres-checkpoint', 'postgres-auth', 'keycloak',
-    'etcd', 'object-storage', 'milvus', 'api', 'extraction-worker',
+    'etcd', 'object-storage', 'milvus', 'local-bge-embedding',
+    'local-bge-rerank', 'api', 'extraction-worker',
     'invoice-segmentation-worker',
     'memory-admission', 'index-rebuild', 'conflict-reevaluation',
-    'transaction-analysis-worker', 'storage-lifecycle-worker'
+    'transaction-analysis-worker', 'storage-lifecycle-worker',
+    'evaluation-worker'
 )
+$applicationBuildServices = @(
+    'migration', 'api', 'extraction-worker', 'invoice-segmentation-worker',
+    'memory-admission', 'index-rebuild', 'conflict-reevaluation',
+    'transaction-analysis-worker', 'storage-lifecycle-worker', 'evaluation-worker'
+)
+$ApplicationBuilder = 'invoice-intelligence-application'
+$ApplicationImageLabel = 'io.invoice-intelligence.image-role=application'
+$PreviousApplicationImages = @()
+$ApplicationDependencyBase = 'invoice-intelligence-application-base:local'
+
+if ($RebuildDependencies -and -not $Build) {
+    throw '-RebuildDependencies requires -Build.'
+}
 
 function Test-HostOcr {
     try {
-        $response = Invoke-RestMethod -Uri 'http://127.0.0.1:8077/openapi.json' -TimeoutSec 3
+        $response = Invoke-RestMethod -Uri "http://127.0.0.1:$OcrPort/openapi.json" -TimeoutSec 3
         return $null -ne $response.paths.'/ocr'
     } catch {
         return $false
@@ -58,6 +79,17 @@ function Test-PortOpen([int]$Port) {
     }
 }
 
+function Assert-LoopbackPortAvailable([int]$Port) {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+    try {
+        $listener.Start()
+    } catch {
+        throw "Port $Port cannot be bound on 127.0.0.1; check Windows excluded TCP port ranges and listeners."
+    } finally {
+        $listener.Stop()
+    }
+}
+
 function Get-ManagedProcess([string]$Name, [string]$Marker) {
     $pidFile = Join-Path $RunRoot "$Name.pid.json"
     if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { return $null }
@@ -71,12 +103,16 @@ function Get-ManagedProcess([string]$Name, [string]$Marker) {
         Remove-Item -LiteralPath $pidFile -Force
         return $null
     }
-    $command = (Get-CimInstance Win32_Process -Filter "ProcessId=$managedPid").CommandLine
     $started = [long]$record.started_at_ticks
+    if ([math]::Abs($process.StartTime.ToUniversalTime().Ticks - $started) -gt 20000000) {
+        Write-Warning "Stale PID record for $Name (PID reused); removing record: $pidFile"
+        Remove-Item -LiteralPath $pidFile -Force
+        return $null
+    }
+    $command = (Get-CimInstance Win32_Process -Filter "ProcessId=$managedPid").CommandLine
     if (
         [string]::IsNullOrWhiteSpace($command) -or
-        $command.IndexOf($Marker, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
-        [math]::Abs($process.StartTime.ToUniversalTime().Ticks - $started) -gt 20000000
+        $command.IndexOf($Marker, [StringComparison]::OrdinalIgnoreCase) -lt 0
     ) {
         throw "PID record does not identify this project's $Name process: $pidFile"
     }
@@ -122,7 +158,8 @@ function Start-HostOcr {
         Wait-ForService { Test-HostOcr } 'intelligence-ocr' $OcrExecutable 180
         return
     }
-    if (Test-PortOpen 8077) { throw 'Port 8077 is occupied by a service without the /ocr contract.' }
+    if (Test-PortOpen $OcrPort) { throw "Port $OcrPort is occupied by a service without the /ocr contract." }
+    Assert-LoopbackPortAvailable $OcrPort
     if (-not (Test-Path -LiteralPath $OcrExecutable -PathType Leaf)) {
         throw "Missing OCR executable: $OcrExecutable"
     }
@@ -135,7 +172,7 @@ function Start-HostOcr {
         $env:PADDLE_PDX_CACHE_HOME = Join-Path $ProjectRoot '.data\paddlex-cache'
         $process = Start-Process -FilePath $OcrExecutable -ArgumentList @(
             '--serve', '--pipeline', "`"$OcrPipeline`"", '--host', '127.0.0.1',
-            '--port', '8077', '--device', 'gpu:0'
+            '--port', "$OcrPort", '--device', 'gpu:0'
         ) -WorkingDirectory $ProjectRoot -RedirectStandardOutput (
             Join-Path $LogRoot 'intelligence-ocr.stdout.log'
         ) -RedirectStandardError (
@@ -193,6 +230,144 @@ function Invoke-Compose([string[]]$Arguments) {
     }
 }
 
+function Invoke-Docker([string[]]$Arguments) {
+    & docker @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Docker command exited with code $LASTEXITCODE"
+    }
+}
+
+function Assert-LocalModelImages {
+    foreach ($image in @('invoice-intelligence-local-bge-embedding:latest', 'invoice-intelligence-local-bge-rerank:latest')) {
+        & docker image inspect $image --format '{{.Id}}' 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Missing local model image $image. Build it explicitly; application -Build will not download GPU dependencies."
+        }
+    }
+}
+
+function Get-ApplicationBuilder {
+    $records = @(Invoke-Docker @('buildx', 'ls', '--format', '{{json .}}'))
+    foreach ($line in $records) {
+        $record = $line | ConvertFrom-Json
+        if ($record.Name.TrimEnd('*') -eq $ApplicationBuilder) {
+            if ($record.Driver -ne 'docker-container') {
+                throw 'Application builder name is occupied by an unsupported driver; cleanup stopped.'
+            }
+            return $record
+        }
+    }
+    return $null
+}
+
+function Get-ApplicationBuildBuilder {
+    $dedicated = Get-ApplicationBuilder
+    if ($null -ne $dedicated -and @($dedicated.Nodes).Count -gt 0 -and
+        @($dedicated.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
+        return $ApplicationBuilder
+    }
+    $context = (@(Invoke-Docker @('context', 'show')) -join '').Trim()
+    foreach ($line in @(Invoke-Docker @('buildx', 'ls', '--format', '{{json .}}'))) {
+        $record = $line | ConvertFrom-Json
+        if ($record.Name.TrimEnd('*') -eq $context -and $record.Driver -eq 'docker' -and
+            @($record.Nodes).Count -gt 0 -and
+            @($record.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
+            Write-Host '独立构建器未运行，使用当前 Docker 内置构建器；不下载 BuildKit。'
+            return $context
+        }
+    }
+    throw 'No running built-in builder for the current Docker context. Start Docker before building.'
+}
+
+function Get-ApplicationDependencyBase {
+    foreach ($candidate in @($ApplicationDependencyBase, 'invoice-intelligence-api:latest')) {
+        $imageId = @(& docker image inspect $candidate --format '{{.Id}}' 2>$null)
+        if ($LASTEXITCODE -ne 0) { continue }
+        $verify = Get-Content -LiteralPath (Join-Path $ProjectRoot 'docker\verify-application-dependencies.py') -Raw
+        Get-Content -LiteralPath (Join-Path $ProjectRoot 'pyproject.toml') -Raw |
+            & docker run --rm -i --network none --entrypoint python $imageId[0] -c $verify | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Existing application dependencies do not match. Use -Build -RebuildDependencies for an explicit dependency rebuild.'
+        }
+        if ($candidate -ne $ApplicationDependencyBase) {
+            Invoke-Docker @('image', 'tag', $imageId[0], $ApplicationDependencyBase)
+        }
+        return $ApplicationDependencyBase
+    }
+    throw 'No local application dependency base. Initial installation requires -Build -RebuildDependencies.'
+}
+
+function Build-ApplicationImage([string[]]$Targets) {
+    $script:PreviousApplicationImages = @(
+        foreach ($service in $applicationBuildServices) {
+            Invoke-Docker @('image', 'ls', '--no-trunc', '--quiet', '--filter', "reference=invoice-intelligence-${service}:latest")
+        }
+    ) | Select-Object -Unique
+    $builder = Get-ApplicationBuildBuilder
+    $buildArguments = @('--label', $ApplicationImageLabel)
+    $dockerfile = 'Dockerfile'
+    if (-not $RebuildDependencies) {
+        $base = Get-ApplicationDependencyBase
+        $dockerfile = 'Dockerfile.application-update'
+        $buildArguments += @('--build-arg', "BASE_IMAGE=$base")
+    }
+    $arguments = @('buildx', 'build', '--builder', $builder, '--load', '--pull=false') +
+        $buildArguments + @('-f', $dockerfile, '-t', 'invoice-intelligence-api', '.')
+    Invoke-Docker $arguments
+    if ($RebuildDependencies) {
+        Invoke-Docker @('image', 'tag', 'invoice-intelligence-api', $ApplicationDependencyBase)
+    }
+    foreach ($service in ($Targets | Select-Object -Unique)) {
+        if ($service -ne 'api') {
+            Invoke-Docker @('image', 'tag', 'invoice-intelligence-api', "invoice-intelligence-$service")
+        }
+    }
+}
+
+function Test-ApplicationImageExists([string]$ImageId) {
+    & docker image inspect $ImageId --format '{{.Id}}' 2>$null | Out-Null
+    return $LASTEXITCODE -eq 0
+}
+
+function Clear-ApplicationArtifacts {
+    $allowedTags = @($applicationBuildServices | ForEach-Object { "invoice-intelligence-${_}:latest" })
+    $usedImages = @(
+        foreach ($containerId in @(Invoke-Docker @('ps', '-aq', '--no-trunc'))) {
+            if ($containerId) {
+                Invoke-Docker @('container', 'inspect', '--format', '{{.Image}}', $containerId)
+            }
+        }
+    )
+    $candidates = @($script:PreviousApplicationImages) + @(
+        Invoke-Docker @('image', 'ls', '--no-trunc', '--quiet', '--filter', "label=$ApplicationImageLabel")
+    )
+    foreach ($imageId in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
+        # 构建替换标签时旧 digest 可能已被 Docker 回收；清理应保持幂等并继续处理其他候选。
+        if (-not (Test-ApplicationImageExists $imageId)) { continue }
+        if ($imageId -in $usedImages) { continue }
+        $details = (@(Invoke-Docker @('image', 'inspect', $imageId)) -join "`n") | ConvertFrom-Json
+        $image = @($details)[0]
+        $tags = @($image.RepoTags | Where-Object { $_ -and $_ -ne '<none>:<none>' })
+        if (@($tags | Where-Object { $_ -notin $allowedTags }).Count -gt 0 -or @($image.RepoDigests).Count -gt 0) {
+            continue
+        }
+        # 当前标签及所有运行/停止容器均保护；删除不使用force，避免并发启动时误删。
+        if ($tags.Count -gt 0) { continue }
+        Invoke-Docker @('image', 'rm', $imageId)
+    }
+    $builder = Get-ApplicationBuilder
+    if ($null -ne $builder -and @($builder.Nodes).Count -gt 0 -and
+        @($builder.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
+        Invoke-Docker @('buildx', 'prune', '--builder', $ApplicationBuilder, '--force',
+            '--filter', 'type!=exec.cachemount', '--max-used-space', '2GB')
+    }
+}
+
+function Complete-ApplicationBuild {
+    try { Clear-ApplicationArtifacts }
+    catch { Write-Warning 'Application cleanup did not complete; run -Action cleanup after checking Docker.' }
+}
+
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw 'Docker CLI is not available.'
 }
@@ -200,7 +375,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot '.env.compose'))) {
     throw 'Missing .env.compose.'
 }
 
-if ($Action -eq 'start') {
+# 仅注入当前进程及Docker子进程，不写入.env、命令行参数或日志。
+if ($Action -in @('start', 'update')) {
+    $localKey = [Environment]::GetEnvironmentVariable('LOCAL_CODEX_API_KEY', 'User')
+    if (-not [string]::IsNullOrWhiteSpace($localKey)) {
+        $env:LOCAL_CODEX_API_KEY = $localKey
+    }
+    $localKey = $null
+}
+
+if ($Action -in @('start', 'start-ocr')) {
     $dockerOcrIds = @(& docker ps --filter 'label=com.docker.compose.project=invoice-intelligence' --filter 'label=com.docker.compose.service=ocr' --format '{{.ID}}')
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the Docker OCR service.' }
     if ($dockerOcrIds.Count -gt 0) {
@@ -212,20 +396,38 @@ $compose += @('--profile', 'core', '--profile', 'auth', '--profile', 'vector', '
 Push-Location $ProjectRoot
 try {
     switch ($Action) {
-        'start' {
+        'start-ocr' {
             Start-HostOcr
-            $arguments = @('up', '-d')
-            if ($Build) { $arguments += '--build' }
-            $arguments += $services
-            Invoke-Compose $arguments
+            Write-Host "Host OCR ${OcrPort}: ready"
+        }
+        'start' {
+            Assert-LocalModelImages
+            Start-HostOcr
+            if ($Build) {
+                Build-ApplicationImage $applicationBuildServices
+            }
+            Invoke-Compose (@('up', '-d', '--no-build', '--pull', 'never') + $services)
+            if ($Build) { Complete-ApplicationBuild }
             if ($IncludeFrontend) { Start-Frontend }
-            Write-Host 'OCR mode: host 127.0.0.1:8077'
+            Write-Host "OCR mode: host 127.0.0.1:$OcrPort"
             Invoke-Compose @('ps', 'api', 'extraction-worker', 'memory-admission')
+        }
+        'update' {
+            if ($UpdateServices.Count -eq 0) { throw 'Select at least one application service to update.' }
+            $targets = @($UpdateServices | Select-Object -Unique)
+            if ($Build) { Build-ApplicationImage $targets }
+            Invoke-Compose (@('up', '-d', '--no-deps', '--no-build', '--pull', 'never') + $targets)
+            if ($Build) { Complete-ApplicationBuild }
+            if ($IncludeFrontend) { Start-Frontend }
+            Invoke-Compose (@('ps') + $targets)
         }
         'status' {
             Invoke-Compose @('ps')
-            Write-Host "Host OCR 8077: $(if (Test-HostOcr) { 'ready' } else { 'unavailable' })"
+            Write-Host "Host OCR ${OcrPort}: $(if (Test-HostOcr) { 'ready' } else { 'unavailable' })"
             Write-Host "Frontend 15173: $(if (Test-Frontend) { 'ready' } else { 'unavailable' })"
+        }
+        'cleanup' {
+            Clear-ApplicationArtifacts
         }
         'stop' {
             Invoke-Compose @('stop')

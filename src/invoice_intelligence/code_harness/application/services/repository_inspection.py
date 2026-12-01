@@ -1,9 +1,9 @@
 """Safe repository manifest capture without following symlinks."""
 
+from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 from time import sleep
-from collections.abc import Mapping
 
 from ...domain.errors import HarnessError, HarnessErrorCode
 from ...domain.repository import FileKind, RepositorySnapshot, RepositorySource, SnapshotFile
@@ -37,8 +37,7 @@ class RepositoryInspectionService:
             raise HarnessError(HarnessErrorCode.SNAPSHOT_NOT_FOUND)
         files, _ = self._capture_files(root)
         manifest = "\n".join(
-            f"{item.path}\0{item.checksum_sha256}\0{item.size_bytes}"
-            for item in files
+            f"{item.path}\0{item.checksum_sha256}\0{item.size_bytes}" for item in files
         ).encode("utf-8")
         return RepositorySnapshot(
             snapshot_id=snapshot_id,
@@ -119,9 +118,7 @@ class RepositoryInspectionService:
                         checksum_sha256=sha256(data).hexdigest(),
                         size_bytes=len(data),
                         kind=(
-                            FileKind.TEXT
-                            if _is_probably_text(relative, data)
-                            else FileKind.BINARY
+                            FileKind.TEXT if _is_probably_text(relative, data) else FileKind.BINARY
                         ),
                         mode=after.st_mode,
                     )

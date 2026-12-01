@@ -218,9 +218,7 @@ class SQLAlchemyTrainingDataRepository:
                         HardNegativeRetrievalJudgmentRow.judgment_id > after_judgment_id
                     )
                 rows = session.scalars(
-                    statement.order_by(
-                        HardNegativeRetrievalJudgmentRow.judgment_id
-                    ).limit(limit)
+                    statement.order_by(HardNegativeRetrievalJudgmentRow.judgment_id).limit(limit)
                 ).all()
                 return tuple(_judgment_from_payload(row.judgment_json) for row in rows)
         except (KeyError, TypeError, ValueError, SQLAlchemyError) as exc:
@@ -545,9 +543,7 @@ class SQLAlchemyTrainingDataRepository:
                         key=lambda item: item.value,
                     )
                 ),
-                rationale=" | ".join(
-                    sorted({existing.rationale, incoming.rationale})
-                ),
+                rationale=" | ".join(sorted({existing.rationale, incoming.rationale})),
                 created_at=existing.created_at,
                 updated_at=max(existing.updated_at, incoming.updated_at),
             )
@@ -557,13 +553,8 @@ class SQLAlchemyTrainingDataRepository:
                 key=lambda item: item.value,
             )
         )
-        merged_rationale = " | ".join(
-            sorted({existing.rationale, incoming.rationale})
-        )
-        if (
-            merged_signals == existing.signal_types
-            and merged_rationale == existing.rationale
-        ):
+        merged_rationale = " | ".join(sorted({existing.rationale, incoming.rationale}))
+        if merged_signals == existing.signal_types and merged_rationale == existing.rationale:
             return existing
         return replace(
             existing,
@@ -598,14 +589,8 @@ class SQLAlchemyTrainingDataRepository:
                 TrainingDatasetRecordRow.dataset_key == dataset_key
             )
         ).all()
-        stored = {
-            row.record_id: _canonical(row.record_json)
-            for row in rows
-        }
-        incoming = {
-            item.record_id: _canonical(_dataset_record_payload(item))
-            for item in records
-        }
+        stored = {row.record_id: _canonical(row.record_json) for row in rows}
+        incoming = {item.record_id: _canonical(_dataset_record_payload(item)) for item in records}
         if stored != incoming:
             raise WorkflowPersistenceError("Dataset replay changed immutable records")
 
@@ -714,8 +699,7 @@ def _candidate_from_payload(payload: dict[str, Any]) -> HardNegativeCandidate:
         positive_example_id=str(payload["positive_example_id"]),
         negative_example_id=str(payload["negative_example_id"]),
         signal_types=tuple(
-            MiningSignalType(str(item))
-            for item in cast(list[object], payload["signal_types"])
+            MiningSignalType(str(item)) for item in cast(list[object], payload["signal_types"])
         ),
         proposal_source=CandidateProposalSource(str(payload["proposal_source"])),
         rationale=str(payload["rationale"]),
@@ -781,9 +765,7 @@ def _dataset_payload(dataset: TrainingDatasetVersion) -> dict[str, Any]:
         "record_count": dataset.record_count,
         "fingerprint": dataset.fingerprint,
         "artifact_references": list(dataset.artifact_references),
-        "completed_at": (
-            dataset.completed_at.isoformat() if dataset.completed_at else None
-        ),
+        "completed_at": (dataset.completed_at.isoformat() if dataset.completed_at else None),
         "failure_code": dataset.failure_code,
     }
 
@@ -812,9 +794,7 @@ def _dataset_from_payload(payload: dict[str, Any]) -> TrainingDatasetVersion:
             str(item) for item in cast(list[object], payload["artifact_references"])
         ),
         completed_at=(
-            _datetime(payload["completed_at"])
-            if payload.get("completed_at") is not None
-            else None
+            _datetime(payload["completed_at"]) if payload.get("completed_at") is not None else None
         ),
         failure_code=_optional_string(payload.get("failure_code")),
     )
@@ -859,9 +839,7 @@ def _dataset_record_from_payload(payload: dict[str, Any]) -> TrainingDatasetReco
         source_document_ids=tuple(
             str(item) for item in cast(list[object], payload["source_document_ids"])
         ),
-        candidate_ids=tuple(
-            str(item) for item in cast(list[object], payload["candidate_ids"])
-        ),
+        candidate_ids=tuple(str(item) for item in cast(list[object], payload["candidate_ids"])),
         group_fingerprint=str(payload["group_fingerprint"]),
         split=TrainingSplit(str(payload["split"])),
         record=TrainingRecord(
@@ -905,9 +883,7 @@ def _score_from_payload(payload: dict[str, Any]) -> RetrievalScore:
 
 
 def _dataset_key(tenant_scope: str, dataset_id: str, version: str) -> str:
-    return sha256(
-        f"{tenant_scope}\0{dataset_id}\0{version}".encode("utf-8")
-    ).hexdigest()
+    return sha256(f"{tenant_scope}\0{dataset_id}\0{version}".encode()).hexdigest()
 
 
 def _validate_page(

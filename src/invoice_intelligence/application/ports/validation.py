@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 from invoice_intelligence.domain.document import VisionImage
 from invoice_intelligence.domain.extraction import (
@@ -13,6 +13,13 @@ from invoice_intelligence.domain.extraction import (
 from invoice_intelligence.domain.workflow import JsonValue
 
 InvoiceT = TypeVar("InvoiceT")
+
+
+@runtime_checkable
+class OCRReadinessProbe(Protocol):
+    """只读检查 OCR 服务，不提交原件或执行推理。"""
+
+    async def check_ready(self) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)

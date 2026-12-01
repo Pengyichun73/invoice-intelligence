@@ -306,6 +306,21 @@ input:focus, select:focus, textarea:focus {
   color: #f39ba1;
   background: #2d1b20;
 }
+.status-source_missing, .status-binding_unresolved, .status-alias_confirmed {
+  border-color: #6b5430;
+  color: #f0bd67;
+  background: #2d2519;
+}
+.status-alias_submitted, .status-ready_to_activate {
+  border-color: #315b65;
+  color: #85dce0;
+  background: #152a31;
+}
+.status-alias_approved, .status-catalog_active {
+  border-color: #2e614d;
+  color: #7be0b1;
+  background: #142b23;
+}
 .status-processing, .status-active, .status-running {
   border-color: #315b65;
   color: #85dce0;

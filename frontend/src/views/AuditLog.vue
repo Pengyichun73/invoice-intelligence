@@ -57,12 +57,11 @@ onMounted(refresh)
 
 <template>
   <div>
-    <PageHeader eyebrow="治理审计" title="审计记录" description="PostgreSQL 中不可变、租户隔离且可归因的治理操作；不包含敏感内容。">
+    <PageHeader eyebrow="运行管理" title="审计记录" description="按对象、动作和时间追踪治理决定，核对操作人、版本与执行结果。">
       <button class="secondary-btn" :disabled="pager.state.loading" @click="refresh"><RefreshCw :size="16" />刷新</button>
     </PageHeader>
     <div class="alert neutral"><span>技术关联标识仅用于请求与日志关联，不是业务编号。历史记录未采集的版本和关联标识保持为空。</span></div>
-    <details class="technical-details audit-filter-details">
-      <summary>高级筛选</summary>
+    <section class="audit-filter-details" aria-label="审计筛选">
       <section class="toolbar audit-filters">
       <label>操作<select v-model="operation" @change="refresh"><option value="">全部操作</option><option v-for="item in operations" :key="item" :value="item">{{ displayLabel(item, 'operation') }}</option></select></label>
       <label>资源类型<select v-model="resourceType" @change="refresh"><option value="">全部资源</option><option v-for="item in resourceTypes" :key="item" :value="item">{{ displayLabel(item, 'resource_type') }}</option></select></label>
@@ -72,7 +71,7 @@ onMounted(refresh)
       <label>结束时间<input v-model="endedAt" type="datetime-local" @change="refresh" /></label>
       <button class="secondary-btn" :disabled="pager.state.loading" @click="refresh">应用筛选</button>
       </section>
-    </details>
+    </section>
     <section class="surface">
       <ResourceState :loading="pager.state.loading" :error="pager.state.error" :empty="!pager.state.items.length" empty-text="暂无治理审计记录" @retry="refresh">
         <div class="table-wrap">

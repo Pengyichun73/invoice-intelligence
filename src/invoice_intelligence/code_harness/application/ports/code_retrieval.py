@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from .code_index import CodeIndexScope, CodeIndexHit
+from .code_index import CodeIndexHit, CodeIndexScope
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +14,4 @@ class CodeRetrievalRequest:
 
 
 class CodeContextRetriever(Protocol):
-    async def retrieve(self, request: CodeRetrievalRequest) -> tuple[CodeIndexHit, ...]:
-        ...
-
+    async def retrieve(self, request: CodeRetrievalRequest) -> tuple[CodeIndexHit, ...]: ...

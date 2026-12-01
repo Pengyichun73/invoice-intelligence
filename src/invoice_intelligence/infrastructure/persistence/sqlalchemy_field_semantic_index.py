@@ -22,6 +22,9 @@ from invoice_intelligence.domain.field_semantics import (
     FieldSemanticProjectionTask,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
+    FieldSemanticAliasRow,
+    FieldSemanticCatalogMergeRow,
+    FieldSemanticCatalogVersionRow,
     FieldSemanticIndexProjectionRow,
     FieldSemanticIndexVersionRow,
     ModelVersionRow,
@@ -118,17 +121,32 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         )
 
     async def renew_lease(
-        self, tenant_id: str, semantic_id: str, index_version: IndexVersion,
-        worker_id: str, lease_token: str, lease_seconds: float,
+        self,
+        tenant_id: str,
+        semantic_id: str,
+        index_version: IndexVersion,
+        worker_id: str,
+        lease_token: str,
+        lease_seconds: float,
     ) -> None:
         await asyncio.to_thread(
-            self._renew_lease_sync, tenant_id, semantic_id, index_version,
-            worker_id, lease_token, lease_seconds,
+            self._renew_lease_sync,
+            tenant_id,
+            semantic_id,
+            index_version,
+            worker_id,
+            lease_token,
+            lease_seconds,
         )
 
     def _renew_lease_sync(
-        self, tenant_id: str, semantic_id: str, index_version: IndexVersion,
-        worker_id: str, lease_token: str, lease_seconds: float,
+        self,
+        tenant_id: str,
+        semantic_id: str,
+        index_version: IndexVersion,
+        worker_id: str,
+        lease_token: str,
+        lease_seconds: float,
     ) -> None:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
@@ -136,17 +154,18 @@ class SQLAlchemyFieldSemanticProjectionRepository:
             version = self._get_version_row(session, tenant_id, index_version)
             now = self._now()
             result = session.execute(
-                update(FieldSemanticIndexProjectionRow).where(
+                update(FieldSemanticIndexProjectionRow)
+                .where(
                     FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
                     FieldSemanticIndexProjectionRow.semantic_id == semantic_id,
-                    FieldSemanticIndexProjectionRow.index_version_id
-                    == version.index_version_id,
+                    FieldSemanticIndexProjectionRow.index_version_id == version.index_version_id,
                     FieldSemanticIndexProjectionRow.status
                     == IndexProjectionStatus.PROCESSING.value,
                     FieldSemanticIndexProjectionRow.worker_id == worker_id,
                     FieldSemanticIndexProjectionRow.lease_token == lease_token,
                     FieldSemanticIndexProjectionRow.lease_expires_at > now,
-                ).values(lease_expires_at=now + timedelta(seconds=lease_seconds))
+                )
+                .values(lease_expires_at=now + timedelta(seconds=lease_seconds))
             )
             if result.rowcount != 1:
                 raise WorkflowPersistenceError("Projection lease is no longer owned")
@@ -227,8 +246,21 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         self,
         tenant_id: str,
         index_version: IndexVersion,
+        *,
+        catalog_actor: str | None = None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+        restore_published_catalog: bool = False,
     ) -> None:
-        await asyncio.to_thread(self._activate_version_sync, tenant_id, index_version)
+        await asyncio.to_thread(
+            self._activate_version_sync,
+            tenant_id,
+            index_version,
+            catalog_actor,
+            reason,
+            idempotency_key,
+            restore_published_catalog,
+        )
 
     async def reset_version(
         self,
@@ -236,6 +268,26 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         index_version: IndexVersion,
     ) -> int:
         return await asyncio.to_thread(self._reset_version_sync, tenant_id, index_version)
+
+    async def clear_active_version(self, tenant_id: str, schema_version: str) -> None:
+        def clear() -> None:
+            try:
+                with self._sessions.begin() as session:
+                    now = self._now()
+                    for table in (FieldSemanticIndexVersionRow, FieldSemanticCatalogVersionRow):
+                        session.execute(
+                            update(table)
+                            .where(
+                                table.tenant_id == tenant_id,
+                                table.schema_version == schema_version,
+                                table.is_active.is_(True),
+                            )
+                            .values(is_active=False, retired_at=now)
+                        )
+            except SQLAlchemyError as exc:
+                raise WorkflowPersistenceError("Unable to restore empty field release") from exc
+
+        await asyncio.to_thread(clear)
 
     async def invalidate_catalog(
         self,
@@ -282,9 +334,17 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         self._require_text("schema_version", schema_version)
         try:
             with self._sessions.begin() as session:
-                dense_id = self._ensure_model_version(
-                    session, tenant_id, dense_model_version
+                catalog_statement = select(FieldSemanticCatalogVersionRow).where(
+                    FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                    FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
                 )
+                if self._dialect_name == "postgresql":
+                    catalog_statement = catalog_statement.with_for_update()
+                governed_catalog = session.scalar(catalog_statement)
+                if governed_catalog is not None and not governed_catalog.is_valid:
+                    raise WorkflowPersistenceError("Invalidated catalog cannot be indexed")
+                dense_id = self._ensure_model_version(session, tenant_id, dense_model_version)
                 sparse_id = (
                     self._ensure_model_version(session, tenant_id, sparse_model_version)
                     if sparse_model_version is not None
@@ -379,9 +439,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                         "created_at": self._now(),
                         "updated_at": self._now(),
                     }
-                    self._insert_do_nothing(
-                        session, FieldSemanticIndexProjectionRow, values
-                    )
+                    self._insert_do_nothing(session, FieldSemanticIndexProjectionRow, values)
                     row = session.get(FieldSemanticIndexProjectionRow, task.projection_id)
                     if row is None or self._projection_definition(row) != (
                         tenant_id,
@@ -405,9 +463,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         except WorkflowPersistenceError:
             raise
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to schedule field semantic projections"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to schedule field semantic projections") from exc
 
     def _claim_pending_sync(
         self,
@@ -435,19 +491,25 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                         < self._projection_max_attempts,
                         (
                             (
-                                FieldSemanticIndexProjectionRow.status.in_((
-                                    IndexProjectionStatus.PENDING.value,
-                                    IndexProjectionStatus.FAILED.value,
-                                ))
+                                FieldSemanticIndexProjectionRow.status.in_(
+                                    (
+                                        IndexProjectionStatus.PENDING.value,
+                                        IndexProjectionStatus.FAILED.value,
+                                    )
+                                )
                                 & (
                                     FieldSemanticIndexProjectionRow.next_attempt_at.is_(None)
-                                    | (FieldSemanticIndexProjectionRow.next_attempt_at
-                                       <= self._now())
+                                    | (
+                                        FieldSemanticIndexProjectionRow.next_attempt_at
+                                        <= self._now()
+                                    )
                                 )
                             )
                             | (
-                                (FieldSemanticIndexProjectionRow.status
-                                 == IndexProjectionStatus.PROCESSING.value)
+                                (
+                                    FieldSemanticIndexProjectionRow.status
+                                    == IndexProjectionStatus.PROCESSING.value
+                                )
                                 & (FieldSemanticIndexProjectionRow.lease_expires_at <= self._now())
                             )
                         ),
@@ -473,18 +535,20 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                     row.lease_expires_at = now + timedelta(seconds=lease_seconds)
                     row.next_attempt_at = None
                     row.updated_at = now
-                    tasks.append(ProjectionLease(
-                        self._task_from_row(row, version), worker_id,
-                        row.lease_token, row.lease_expires_at,
-                    ))
+                    tasks.append(
+                        ProjectionLease(
+                            self._task_from_row(row, version),
+                            worker_id,
+                            row.lease_token,
+                            row.lease_expires_at,
+                        )
+                    )
                 session.flush()
                 return tuple(tasks)
         except WorkflowPersistenceError:
             raise
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to claim field semantic projections"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to claim field semantic projections") from exc
 
     def _requeue_stale_sync(
         self,
@@ -549,7 +613,8 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                 version = self._get_version_row(session, tenant_id, index_version)
                 now = self._now()
                 result = session.execute(
-                    update(FieldSemanticIndexProjectionRow).where(
+                    update(FieldSemanticIndexProjectionRow)
+                    .where(
                         FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
                         FieldSemanticIndexProjectionRow.semantic_id == semantic_id,
                         FieldSemanticIndexProjectionRow.index_version_id
@@ -559,12 +624,18 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                         FieldSemanticIndexProjectionRow.worker_id == worker_id,
                         FieldSemanticIndexProjectionRow.lease_token == lease_token,
                         FieldSemanticIndexProjectionRow.lease_expires_at > now,
-                    ).values(
+                    )
+                    .values(
                         status=IndexProjectionStatus.INDEXED.value,
-                        projection_checksum=projection_checksum, last_error_code=None,
-                        processing_started_at=None, worker_id=None, lease_token=None,
-                        lease_expires_at=None, next_attempt_at=None,
-                        indexed_at=now, updated_at=now,
+                        projection_checksum=projection_checksum,
+                        last_error_code=None,
+                        processing_started_at=None,
+                        worker_id=None,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        next_attempt_at=None,
+                        indexed_at=now,
+                        updated_at=now,
                     )
                 )
                 if result.rowcount != 1:
@@ -594,7 +665,8 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                 row = self._get_projection(session, tenant_id, semantic_id, index_version)
                 now = self._now()
                 result = session.execute(
-                    update(FieldSemanticIndexProjectionRow).where(
+                    update(FieldSemanticIndexProjectionRow)
+                    .where(
                         FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
                         FieldSemanticIndexProjectionRow.semantic_id == semantic_id,
                         FieldSemanticIndexProjectionRow.index_version_id
@@ -604,16 +676,25 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                         FieldSemanticIndexProjectionRow.worker_id == worker_id,
                         FieldSemanticIndexProjectionRow.lease_token == lease_token,
                         FieldSemanticIndexProjectionRow.lease_expires_at > now,
-                    ).values(
+                    )
+                    .values(
                         status=IndexProjectionStatus.FAILED.value,
-                        last_error_code=error_code[:128], processing_started_at=None,
-                        worker_id=None, lease_token=None, lease_expires_at=None,
+                        last_error_code=error_code[:128],
+                        processing_started_at=None,
+                        worker_id=None,
+                        lease_token=None,
+                        lease_expires_at=None,
                         next_attempt_at=(
-                            now + timedelta(seconds=min(
-                                self._projection_backoff_max_seconds,
-                                self._projection_backoff_base_seconds
-                                * 2 ** min(row.attempt_count - 1, 20),
-                            )) if row.attempt_count < self._projection_max_attempts else None
+                            now
+                            + timedelta(
+                                seconds=min(
+                                    self._projection_backoff_max_seconds,
+                                    self._projection_backoff_base_seconds
+                                    * 2 ** min(row.attempt_count - 1, 20),
+                                )
+                            )
+                            if row.attempt_count < self._projection_max_attempts
+                            else None
                         ),
                         updated_at=now,
                     )
@@ -642,9 +723,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                 )
                 return self._version_record(session, row) if row is not None else None
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to read field semantic index version"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to read field semantic index version") from exc
 
     def _get_active_version_sync(
         self,
@@ -687,29 +766,118 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                 return tuple(
                     IndexVersion(value)
                     for value in session.scalars(
-                        statement.order_by(FieldSemanticIndexVersionRow.created_at)
+                        statement.order_by(
+                            FieldSemanticIndexVersionRow.created_at.desc(),
+                            FieldSemanticIndexVersionRow.version.desc(),
+                        )
                     ).all()
                 )
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to list field semantic index versions"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to list field semantic index versions") from exc
 
     def _activate_version_sync(
         self,
         tenant_id: str,
         index_version: IndexVersion,
+        catalog_actor: str | None,
+        reason: str | None,
+        idempotency_key: str | None,
+        restore_published_catalog: bool = False,
     ) -> None:
         try:
             with self._sessions.begin() as session:
+                if restore_published_catalog and catalog_actor is None:
+                    raise WorkflowPersistenceError("Catalog restoration requires a trusted actor")
                 row = self._get_version_row(session, tenant_id, index_version)
+                catalog = None
+                if catalog_actor is not None:
+                    if not reason or not idempotency_key:
+                        raise WorkflowPersistenceError(
+                            "Catalog publication requires reason and idempotency key"
+                        )
+                    catalog = session.scalar(
+                        select(FieldSemanticCatalogVersionRow)
+                        .where(
+                            FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                            FieldSemanticCatalogVersionRow.schema_version == row.schema_version,
+                            FieldSemanticCatalogVersionRow.catalog_version == row.catalog_version,
+                        )
+                        .with_for_update()
+                    )
+                    if catalog is None or not catalog.is_valid:
+                        raise WorkflowPersistenceError("Catalog draft is absent or invalid")
+                    merge = session.scalar(
+                        select(FieldSemanticCatalogMergeRow).where(
+                            FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                            FieldSemanticCatalogMergeRow.catalog_version_id
+                            == catalog.catalog_version_id,
+                            FieldSemanticCatalogMergeRow.status == "ready",
+                        )
+                    )
+                    if merge is None:
+                        standalone = (
+                            session.scalar(
+                                select(func.count())
+                                .select_from(
+                                    FieldSemanticAliasRow,
+                                )
+                                .where(
+                                    FieldSemanticAliasRow.tenant_id == tenant_id,
+                                    FieldSemanticAliasRow.catalog_version_id
+                                    == catalog.catalog_version_id,
+                                    FieldSemanticAliasRow.status == "approved",
+                                    FieldSemanticAliasRow.is_valid.is_(True),
+                                    FieldSemanticAliasRow.is_negative.is_(False),
+                                )
+                            )
+                            or 0
+                        )
+                        incomplete_merge = session.scalar(
+                            select(FieldSemanticCatalogMergeRow).where(
+                                FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                                FieldSemanticCatalogMergeRow.catalog_version_id
+                                == catalog.catalog_version_id,
+                            )
+                        )
+                        if standalone < 1 or incomplete_merge is not None:
+                            raise WorkflowPersistenceError("Catalog governance is not ready")
+                    else:
+                        source_count = (
+                            session.scalar(
+                                select(func.count())
+                                .select_from(FieldSemanticAliasRow)
+                                .where(
+                                    FieldSemanticAliasRow.tenant_id == tenant_id,
+                                    FieldSemanticAliasRow.alias_id.in_(merge.source_alias_ids_json),
+                                    FieldSemanticAliasRow.status == "approved",
+                                    FieldSemanticAliasRow.is_valid.is_(True),
+                                )
+                            )
+                            or 0
+                        )
+                        if source_count != len(merge.source_alias_ids_json):
+                            raise WorkflowPersistenceError("A source alias is no longer approved")
+                    pending = session.scalar(
+                        select(func.count())
+                        .select_from(FieldSemanticAliasRow)
+                        .where(
+                            FieldSemanticAliasRow.tenant_id == tenant_id,
+                            FieldSemanticAliasRow.catalog_version_id == catalog.catalog_version_id,
+                            FieldSemanticAliasRow.status == "pending",
+                        )
+                    )
+                    if pending:
+                        raise WorkflowPersistenceError("Catalog still contains pending aliases")
                 if row.is_active:
+                    if catalog is not None and not catalog.is_active:
+                        raise WorkflowPersistenceError("Active index and catalog disagree")
                     return
                 counts = self._projection_counts(session, row.index_version_id)
                 incomplete = sum(
                     count
                     for status, count in counts.items()
-                    if status not in {
+                    if status
+                    not in {
                         IndexProjectionStatus.INDEXED.value,
                         IndexProjectionStatus.INVALIDATED.value,
                     }
@@ -729,8 +897,37 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                     .values(is_active=False, retired_at=now)
                 )
                 row.is_active = True
-                row.activated_at = now
+                row.activated_at = row.activated_at or now
                 row.retired_at = None
+                if catalog is not None:
+                    previously_published = catalog.activated_at is not None
+                    if catalog.is_active or (
+                        previously_published and not restore_published_catalog
+                    ):
+                        raise WorkflowPersistenceError("Catalog version has already been published")
+                    if restore_published_catalog and not previously_published:
+                        raise WorkflowPersistenceError(
+                            "Catalog restoration requires prior publication"
+                        )
+                    session.execute(
+                        update(FieldSemanticCatalogVersionRow)
+                        .where(
+                            FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                            FieldSemanticCatalogVersionRow.schema_version == row.schema_version,
+                            FieldSemanticCatalogVersionRow.is_active.is_(True),
+                        )
+                        .values(is_active=False, retired_at=now)
+                    )
+                    catalog.is_active = True
+                    # 恢复只调整活动状态，不覆盖首次发布的审核事实。
+                    if not previously_published:
+                        catalog.activated_at = now
+                        catalog.activated_by = catalog_actor
+                        catalog.activation_reason = reason
+                        catalog.activation_idempotency_key_hash = sha256(
+                            idempotency_key.encode()
+                        ).hexdigest()
+                    catalog.retired_at = None
         except WorkflowPersistenceError:
             raise
         except SQLAlchemyError as exc:
@@ -754,8 +951,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                     update(FieldSemanticIndexProjectionRow)
                     .where(
                         FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
-                        FieldSemanticIndexProjectionRow.index_version_id
-                        == row.index_version_id,
+                        FieldSemanticIndexProjectionRow.index_version_id == row.index_version_id,
                         FieldSemanticIndexProjectionRow.status
                         != IndexProjectionStatus.INVALIDATED.value,
                     )
@@ -764,7 +960,9 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                         projection_checksum=None,
                         last_error_code=None,
                         processing_started_at=None,
-                        worker_id=None, lease_token=None, lease_expires_at=None,
+                        worker_id=None,
+                        lease_token=None,
+                        lease_expires_at=None,
                         attempt_count=0,
                         next_attempt_at=None,
                         indexed_at=None,
@@ -775,9 +973,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         except WorkflowPersistenceError:
             raise
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to reset field semantic index version"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to reset field semantic index version") from exc
 
     def _invalidate_sync(
         self,
@@ -797,31 +993,28 @@ class SQLAlchemyFieldSemanticProjectionRepository:
                 )
                 if catalog_version is not None:
                     statement = statement.where(
-                        FieldSemanticIndexVersionRow.catalog_version
-                        == catalog_version.value
+                        FieldSemanticIndexVersionRow.catalog_version == catalog_version.value
                     )
                 if self._dialect_name == "postgresql":
                     statement = statement.with_for_update()
                 rows = session.scalars(statement).all()
                 now = self._now()
-                valid_ids = tuple(
-                    row.index_version_id for row in rows if row.is_valid
-                )
+                valid_ids = tuple(row.index_version_id for row in rows if row.is_valid)
                 if valid_ids:
                     session.execute(
                         update(FieldSemanticIndexProjectionRow)
                         .where(
                             FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
-                            FieldSemanticIndexProjectionRow.index_version_id.in_(
-                                valid_ids
-                            ),
+                            FieldSemanticIndexProjectionRow.index_version_id.in_(valid_ids),
                             FieldSemanticIndexProjectionRow.status
                             != IndexProjectionStatus.INVALIDATED.value,
                         )
                         .values(
                             status=IndexProjectionStatus.INVALIDATED.value,
                             processing_started_at=None,
-                            worker_id=None, lease_token=None, lease_expires_at=None,
+                            worker_id=None,
+                            lease_token=None,
+                            lease_expires_at=None,
                             invalidated_at=now,
                             updated_at=now,
                         )
@@ -931,8 +1124,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
             select(FieldSemanticIndexProjectionRow).where(
                 FieldSemanticIndexProjectionRow.tenant_id == tenant_id,
                 FieldSemanticIndexProjectionRow.semantic_id == semantic_id,
-                FieldSemanticIndexProjectionRow.index_version_id
-                == version.index_version_id,
+                FieldSemanticIndexProjectionRow.index_version_id == version.index_version_id,
             )
         )
         if row is None:
@@ -1044,9 +1236,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
     @staticmethod
     def _string_list(name: str, value: object) -> tuple[str, ...]:
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise WorkflowPersistenceError(
-                f"Field semantic projection {name} has an invalid shape"
-            )
+            raise WorkflowPersistenceError(f"Field semantic projection {name} has an invalid shape")
         return tuple(value)
 
     def _ensure_model_version(
@@ -1055,9 +1245,7 @@ class SQLAlchemyFieldSemanticProjectionRepository:
         tenant_id: str,
         version: ModelVersion,
     ) -> str:
-        row_id = sha256(
-            f"model\0{tenant_id}\0{version.value}".encode()
-        ).hexdigest()
+        row_id = sha256(f"model\0{tenant_id}\0{version.value}".encode()).hexdigest()
         values = {
             "model_version_id": row_id,
             "tenant_id": tenant_id,

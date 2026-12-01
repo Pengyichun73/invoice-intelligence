@@ -68,11 +68,14 @@ class CreateSuiteEvaluationJobRequest(BaseModel):
 class CreateMemoryBenefitJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     document_ids: tuple[str, ...] = Field(min_length=1, max_length=200)
+    index_version: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class EvaluationJobResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     job_id: str
+    index_content_digest: str | None = None
+    index_isolated: bool = False
     evidence_class: Literal["diagnostic_only", "suite_run", "memory_benefit"] = "diagnostic_only"
     snapshot_id: str | None
     dataset_id: str | None = None

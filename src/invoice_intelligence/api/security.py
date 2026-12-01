@@ -23,7 +23,11 @@ _LOGGER = logging.getLogger(__name__)
 _IDENTITY_HEADERS = frozenset({"x-tenant-id", "tenant-id", "x-reviewer-id", "reviewer-id"})
 _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
     ("POST", re.compile(r"^/invoice-batches(?:/.*)?$"), Permission.DOCUMENT_EXTRACT),
-    ("GET", re.compile(r"^/invoice-batches/[^/]+(?:/files/[^/]+/pages/[0-9]+)?$"), Permission.DOCUMENT_READ),
+    (
+        "GET",
+        re.compile(r"^/invoice-batches/[^/]+(?:/(?:files|items)/[^/]+/pages/[0-9]+)?$"),
+        Permission.DOCUMENT_READ,
+    ),
     ("GET", re.compile(r"^/accounting(?:/.*)?$"), Permission.ACCOUNTING_READ),
     ("POST", re.compile(r"^/accounting/candidates/[^/]+/post$"), Permission.ACCOUNTING_POST),
     ("POST", re.compile(r"^/accounting(?:/.*)?$"), Permission.ACCOUNTING_GOVERN),
@@ -37,7 +41,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
         re.compile(r"^/documents/[^/]+/(?:download-url|content|preview)$"),
         Permission.DOCUMENT_READ,
     ),
-    ("GET", re.compile(r"^/runs/[^/]+(?:/result)?$"), Permission.DOCUMENT_READ),
+    ("GET", re.compile(r"^/runs(?:/[^/]+(?:/result)?)?$"), Permission.DOCUMENT_READ),
     ("GET", re.compile(r"^/reviews(?:/[^/]+)?$"), Permission.REVIEW_READ),
     (
         "POST",
@@ -46,12 +50,51 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
         ),
         Permission.REVIEW_SUBMIT,
     ),
-    ("GET", re.compile(r"^/field-semantics/annotations/(?:sources(?:/[^/]+(?:/(?:pages/[0-9]+|labels(?:/[^/]+)?))?)?|jobs/[^/]+)$"), Permission.DOCUMENT_READ),
-    ("GET", re.compile(r"^/field-semantics/annotations/sources/[^/]+/pages/[0-9]+/ocr$"), Permission.REVIEW_SUBMIT),
-    ("POST", re.compile(r"^/field-semantics/annotations/sources/[^/]+/(?:labels|suggestions)$"), Permission.REVIEW_SUBMIT),
+    (
+        "GET",
+        re.compile(
+            r"^/field-semantics/annotations/(?:sources(?:/[^/]+(?:/(?:pages/[0-9]+|labels(?:/[^/]+)?))?)?|jobs/[^/]+)$"
+        ),
+        Permission.DOCUMENT_READ,
+    ),
+    (
+        "GET",
+        re.compile(r"^/field-semantics/annotations/sources/[^/]+/pages/[0-9]+/ocr$"),
+        Permission.REVIEW_SUBMIT,
+    ),
+    (
+        "POST",
+        re.compile(r"^/field-semantics/annotations/sources/[^/]+/(?:labels|suggestions)$"),
+        Permission.REVIEW_SUBMIT,
+    ),
+    (
+        "GET",
+        re.compile(
+            r"^/memory/gold/(?:sources|frozen/groups|[^/]+(?:/comparison|/source|/frozen|/pages/[0-9]+)?)$"
+        ),
+        Permission.EVALUATION_RUN,
+    ),
+    (
+        "GET",
+        re.compile(r"^/model-effectiveness/(?:overview|events|decisions)$"),
+        Permission.EVALUATION_RUN,
+    ),
     ("GET", re.compile(r"^/(?:memory|field-semantics)(?:/.*)?$"), Permission.MEMORY_READ),
-    ("POST", re.compile(r"^/memory/indexes/[^/]+/(?:activate|rollback)$"), Permission.INDEX_ACTIVATE),
-    ("POST", re.compile(r"^/field-semantics/indexes/[^/]+/(?:activate|rollback)$"), Permission.INDEX_ACTIVATE),
+    (
+        "POST",
+        re.compile(r"^/memory/gold/[^/]+/(?:annotations|adjudication)$"),
+        Permission.EVALUATION_RUN,
+    ),
+    (
+        "POST",
+        re.compile(r"^/memory/indexes/[^/]+/(?:activate|rollback)$"),
+        Permission.INDEX_ACTIVATE,
+    ),
+    (
+        "POST",
+        re.compile(r"^/field-semantics/indexes/[^/]+/(?:activate|rollback)$"),
+        Permission.INDEX_ACTIVATE,
+    ),
     (
         "POST",
         re.compile(r"^/transactions/candidates/analyze$"),
@@ -62,6 +105,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
         re.compile(r"^/transactions/candidates/[^/]+/review$"),
         Permission.TRANSACTION_REVIEW,
     ),
+    ("GET", re.compile(r"^/transactions/candidates/[^/]+$"), Permission.TRANSACTION_REVIEW),
     ("POST", re.compile(r"^/training/jobs$"), Permission.TRAINING_SUBMIT),
     ("GET", re.compile(r"^/training/jobs/[^/]+$"), Permission.TRAINING_SUBMIT),
     ("GET", re.compile(r"^/code-harness/tasks/[^/]+$"), Permission.CODE_HARNESS_READ),
@@ -81,15 +125,32 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
         re.compile(r"^/code-harness/postmortems/[^/]+/admission$"),
         Permission.CODE_HARNESS_GOVERN,
     ),
-    ("GET", re.compile(r"^/evaluations/(?:snapshots/[^/]+|jobs(?:/[^/]+)?|schedules)$"), Permission.EVALUATION_RUN),
-    ("POST", re.compile(r"^/evaluations/(?:snapshots|jobs|suite-jobs|schedules|schedules/[^/]+/disable)$"), Permission.EVALUATION_RUN),
+    (
+        "GET",
+        re.compile(
+            r"^/evaluations/(?:snapshots/[^/]+|jobs(?:/[^/]+)?|memory-benefit-jobs/[^/]+|schedules)$"
+        ),
+        Permission.EVALUATION_RUN,
+    ),
+    (
+        "POST",
+        re.compile(
+            r"^/evaluations/(?:snapshots|jobs|suite-jobs|memory-benefit-jobs|schedules|schedules/[^/]+/disable)$"
+        ),
+        Permission.EVALUATION_RUN,
+    ),
     (
         "POST",
         re.compile(r"^/training/jobs/[^/]+/(?:cancel|retry)$"),
         Permission.TRAINING_SUBMIT,
     ),
-    ("POST", re.compile(r"^/model-promotion/[^/]+/(?:approve|reject|rollback)$"), Permission.MODEL_PROMOTE),
+    (
+        "POST",
+        re.compile(r"^/model-promotion/[^/]+/(?:approve|reject|rollback)$"),
+        Permission.MODEL_PROMOTE,
+    ),
     ("POST", re.compile(r"^/model-promotion$"), Permission.MODEL_PROMOTE),
+    ("GET", re.compile(r"^/model-promotion/[^/]+$"), Permission.MODEL_PROMOTE),
     ("POST", re.compile(r"^/memory/indexes(?:/.*)?$"), Permission.INDEX_REBUILD),
     ("POST", re.compile(r"^/field-semantics/indexes(?:/.*)?$"), Permission.INDEX_REBUILD),
     ("POST", re.compile(r"^/(?:memory|field-semantics)(?:/.*)?$"), Permission.MEMORY_ADMIT),
@@ -157,7 +218,16 @@ async def enforce_request_security(
         )
         return _error(403, "forbidden", "Permission denied")
 
-    downstream_response = await call_next(request)
+    if dependencies.model_call_recorder is not None:
+        async with dependencies.model_call_recorder.bind(
+            context.tenant_id,
+            "api",
+            trace_id,
+            trace_id=trace_id,
+        ):
+            downstream_response = await call_next(request)
+    else:
+        downstream_response = await call_next(request)
     if downstream_response.status_code == 404 and permission is not None:
         await _audit(
             dependencies,

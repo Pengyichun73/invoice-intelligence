@@ -21,7 +21,7 @@ def build_cast_chunks(
             chunks.append(
                 CastChunk(
                     chunk_id=sha256(
-                        f"{snapshot.snapshot_id}:{symbol.symbol_id}".encode("utf-8")
+                        f"{snapshot.snapshot_id}:{symbol.symbol_id}".encode()
                     ).hexdigest(),
                     file_path=symbol.file_path,
                     language=symbol.language,

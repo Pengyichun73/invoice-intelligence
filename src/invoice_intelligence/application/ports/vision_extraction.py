@@ -1,6 +1,7 @@
 """Vision extraction provider boundary."""
 
-from typing import Protocol, Sequence, TypeVar
+from collections.abc import Sequence
+from typing import Protocol, TypeVar
 
 from invoice_intelligence.domain.document import VisionImage
 from invoice_intelligence.domain.extraction import ExtractionResult, VisionPromptContext

@@ -2,14 +2,33 @@
 
 from datetime import date, datetime
 from decimal import Decimal
+from typing import get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+
+from invoice_intelligence.domain.temporal import parse_current_date
 
 
 class InvoiceExtraction(BaseModel):
     """Fixed invoice fields; every key is required and its value may be null."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @field_validator("invoice_date", "bookkeeping_datetime", mode="before")
+    @classmethod
+    def normalize_calendar_day(cls, value: object, info: ValidationInfo) -> object:
+        if info.field_name is None:
+            raise ValueError("Date field name is required")
+        if value is None or datetime in get_args(cls.model_fields[info.field_name].annotation):
+            return value
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        parsed = parse_current_date(value) if isinstance(value, str) else None
+        if parsed is None:
+            raise ValueError("Date field requires a valid calendar day")
+        return parsed
 
     invoice_unique_code: str | None = Field(
         title="发票唯一编号",
@@ -21,7 +40,7 @@ class InvoiceExtraction(BaseModel):
     )
     invoice_collection_type_desc: str | None = Field(
         title="采集方式",
-        description="本系统获取或录入发票的方式；不是票面采购方式，原件未提供时不得推断。",
+        description="发票进入本系统的方式；须由当前单据或采集流程证据支持，缺少证据时不得推断。",
     )
     invoice_number: str | None = Field(
         title="发票号",
@@ -29,11 +48,11 @@ class InvoiceExtraction(BaseModel):
     )
     po_number: str | None = Field(
         title="PO号",
-        description="与发票关联的采购订单编号；不是发票号，也不是采购方式。",
+        description="与发票关联的采购订单编号；须按当前证据确认编号归属，不与发票号码混用。",
     )
-    bookkeeping_datetime: datetime | None = Field(
+    bookkeeping_datetime: date | None = Field(
         title="入账日期",
-        description="发票进入账务记录的日期和时间；不是开票日期或上传日期，不得从开票日期推算。",
+        description="发票进入账务记录的年月日，忽略时分秒；不是开票日期或上传日期，不得从开票日期推算。",
     )
     buyer_name: str | None = Field(
         title="购方名称",
@@ -69,7 +88,10 @@ class InvoiceExtraction(BaseModel):
     )
     is_seal: str | None = Field(
         title="DN/CN",
-        description="原始字段标签为 DN/CN，业务取值语义未定义；仅保留当前可见文本，不解释为是否盖章或布尔值。",
+        description=(
+            "原始字段标签为 DN/CN，业务取值语义未定义；"
+            "仅保留当前可见文本，不解释为是否盖章或布尔值。"
+        ),
     )
     invoice_remark: str | None = Field(
         title="发票备注",

@@ -31,16 +31,21 @@ class PostgreSQLEvaluationArtifactPublisher:
             raise ValueError("Only completed evaluation reports can be published")
         contents = _report_contents(run)
         with self._sessions.begin() as session:
-            run_row = session.scalar(select(EvaluationRunRow).where(
-                EvaluationRunRow.tenant_id == run.tenant_id,
-                EvaluationRunRow.evaluation_run_id == run.evaluation_run_id,
-            ).with_for_update())
+            run_row = session.scalar(
+                select(EvaluationRunRow)
+                .where(
+                    EvaluationRunRow.tenant_id == run.tenant_id,
+                    EvaluationRunRow.evaluation_run_id == run.evaluation_run_id,
+                )
+                .with_for_update()
+            )
             if (
                 run_row is None
                 or run_row.dataset_id != run.dataset_id
                 or run_row.dataset_version != run.dataset_version
                 or run_row.schema_version != run.schema_version
-                or run_row.status not in {
+                or run_row.status
+                not in {
                     EvaluationRunStatus.RUNNING.value,
                     EvaluationRunStatus.COMPLETED.value,
                 }
@@ -52,16 +57,18 @@ class PostgreSQLEvaluationArtifactPublisher:
                 digest = sha256(content.encode("utf-8")).hexdigest()
                 row = session.get(EvaluationReportArtifactRow, artifact_id)
                 if row is None:
-                    session.add(EvaluationReportArtifactRow(
-                        artifact_id=artifact_id,
-                        evaluation_run_key=run_row.evaluation_run_key,
-                        tenant_id=run.tenant_id,
-                        report_kind=kind,
-                        report_schema_version=run.report_schema_version,
-                        content_sha256=digest,
-                        content_text=content,
-                        created_at=datetime.now(UTC),
-                    ))
+                    session.add(
+                        EvaluationReportArtifactRow(
+                            artifact_id=artifact_id,
+                            evaluation_run_key=run_row.evaluation_run_key,
+                            tenant_id=run.tenant_id,
+                            report_kind=kind,
+                            report_schema_version=run.report_schema_version,
+                            content_sha256=digest,
+                            content_text=content,
+                            created_at=datetime.now(UTC),
+                        )
+                    )
                 elif (
                     row.evaluation_run_key != run_row.evaluation_run_key
                     or row.tenant_id != run.tenant_id
@@ -109,7 +116,7 @@ def _report_contents(run: EvaluationRun) -> tuple[tuple[str, str], ...]:
 
 
 def _artifact_id(run_key: str, kind: str) -> str:
-    return sha256(f"evaluation-report:{run_key}:{kind}".encode("utf-8")).hexdigest()
+    return sha256(f"evaluation-report:{run_key}:{kind}".encode()).hexdigest()
 
 
 def _reference(artifact_id: str, digest: str) -> str:

@@ -4,9 +4,11 @@ import base64
 import json
 import logging
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 from io import BytesIO
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast, get_args
 from uuid import uuid4
 
 from httpx import RemoteProtocolError
@@ -19,6 +21,10 @@ from invoice_intelligence.application.errors import (
     VisionProviderConfigurationError,
 )
 from invoice_intelligence.application.ports.prompt_registry import VisionPromptRegistry
+from invoice_intelligence.application.services.extraction_binding_context import (
+    bound_vision_prompt_version,
+)
+from invoice_intelligence.application.services.model_observability import vision_request_identity
 from invoice_intelligence.domain.document import VisionImage
 from invoice_intelligence.domain.extraction import (
     ExtractionAnomaly,
@@ -31,17 +37,23 @@ from invoice_intelligence.infrastructure.qwen.client import (
     QwenRemoteError,
     QwenRemoteRequestError,
     QwenRemoteUnavailableError,
+    QwenRequestBudget,
 )
 from invoice_intelligence.infrastructure.qwen.redaction import (
     QwenPayloadGuard,
     QwenPayloadPolicyError,
 )
 from invoice_intelligence.infrastructure.vision.structured import (
+    KEYED_EVIDENCE_PROMPT_VERSION,
+    REGION_REREAD_RULES,
+    PromptDataSection,
     build_extraction_result,
     build_qwen_response_format,
     build_vision_prompt_set,
     build_vision_response_model,
     compile_prompt_context_sections,
+    load_vision_response_json,
+    normalize_evidence_payload,
     render_untrusted_prompt_section,
     schema_retry_instruction,
     validation_error_diagnostics,
@@ -74,7 +86,7 @@ class QwenVisionExtractionProvider:
         payload_guard: QwenPayloadGuard,
         model: str,
         schema_max_retries: int,
-        prompt_version: str = "invoice-vision-extraction-v4-field-notes",
+        prompt_version: str = "invoice-vision-extraction-v4-date-only",
         prompt_registry: VisionPromptRegistry | None = None,
     ) -> None:
         if not model.strip():
@@ -97,7 +109,11 @@ class QwenVisionExtractionProvider:
     ) -> ExtractionResult[InvoiceT]:
         """Send transient page images and parse the exact supplied business Schema."""
 
-        trace_id = uuid4().hex
+        context_provider = getattr(self._client, "diagnostic_context", None)
+        diagnostic_scope = context_provider() if callable(context_provider) else {}
+        if not isinstance(diagnostic_scope, dict):
+            diagnostic_scope = {}
+        trace_id = diagnostic_scope.get("trace_id") or uuid4().hex
         try:
             self._payload_guard.validate_vision_images(images)
             remote_images = self._prepare_remote_images(images)
@@ -105,19 +121,23 @@ class QwenVisionExtractionProvider:
         except QwenPayloadPolicyError as exc:
             raise VisionProviderConfigurationError(
                 str(exc),
-                reason_code="vision.qwen.payload_policy",
+                reason_code="vision.input.payload_policy",
                 trace_id=trace_id,
             ) from exc
-        response_model = build_vision_response_model(output_schema)
-        response_format = build_qwen_response_format(output_schema)
+        fixed_prompt_set = build_vision_prompt_set(
+            bound_vision_prompt_version(self._prompt_set.prompt_version),
+        )
         prompt_set = (
             await self._prompt_registry.resolve(
-                self._prompt_set.prompt_version,
-                self._prompt_set,
+                fixed_prompt_set.prompt_version,
+                fixed_prompt_set,
             )
             if self._prompt_registry is not None
-            else self._prompt_set
+            else fixed_prompt_set
         )
+        keyed = prompt_set.prompt_version == KEYED_EVIDENCE_PROMPT_VERSION
+        response_model = build_vision_response_model(output_schema, keyed_evidence=keyed)
+        response_format = build_qwen_response_format(output_schema, keyed_evidence=keyed)
         user_content: list[dict[str, Any]] = [
             {
                 "type": "text",
@@ -138,9 +158,14 @@ class QwenVisionExtractionProvider:
         prepared_context = self._payload_guard.prepare_vision_prompt_context(
             prompt_context
         )
-        for section_name, serialized_examples in compile_prompt_context_sections(
-            prepared_context
-        ):
+        sections = compile_prompt_context_sections(prepared_context)
+        if any(name is PromptDataSection.CURRENT_REGION_HINT for name, _ in sections):
+            user_content.append({
+                "type": "text",
+                "text": "REGION_REREAD_RULES\nVERSION=current-region-v1\n"
+                + REGION_REREAD_RULES,
+            })
+        for section_name, serialized_examples in sections:
             self._payload_guard.validate_redacted_text(
                 serialized_examples,
                 field_name=section_name,
@@ -157,6 +182,9 @@ class QwenVisionExtractionProvider:
                 }
             )
         max_attempts = self._schema_max_retries + 1
+        request_budget = QwenRequestBudget(
+            identity=vision_request_identity(document_id, output_schema, prompt_context),
+        )
         last_error: _StructuredResponseError | None = None
         recovery_used = False
         for attempt in range(1, max_attempts + 1):
@@ -182,12 +210,17 @@ class QwenVisionExtractionProvider:
                         ),
                         response_format=response_format,
                         trace_id=trace_id,
+                        request_budget=request_budget,
                     )
 
                 try:
                     completion = await request(attempt_content)
                 except QwenRemoteUnavailableError as exc:
-                    if recovery_used or not self._is_protocol_disconnect(exc):
+                    if (
+                        recovery_used or request_budget.remaining == 0
+                        or getattr(self._client, "provider_name", "qwen") == "local_codex"
+                        or not self._is_protocol_disconnect(exc)
+                    ):
                         raise
                     try:
                         reduced = self._prepare_recovery_images(images)
@@ -201,13 +234,16 @@ class QwenVisionExtractionProvider:
                     except QwenPayloadPolicyError as policy_error:
                         raise VisionProviderConfigurationError(
                             str(policy_error),
-                            reason_code="vision.qwen.payload_policy",
+                            reason_code="vision.input.payload_policy",
                             trace_id=trace_id,
                         ) from policy_error
                     recovery_used = True
                     _LOGGER.warning("qwen_vision_recovery_requested", extra={
+                        **diagnostic_scope,
                         "trace_id": trace_id,
                         "document_id": document_id,
+                        "request_attempts": request_budget.used,
+                        "request_limit": request_budget.limit,
                         "cause_type": "RemoteProtocolError",
                         "original_image_bytes": sum(len(image.content) for image in images),
                         "remote_image_bytes": sum(len(image.content) for image in reduced),
@@ -225,55 +261,88 @@ class QwenVisionExtractionProvider:
                 _LOGGER.warning(
                     "qwen_vision_request_failed",
                     extra={
-                        "provider": "qwen",
+                        **diagnostic_scope,
+                        "provider": getattr(self._client, "provider_name", "qwen"),
                         "trace_id": trace_id,
                         "operation": "vision_extraction",
                         "model": self._model,
                         "outcome": reason_code,
                         "error_type": type(exc).__name__,
                         "document_id": document_id,
+                        "request_attempts": request_budget.used,
+                        "request_limit": request_budget.limit,
+                        "image_count": len(remote_images),
+                        "image_dimensions": tuple(
+                            (image.width, image.height) for image in remote_images
+                        ),
+                        "image_byte_lengths": tuple(
+                            len(image.content) for image in remote_images
+                        ),
+                        "response_format_type": response_format.get("type"),
+                        "response_schema_bytes": len(json.dumps(response_format)),
+                        "prompt_section_count": len(user_content) - 2 * len(remote_images) - 2,
                     },
                 )
                 raise VisionExtractionError(
-                    "Qwen vision extraction request failed",
+                    "Vision extraction request failed",
                     reason_code=reason_code,
                     trace_id=trace_id,
                 ) from exc
             try:
-                result = self._parse_completion(
+                result: ExtractionResult[InvoiceT] = self._parse_completion(
                     completion,
                     response_model,
+                    cast(type[BaseModel], output_schema),
                     remote_images,
                     document_id,
                 )
+                _LOGGER.info("vision_response_validated", extra={
+                    **diagnostic_scope,
+                    "provider": getattr(self._client, "provider_name", "qwen"),
+                    "model": self._model,
+                    "failure_stage": "response_validation",
+                    "response_contract_valid": True,
+                    "trace_id": trace_id,
+                    "document_id": document_id,
+                    "request_attempts": request_budget.used,
+                    "request_limit": request_budget.limit,
+                    "schema_attempt": attempt,
+                    "recovery_used": recovery_used,
+                })
                 if recovery_used:
                     return self._restore_recovery_evidence(result, images, remote_images)
                 return result
             except _StructuredResponseError as exc:
                 last_error = exc
-                exhausted = attempt >= max_attempts
+                exhausted = attempt >= max_attempts or request_budget.remaining == 0
                 _LOGGER.warning(
-                    "qwen_vision_schema_validation",
+                    "vision_response_validation_failed",
                     extra={
-                        "provider": "qwen",
+                        **diagnostic_scope,
+                        "provider": getattr(self._client, "provider_name", "qwen"),
                         "trace_id": trace_id,
                         "operation": "vision_extraction",
                         "model": self._model,
                         "outcome": "exhausted" if exhausted else "retry",
                         "attempt": attempt,
                         "max_attempts": max_attempts,
+                        "request_attempts": request_budget.used,
+                        "request_limit": request_budget.limit,
                         "schema_diagnostics": list(exc.diagnostics),
+                        "failure_stage": "structured_response_validation",
+                        "retry_exhausted": exhausted,
+                        "response_contract_valid": False,
                     },
                 )
                 if exhausted:
                     raise VisionExtractionError(
-                        "Qwen structured output exhausted the Schema retry budget",
-                        reason_code="vision.qwen.schema_retry_exhausted",
+                        "Vision response failed contract validation",
+                        reason_code="vision.response.contract_invalid",
                         trace_id=trace_id,
                     ) from exc
         raise VisionExtractionError(
-            "Qwen structured output exhausted the Schema retry budget",
-            reason_code="vision.qwen.schema_retry_exhausted",
+            "Vision response failed contract validation",
+            reason_code="vision.response.contract_invalid",
             trace_id=trace_id,
         )
 
@@ -296,9 +365,9 @@ class QwenVisionExtractionProvider:
                     sources.append(source.convert("RGB"))
             for quality in (95, 90, 85):
                 encoded = []
-                for image, source in zip(original, sources, strict=True):
+                for image, converted in zip(original, sources, strict=True):
                     output = BytesIO()
-                    source.save(output, format="JPEG", quality=quality,
+                    converted.save(output, format="JPEG", quality=quality,
                                 subsampling=0, optimize=True)
                     encoded.append(VisionImage(
                         content=output.getvalue(), mime_type="image/jpeg",
@@ -411,17 +480,18 @@ class QwenVisionExtractionProvider:
     @staticmethod
     def _remote_reason_code(error: QwenRemoteError) -> str:
         if isinstance(error, QwenRemoteAccessError):
-            return "vision.qwen.access_denied"
+            return "vision.remote.access_denied"
         if isinstance(error, QwenRemoteRequestError):
-            return "vision.qwen.request_rejected"
+            return "vision.remote.request_rejected"
         if isinstance(error, QwenRemoteUnavailableError):
-            return "vision.qwen.unavailable"
-        return "vision.qwen.remote_error"
+            return "vision.remote.unavailable"
+        return "vision.remote.error"
 
     @staticmethod
     def _parse_completion(
         completion: object,
         response_model: type[BaseModel],
+        output_schema: type[BaseModel],
         images: Sequence[VisionImage],
         document_id: str,
     ) -> ExtractionResult[InvoiceT]:
@@ -433,13 +503,21 @@ class QwenVisionExtractionProvider:
         if not isinstance(content, str) or not content.strip():
             raise _StructuredResponseError(("content:missing",))
         try:
-            payload = json.loads(content)
+            payload = normalize_evidence_payload(load_vision_response_json(content))
         except (TypeError, ValueError) as exc:
             raise _StructuredResponseError(("content:invalid_json",)) from exc
         try:
             parsed = response_model.model_validate(payload)
         except ValidationError as exc:
-            raise _StructuredResponseError(validation_error_diagnostics(exc)) from exc
+            sanitized = _sanitize_qwen_type_errors(payload, exc, output_schema)
+            if sanitized is None:
+                raise _StructuredResponseError(validation_error_diagnostics(exc)) from exc
+            try:
+                parsed = response_model.model_validate(sanitized)
+            except ValidationError as remaining:
+                raise _StructuredResponseError(
+                    validation_error_diagnostics(remaining)
+                ) from remaining
         try:
             return build_extraction_result(
                 parsed,
@@ -449,3 +527,155 @@ class QwenVisionExtractionProvider:
             )
         except VisionExtractionError as exc:
             raise _StructuredResponseError(vision_error_diagnostics(exc)) from exc
+
+
+def _sanitize_qwen_type_errors(
+    payload: object, error: ValidationError, output_schema: type[BaseModel],
+) -> dict[str, Any] | None:
+    """降级不可信的辅助内容；无法确定的业务字段留空并交由人工审核。"""
+    if not isinstance(payload, dict):
+        return None
+    sanitized = deepcopy(payload)
+    invoice = sanitized.get("invoice")
+    evidence = sanitized.get("evidence")
+    bindings = sanitized.get("field_binding_evidence")
+    if (
+        not isinstance(invoice, dict)
+        or not isinstance(evidence, list)
+        or not isinstance(bindings, list)
+    ):
+        return None
+    downgraded_fields: set[str] = set()
+    auxiliary_fields: set[str] = set()
+    for issue in error.errors():
+        location = issue["loc"]
+        kind = issue["type"]
+        if len(location) == 2 and location[0] == "invoice":
+            field = location[1]
+            if not isinstance(field, str):
+                return None
+            schema_field = output_schema.model_fields.get(field)
+            if schema_field is None or type(None) not in get_args(schema_field.annotation):
+                return None
+            if kind == "string_type" and str in get_args(schema_field.annotation):
+                pass
+            elif date in get_args(schema_field.annotation) and kind in {
+                "date_from_datetime_inexact", "date_from_datetime_parsing", "date_parsing",
+            }:
+                pass
+            else:
+                return None
+            invoice[field] = None
+            downgraded_fields.add(field)
+        elif (
+            len(location) == 4 and location[0] == "evidence"
+            and location[2] == "candidate_values" and kind == "string_type"
+        ):
+            index = location[1]
+            if (
+                not isinstance(index, int) or index >= len(evidence)
+                or not isinstance(evidence[index], dict)
+            ):
+                return None
+            values = evidence[index].get("candidate_values")
+            if not isinstance(values, list):
+                return None
+            evidence[index]["candidate_values"] = [
+                value for value in values if isinstance(value, str) or type(value) in (int, float)
+            ]
+            evidence[index]["ambiguous"] = True
+            if not evidence[index]["candidate_values"]:
+                evidence[index]["readability"] = "unreadable"
+                field = evidence[index].get("field_path")
+                if isinstance(field, str):
+                    invoice_field = field.removeprefix("invoice.")
+                    if invoice_field in output_schema.model_fields:
+                        invoice[invoice_field] = None
+                        downgraded_fields.add(invoice_field)
+        elif (
+            len(location) == 4 and location[0] == "evidence"
+            and location[2] == "validation_signals" and kind == "string_type"
+        ):
+            index = location[1]
+            if (
+                not isinstance(index, int) or index >= len(evidence)
+                or not isinstance(evidence[index], dict)
+            ):
+                return None
+            signals = evidence[index].get("validation_signals")
+            if not isinstance(signals, list):
+                return None
+            evidence[index]["validation_signals"] = [
+                value for value in signals if isinstance(value, str)
+            ]
+            evidence[index]["ambiguous"] = True
+            field = evidence[index].get("field_path")
+            normalized_field = field.removeprefix("invoice.") if isinstance(field, str) else None
+            if normalized_field in output_schema.model_fields:
+                auxiliary_fields.add(normalized_field)
+        elif (
+            len(location) == 4 and location[0] == "field_binding_evidence"
+            and location[2] == "nearby_text" and kind == "string_type"
+        ):
+            index = location[1]
+            if (
+                not isinstance(index, int) or index >= len(bindings)
+                or not isinstance(bindings[index], dict)
+            ):
+                return None
+            values = bindings[index].get("nearby_text")
+            if not isinstance(values, list):
+                return None
+            bindings[index]["nearby_text"] = [
+                value for value in values if isinstance(value, str) or type(value) in (int, float)
+            ]
+        elif (
+            len(location) == 3 and location[0] == "field_binding_evidence"
+            and location[2] == "nearby_text" and kind == "too_long"
+        ):
+            index = location[1]
+            if (
+                not isinstance(index, int) or index >= len(bindings)
+                or not isinstance(bindings[index], dict)
+                or not isinstance(bindings[index].get("nearby_text"), list)
+            ):
+                return None
+            bindings[index]["nearby_text"] = []
+            bindings[index]["observed_value_type"] = None
+        elif (
+            len(location) >= 4 and location[0] == "field_binding_evidence"
+            and location[2] == "context_observations"
+        ):
+            index = location[1]
+            if (
+                not isinstance(index, int) or index >= len(bindings)
+                or not isinstance(bindings[index], dict)
+            ):
+                return None
+            bindings[index]["context_observations"] = []
+        else:
+            return None
+    for item in evidence:
+        if not isinstance(item, dict):
+            return None
+        evidence_field = item.get("field_path")
+        if (isinstance(evidence_field, str)
+                and evidence_field.removeprefix("invoice.") in downgraded_fields):
+            item["ambiguous"] = True
+    if downgraded_fields or auxiliary_fields:
+        anomalies = sanitized.get("anomalies")
+        if not isinstance(anomalies, list):
+            return None
+        anomalies.extend({
+            "code": "vision_provider_type_mismatch",
+            "message": "模型输出类型无效，字段需人工核对",
+            "field_path": field,
+            "page_number": None,
+        } for field in sorted(downgraded_fields))
+        anomalies.extend({
+            "code": "vision_provider_auxiliary_evidence_invalid",
+            "message": "模型辅助证据类型无效，字段需人工核对",
+            "field_path": field,
+            "page_number": None,
+        } for field in sorted(auxiliary_fields))
+    return sanitized

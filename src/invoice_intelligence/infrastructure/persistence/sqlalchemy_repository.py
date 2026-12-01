@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from secrets import token_hex
@@ -15,7 +17,9 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from invoice_intelligence.application.errors import (
+    ExtractionLeaseLostError,
     IdempotencyConflictError,
+    ResourceConflictError,
     WorkflowPersistenceError,
 )
 from invoice_intelligence.application.ports.business_persistence import (
@@ -25,10 +29,12 @@ from invoice_intelligence.application.ports.business_persistence import (
     IdempotencyStatus,
     ReviewTaskRecord,
 )
+from invoice_intelligence.application.ports.extraction_fence import current_extraction_lease
 from invoice_intelligence.application.ports.memory import (
     MemoryRecoveryRecord,
     MemoryRecoveryStatus,
     MemoryRecoveryWorkLease,
+    ReviewFactSourceGuard,
     StoredCorrectionEvent,
 )
 from invoice_intelligence.application.ports.workflow import ExtractionStateCodec
@@ -47,15 +53,21 @@ from invoice_intelligence.domain.workflow import (
     WorkflowIdentity,
     WorkflowStatus,
 )
+from invoice_intelligence.infrastructure.persistence.extraction_fence import (
+    require_extraction_lease,
+)
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CorrectionEventRow,
     DocumentRow,
     ExtractionResultRow,
     ExtractionRunRow,
-    InvoiceBatchItemRow,
     HumanCorrectionRow,
     IdempotencyRequestRow,
+    InvoiceBatchItemRow,
+    MemoryAdmissionRecordRow,
     MemoryReviewRecoveryRow,
+    ReviewedExampleRow,
+    ReviewRevisionRow,
     ReviewTaskAuditRow,
     ReviewTaskRow,
     StoredObjectRow,
@@ -74,10 +86,13 @@ class SQLAlchemyBusinessRepository:
         self,
         engine: Engine,
         extraction_codec: ExtractionStateCodec,
+        *,
+        execution_optimization_enabled: Callable[[str], bool] | None = None,
     ) -> None:
         self._engine = engine
         self._dialect_name = engine.dialect.name
         self._extraction_codec = extraction_codec
+        self._execution_optimization_enabled = execution_optimization_enabled or (lambda _: False)
         self._sessions = sessionmaker(
             bind=engine,
             class_=Session,
@@ -86,6 +101,171 @@ class SQLAlchemyBusinessRepository:
 
     def close(self) -> None:
         self._engine.dispose()
+
+    async def list_run_review_recoveries(
+        self,
+        tenant_id: str,
+        run_id: str,
+        document_id: str,
+    ) -> tuple[MemoryRecoveryRecord, ...]:
+        enabled = getattr(self, "_execution_optimization_enabled", lambda _: False)(tenant_id)
+
+        def read() -> tuple[MemoryRecoveryRecord, ...]:
+            with self._sessions() as session:
+                rows = session.scalars(
+                    select(MemoryReviewRecoveryRow)
+                    .where(
+                        MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                        MemoryReviewRecoveryRow.run_id == run_id,
+                        MemoryReviewRecoveryRow.document_id == document_id,
+                    )
+                    .order_by(MemoryReviewRecoveryRow.created_at)
+                    .limit(101)
+                ).all()
+                if len(rows) > 100:
+                    raise WorkflowPersistenceError("Review source history exceeds bounds")
+                if enabled and rows:
+                    return self._batch_memory_recoveries(
+                        session,
+                        tenant_id,
+                        run_id,
+                        document_id,
+                        rows,
+                    )
+                return tuple(self._memory_recovery_from_row(session, row) for row in rows)
+
+        return await asyncio.to_thread(read)
+
+    def _batch_memory_recoveries(
+        self,
+        session: Session,
+        tenant_id: str,
+        run_id: str,
+        document_id: str,
+        rows: Sequence[MemoryReviewRecoveryRow],
+    ) -> tuple[MemoryRecoveryRecord, ...]:
+        # 外连接保留缺失事实，不能以 inner join 静默丢弃审核记录。
+        facts = session.execute(
+            select(
+                MemoryReviewRecoveryRow.recovery_id,
+                ExtractionRunRow,
+                DocumentRow,
+                HumanCorrectionRow,
+            )
+            .select_from(MemoryReviewRecoveryRow)
+            .outerjoin(
+                ExtractionRunRow,
+                (
+                    (ExtractionRunRow.run_id == MemoryReviewRecoveryRow.run_id)
+                    & (ExtractionRunRow.tenant_id == tenant_id)
+                    & (ExtractionRunRow.document_id == document_id)
+                ),
+            )
+            .outerjoin(
+                DocumentRow,
+                (
+                    (DocumentRow.document_id == MemoryReviewRecoveryRow.document_id)
+                    & (DocumentRow.tenant_id == tenant_id)
+                ),
+            )
+            .outerjoin(
+                HumanCorrectionRow,
+                (
+                    (HumanCorrectionRow.correction_id == MemoryReviewRecoveryRow.correction_id)
+                    & (HumanCorrectionRow.run_id == run_id)
+                ),
+            )
+            .where(
+                MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                MemoryReviewRecoveryRow.run_id == run_id,
+                MemoryReviewRecoveryRow.document_id == document_id,
+                MemoryReviewRecoveryRow.recovery_id.in_([row.recovery_id for row in rows]),
+            )
+        ).all()
+        by_recovery: dict[str, tuple[ExtractionRunRow, DocumentRow, HumanCorrectionRow]] = {}
+        for recovery_id, run, document, correction in facts:
+            if run is None or document is None or correction is None:
+                raise WorkflowPersistenceError("Memory recovery source facts are missing")
+            by_recovery[recovery_id] = (run, document, correction)
+        if len(by_recovery) != len(rows):
+            raise WorkflowPersistenceError("Memory recovery source facts are missing")
+        events_by_recovery = {
+            row.recovery_id: self._string_list(
+                row.correction_event_ids_json,
+                "memory recovery correction event IDs",
+            )
+            for row in rows
+        }
+        event_ids = tuple(
+            dict.fromkeys(event_id for ids in events_by_recovery.values() for event_id in ids)
+        )
+        stored_events: dict[str, StoredCorrectionEvent] = {}
+        for offset in range(0, len(event_ids), 500):
+            events = session.scalars(
+                select(CorrectionEventRow)
+                .join(ExtractionRunRow, ExtractionRunRow.run_id == CorrectionEventRow.run_id)
+                .join(DocumentRow, DocumentRow.document_id == CorrectionEventRow.document_id)
+                .where(
+                    CorrectionEventRow.event_id.in_(event_ids[offset : offset + 500]),
+                    CorrectionEventRow.run_id == run_id,
+                    CorrectionEventRow.document_id == document_id,
+                    ExtractionRunRow.tenant_id == tenant_id,
+                    ExtractionRunRow.document_id == document_id,
+                    DocumentRow.tenant_id == tenant_id,
+                )
+            ).all()
+            stored_events.update(
+                {
+                    row.event_id: StoredCorrectionEvent(
+                        event_id=row.event_id,
+                        event=self._correction_event_from_row(row),
+                    )
+                    for row in events
+                }
+            )
+        if len(stored_events) != len(event_ids):
+            raise WorkflowPersistenceError("Memory recovery correction event is missing")
+        return tuple(
+            self._memory_recovery_from_row(
+                session,
+                row,
+                source_facts=by_recovery[row.recovery_id],
+                stored_events=tuple(
+                    stored_events[key] for key in events_by_recovery[row.recovery_id]
+                ),
+            )
+            for row in rows
+        )
+
+    async def get_source_review_recovery(
+        self,
+        tenant_id: str,
+        run_id: str,
+        document_id: str,
+        example_id: str,
+    ) -> MemoryRecoveryRecord | None:
+        def read() -> MemoryRecoveryRecord | None:
+            with self._sessions() as session:
+                rows = session.scalars(
+                    select(MemoryReviewRecoveryRow)
+                    .where(
+                        MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                        MemoryReviewRecoveryRow.run_id == run_id,
+                        MemoryReviewRecoveryRow.document_id == document_id,
+                    )
+                    .order_by(MemoryReviewRecoveryRow.created_at)
+                    .limit(101)
+                ).all()
+                if len(rows) > 100:
+                    return None
+                matches = [row for row in rows if example_id in row.example_ids_json]
+                return (
+                    self._memory_recovery_from_row(session, matches[0])
+                    if len(matches) == 1
+                    else None
+                )
+
+        return await asyncio.to_thread(read)
 
     async def save_document(self, document: DocumentReference, tenant_id: str) -> None:
         await asyncio.to_thread(self._save_document_sync, document, tenant_id)
@@ -115,27 +295,77 @@ class SQLAlchemyBusinessRepository:
         )
 
     async def get_run(self, run_id: str, tenant_id: str) -> ExtractionRunRecord | None:
-        return await asyncio.to_thread(self._get_run_sync, run_id, tenant_id)
+        enabled = getattr(self, "_execution_optimization_enabled", lambda _: False)(tenant_id)
+        return await asyncio.to_thread(
+            self._get_run_sync,
+            run_id,
+            tenant_id,
+            execution_optimization_enabled=enabled,
+        )
 
-    async def list_recent_runs(self, tenant_id: str, actor_id: str, limit: int) -> list[ExtractionRunRecord]:
+    async def list_recent_runs(
+        self, tenant_id: str, actor_id: str, limit: int
+    ) -> list[ExtractionRunRecord]:
         return await asyncio.to_thread(self._list_recent_runs_sync, tenant_id, actor_id, limit)
 
-    def _list_recent_runs_sync(self, tenant_id: str, actor_id: str, limit: int) -> list[ExtractionRunRecord]:
+    def _list_recent_runs_sync(
+        self, tenant_id: str, actor_id: str, limit: int
+    ) -> list[ExtractionRunRecord]:
         with self._sessions() as session:
-            batch_runs = select(InvoiceBatchItemRow.run_id).where(InvoiceBatchItemRow.run_id.is_not(None))
-            rows = session.scalars(select(ExtractionRunRow).where(
-                ExtractionRunRow.tenant_id == tenant_id,
-                ExtractionRunRow.created_by == actor_id,
-                ExtractionRunRow.run_id.not_in(batch_runs),
-            ).order_by(ExtractionRunRow.created_at.desc(), ExtractionRunRow.run_id.desc()).limit(limit)).all()
-            return [ExtractionRunRecord(
-                identity=WorkflowIdentity(thread_id=row.thread_id, run_id=row.run_id,
-                                          document_id=row.document_id),
-                status=WorkflowStatus(row.status),
-                validation_route=ValidationRoute(row.validation_route) if row.validation_route else None,
-                failure_message=None,
-                created_at=self._aware(row.created_at), updated_at=self._aware(row.updated_at),
-            ) for row in rows]
+            batch_runs = select(InvoiceBatchItemRow.run_id).where(
+                InvoiceBatchItemRow.run_id.is_not(None)
+            )
+            rows = session.scalars(
+                select(ExtractionRunRow)
+                .where(
+                    ExtractionRunRow.tenant_id == tenant_id,
+                    ExtractionRunRow.created_by == actor_id,
+                    ExtractionRunRow.run_id.not_in(batch_runs),
+                )
+                .order_by(ExtractionRunRow.created_at.desc(), ExtractionRunRow.run_id.desc())
+                .limit(limit)
+            ).all()
+            return [
+                ExtractionRunRecord(
+                    identity=WorkflowIdentity(
+                        thread_id=row.thread_id, run_id=row.run_id, document_id=row.document_id
+                    ),
+                    status=WorkflowStatus(row.status),
+                    validation_route=ValidationRoute(row.validation_route)
+                    if row.validation_route
+                    else None,
+                    failure_message=None,
+                    created_at=self._aware(row.created_at),
+                    updated_at=self._aware(row.updated_at),
+                )
+                for row in rows
+            ]
+
+    @asynccontextmanager
+    async def checkpoint_write_scope(self, config: dict) -> AsyncIterator[None]:
+        lease = current_extraction_lease()
+        if lease is None:
+            yield
+            return
+        if config.get("configurable", {}).get("thread_id") != lease.identity.thread_id:
+            raise ExtractionLeaseLostError("Extraction work lease checkpoint scope changed")
+        # 与claim使用同一行锁，跨checkpoint写入期间阻止接管；无业务数据变更。
+        session = self._sessions()
+
+        def acquire() -> None:
+            session.begin()
+            require_extraction_lease(session, lease.identity, lease.tenant_id)
+
+        acquisition = asyncio.create_task(asyncio.to_thread(acquire))
+        try:
+            await asyncio.shield(acquisition)
+            yield
+        finally:
+            # 即使取消也先等锁请求结束，再在同一会话释放连接，避免遗留行锁。
+            try:
+                await asyncio.shield(acquisition)
+            finally:
+                await asyncio.shield(asyncio.to_thread(session.close))
 
     async def upsert_result(
         self,
@@ -238,6 +468,7 @@ class SQLAlchemyBusinessRepository:
         reviewed_result: ExtractionResult[InvoiceT],
         review: HumanCorrection,
         correction_events: tuple[CorrectionEvent, ...],
+        source_guard: ReviewFactSourceGuard | None = None,
     ) -> MemoryRecoveryRecord:
         return await asyncio.to_thread(
             self._save_review_facts_sync,
@@ -248,6 +479,7 @@ class SQLAlchemyBusinessRepository:
             reviewed_result,
             review,
             correction_events,
+            source_guard,
         )
 
     async def get_memory_recovery(
@@ -279,6 +511,36 @@ class SQLAlchemyBusinessRepository:
             tenant_id,
             recovery_id,
         )
+
+    async def wake_result_waiters(self, tenant_id: str, run_id: str, *, now: datetime) -> int:
+        return await asyncio.to_thread(self._wake_result_waiters_sync, tenant_id, run_id, now)
+
+    def _wake_result_waiters_sync(self, tenant_id: str, run_id: str, now: datetime) -> int:
+        try:
+            with self._sessions.begin() as session:
+                result = session.execute(
+                    update(MemoryReviewRecoveryRow)
+                    .where(
+                        MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                        MemoryReviewRecoveryRow.run_id == run_id,
+                        MemoryReviewRecoveryRow.status
+                        == MemoryRecoveryStatus.FAILED_RETRYABLE.value,
+                        MemoryReviewRecoveryRow.last_error_code == "extraction_result_not_ready",
+                        or_(
+                            MemoryReviewRecoveryRow.next_attempt_at.is_(None),
+                            MemoryReviewRecoveryRow.next_attempt_at > now,
+                        ),
+                        or_(
+                            MemoryReviewRecoveryRow.lease_expires_at.is_(None),
+                            MemoryReviewRecoveryRow.lease_expires_at <= now,
+                        ),
+                    )
+                    .values(next_attempt_at=now, updated_at=now)
+                    .returning(MemoryReviewRecoveryRow.recovery_id)
+                )
+                return len(result.scalars().all())
+        except SQLAlchemyError as exc:
+            raise WorkflowPersistenceError("Unable to wake result waiters") from exc
 
     async def claim_due_memory_recoveries(
         self,
@@ -349,6 +611,33 @@ class SQLAlchemyBusinessRepository:
             request_hash,
             resource_id,
         )
+
+    async def list_idempotency(
+        self,
+        operation: str,
+        *,
+        limit: int,
+    ) -> tuple[IdempotencyRecord, ...]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Idempotency listing limit invalid")
+        return await asyncio.to_thread(self._list_idempotency_sync, operation, limit)
+
+    def _list_idempotency_sync(
+        self,
+        operation: str,
+        limit: int,
+    ) -> tuple[IdempotencyRecord, ...]:
+        with self._sessions() as session:
+            rows = session.scalars(
+                select(IdempotencyRequestRow)
+                .where(
+                    IdempotencyRequestRow.operation == operation,
+                    IdempotencyRequestRow.status == IdempotencyStatus.COMPLETED.value,
+                )
+                .order_by(IdempotencyRequestRow.created_at.desc(), IdempotencyRequestRow.id.desc())
+                .limit(limit)
+            ).all()
+            return tuple(self._idempotency_record(row) for row in rows)
 
     async def complete_idempotency(
         self,
@@ -470,6 +759,7 @@ class SQLAlchemyBusinessRepository:
     ) -> None:
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity, tenant_id)
                 row = session.get(ExtractionRunRow, identity.run_id)
                 now = self._now()
                 if row is None:
@@ -521,26 +811,69 @@ class SQLAlchemyBusinessRepository:
         except SQLAlchemyError as exc:
             raise WorkflowPersistenceError("Unable to persist extraction run") from exc
 
-    def _get_run_sync(self, run_id: str, tenant_id: str) -> ExtractionRunRecord | None:
+    def _get_run_sync(
+        self,
+        run_id: str,
+        tenant_id: str,
+        *,
+        execution_optimization_enabled: bool = False,
+    ) -> ExtractionRunRecord | None:
         try:
             with self._sessions() as session:
-                row = session.scalar(
-                    select(ExtractionRunRow).where(
-                        ExtractionRunRow.run_id == run_id,
-                        ExtractionRunRow.tenant_id == tenant_id,
+                if execution_optimization_enabled:
+                    latest_recovery_id = (
+                        select(MemoryReviewRecoveryRow.recovery_id)
+                        .where(
+                            MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                            MemoryReviewRecoveryRow.run_id == ExtractionRunRow.run_id,
+                        )
+                        .order_by(MemoryReviewRecoveryRow.created_at.desc())
+                        .limit(1)
+                        .correlate(ExtractionRunRow)
+                        .scalar_subquery()
                     )
-                )
-                if row is None:
-                    return None
-                recovery = session.scalar(
-                    select(MemoryReviewRecoveryRow)
-                    .where(
-                        MemoryReviewRecoveryRow.tenant_id == tenant_id,
-                        MemoryReviewRecoveryRow.run_id == run_id,
+                    joined = session.execute(
+                        select(
+                            ExtractionRunRow,
+                            MemoryReviewRecoveryRow.status,
+                            MemoryReviewRecoveryRow.trace_id,
+                            MemoryReviewRecoveryRow.last_error_code,
+                        )
+                        .outerjoin(
+                            MemoryReviewRecoveryRow,
+                            (
+                                (MemoryReviewRecoveryRow.recovery_id == latest_recovery_id)
+                                & (MemoryReviewRecoveryRow.tenant_id == tenant_id)
+                                & (MemoryReviewRecoveryRow.run_id == ExtractionRunRow.run_id)
+                            ),
+                        )
+                        .where(
+                            ExtractionRunRow.run_id == run_id,
+                            ExtractionRunRow.tenant_id == tenant_id,
+                        )
+                    ).first()
+                    if joined is None:
+                        return None
+                    row = joined[0]
+                    recovery = joined if joined.status is not None else None
+                else:
+                    row = session.scalar(
+                        select(ExtractionRunRow).where(
+                            ExtractionRunRow.run_id == run_id,
+                            ExtractionRunRow.tenant_id == tenant_id,
+                        )
                     )
-                    .order_by(MemoryReviewRecoveryRow.created_at.desc())
-                    .limit(1)
-                )
+                    if row is None:
+                        return None
+                    recovery = session.scalar(
+                        select(MemoryReviewRecoveryRow)
+                        .where(
+                            MemoryReviewRecoveryRow.tenant_id == tenant_id,
+                            MemoryReviewRecoveryRow.run_id == run_id,
+                        )
+                        .order_by(MemoryReviewRecoveryRow.created_at.desc())
+                        .limit(1)
+                    )
                 return ExtractionRunRecord(
                     identity=WorkflowIdentity(
                         thread_id=row.thread_id,
@@ -573,6 +906,7 @@ class SQLAlchemyBusinessRepository:
         payload = self._extraction_codec.dump(result)
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity)
                 row = session.get(ExtractionResultRow, identity.run_id)
                 if row is None:
                     session.add(
@@ -635,6 +969,7 @@ class SQLAlchemyBusinessRepository:
         review_id = sha256(f"review:{identity.run_id}".encode()).hexdigest()
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity)
                 row = session.scalar(
                     select(ReviewTaskRow).where(ReviewTaskRow.run_id == identity.run_id)
                 )
@@ -692,6 +1027,7 @@ class SQLAlchemyBusinessRepository:
     ) -> None:
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity, tenant_id)
                 row = session.scalar(
                     select(ReviewTaskRow).where(
                         ReviewTaskRow.run_id == identity.run_id,
@@ -784,6 +1120,7 @@ class SQLAlchemyBusinessRepository:
         ).hexdigest()
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity)
                 row = session.get(HumanCorrectionRow, correction_id)
                 if row is None:
                     session.add(
@@ -818,6 +1155,7 @@ class SQLAlchemyBusinessRepository:
         stored: list[StoredCorrectionEvent] = []
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity, tenant_id)
                 run = session.get(ExtractionRunRow, identity.run_id)
                 persisted_document = session.get(DocumentRow, identity.document_id)
                 if (
@@ -947,6 +1285,7 @@ class SQLAlchemyBusinessRepository:
         reviewed_result: ExtractionResult[InvoiceT],
         review: HumanCorrection,
         correction_events: tuple[CorrectionEvent, ...],
+        source_guard: ReviewFactSourceGuard | None = None,
     ) -> MemoryRecoveryRecord:
         if identity.document_id != document.document_id:
             raise WorkflowPersistenceError(
@@ -968,6 +1307,106 @@ class SQLAlchemyBusinessRepository:
         now = self._now()
         try:
             with self._sessions.begin() as session:
+                require_extraction_lease(session, identity, tenant_id)
+                if review.review_revision_id is not None:
+                    revision_document = session.scalar(
+                        select(DocumentRow)
+                        .where(
+                            DocumentRow.tenant_id == tenant_id,
+                            DocumentRow.document_id == identity.document_id,
+                        )
+                        .with_for_update()
+                    )
+                    revision = session.scalar(
+                        select(ReviewRevisionRow)
+                        .where(
+                            ReviewRevisionRow.tenant_id == tenant_id,
+                            ReviewRevisionRow.run_id == identity.run_id,
+                            ReviewRevisionRow.task_id == review.review_revision_id,
+                        )
+                        .with_for_update()
+                    )
+                    if (
+                        revision is None
+                        or revision.status not in {"submitted", "completed"}
+                        or revision.actor_id != review.reviewer_id
+                        or not revision.submission_json
+                        or revision_document is None
+                        or revision_document.checksum
+                        != revision.submission_json["document_checksum"]
+                        or self._canonical(revision.submission_json["result"])
+                        != self._canonical(reviewed_payload)
+                        or self._canonical(revision.baseline_json)
+                        != self._canonical(original_payload)
+                    ):
+                        raise ResourceConflictError("Review revision source snapshot changed")
+                if source_guard is not None:
+                    admission = session.scalar(
+                        select(MemoryAdmissionRecordRow)
+                        .where(
+                            MemoryAdmissionRecordRow.tenant_id == tenant_id,
+                            MemoryAdmissionRecordRow.example_id == source_guard.example_id,
+                        )
+                        .with_for_update()
+                    )
+                    saved = session.scalar(
+                        select(ExtractionResultRow)
+                        .where(
+                            ExtractionResultRow.run_id == identity.run_id,
+                            ExtractionResultRow.document_id == identity.document_id,
+                        )
+                        .with_for_update()
+                    )
+                    source_example = session.scalar(
+                        select(ReviewedExampleRow)
+                        .where(
+                            ReviewedExampleRow.tenant_id == tenant_id,
+                            ReviewedExampleRow.example_id == source_guard.example_id,
+                            ReviewedExampleRow.run_id == identity.run_id,
+                            ReviewedExampleRow.document_id == identity.document_id,
+                        )
+                        .with_for_update()
+                    )
+                    guarded_document = session.scalar(
+                        select(DocumentRow)
+                        .where(
+                            DocumentRow.tenant_id == tenant_id,
+                            DocumentRow.document_id == identity.document_id,
+                        )
+                        .with_for_update()
+                    )
+                    guarded_run = session.scalar(
+                        select(ExtractionRunRow)
+                        .where(
+                            ExtractionRunRow.tenant_id == tenant_id,
+                            ExtractionRunRow.run_id == identity.run_id,
+                            ExtractionRunRow.document_id == identity.document_id,
+                        )
+                        .with_for_update()
+                    )
+                    if (
+                        admission is None
+                        or admission.status != "approved"
+                        or admission.revision != source_guard.admission_revision
+                        or saved is None
+                        or source_example is None
+                        or guarded_document is None
+                        or guarded_document.checksum != source_guard.document_checksum
+                        or guarded_run is None
+                        or guarded_run.status != "completed"
+                    ):
+                        raise ResourceConflictError("Source evidence snapshot changed")
+                    snapshot = sha256(
+                        json.dumps(
+                            saved.result_json.get("field_binding_evidence", []),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            default=str,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    if snapshot != source_guard.source_snapshot_checksum:
+                        raise ResourceConflictError("Source evidence snapshot changed")
                 run = session.get(ExtractionRunRow, identity.run_id)
                 persisted_document = session.get(DocumentRow, identity.document_id)
                 if (
@@ -980,6 +1419,8 @@ class SQLAlchemyBusinessRepository:
                     or persisted_document.storage_uri != document.storage_uri
                     or persisted_document.mime_type != document.mime_type
                     or persisted_document.checksum != document.checksum
+                    or source_guard is not None
+                    and persisted_document.checksum != source_guard.document_checksum
                 ):
                     raise WorkflowPersistenceError(
                         "Review facts are outside the workflow tenant scope"
@@ -1175,6 +1616,24 @@ class SQLAlchemyBusinessRepository:
                         completed_at=completed_at,
                     )
                 )
+                if result.rowcount == 1 and lease.record.review.review_revision_id is not None:
+                    revision = session.scalar(
+                        select(ReviewRevisionRow)
+                        .where(
+                            ReviewRevisionRow.tenant_id == lease.record.tenant_id,
+                            ReviewRevisionRow.run_id == lease.record.identity.run_id,
+                            ReviewRevisionRow.task_id == lease.record.review.review_revision_id,
+                        )
+                        .with_for_update()
+                    )
+                    if revision is None or revision.status != "submitted":
+                        raise ResourceConflictError("Review revision recovery changed")
+                    revision.recovery_id = lease.record.recovery_id
+                    revision.example_ids_json = list(dict.fromkeys(example_ids))
+                    revision.status = "completed"
+                    revision.active_run_id = None
+                    revision.revision += 1
+                    revision.updated_at = completed_at
                 return result.rowcount == 1
         except SQLAlchemyError as exc:
             raise WorkflowPersistenceError("Unable to complete memory recovery") from exc
@@ -1279,10 +1738,14 @@ class SQLAlchemyBusinessRepository:
         row: MemoryReviewRecoveryRow,
         *,
         stored_events: tuple[StoredCorrectionEvent, ...] | None = None,
+        source_facts: tuple[ExtractionRunRow, DocumentRow, HumanCorrectionRow] | None = None,
     ) -> MemoryRecoveryRecord:
-        run = session.get(ExtractionRunRow, row.run_id)
-        document = session.get(DocumentRow, row.document_id)
-        correction = session.get(HumanCorrectionRow, row.correction_id)
+        if source_facts is None:
+            run = session.get(ExtractionRunRow, row.run_id)
+            document = session.get(DocumentRow, row.document_id)
+            correction = session.get(HumanCorrectionRow, row.correction_id)
+        else:
+            run, document, correction = source_facts
         if run is None or document is None or correction is None:
             raise WorkflowPersistenceError("Memory recovery source facts are missing")
         event_ids = self._string_list(
@@ -1416,6 +1879,11 @@ class SQLAlchemyBusinessRepository:
             bindings.append(
                 FieldBindingReviewDecision(
                     evidence_id=cast(str, evidence_id),
+                    selected_association_index=cast(
+                        int | None,
+                        item.get("selected_association_index"),
+                    ),
+                    selected_ocr_reference=cast(str | None, item.get("selected_ocr_reference")),
                     selected_canonical_field_path=cast(str | None, field_path),
                     reason=cast(str, reason),
                     action="ignore" if action == "ignore" else "map",
@@ -1427,6 +1895,7 @@ class SQLAlchemyBusinessRepository:
             reviewer_id=reviewer_id,
             document_type=cast(str | None, document_type),
             field_bindings=tuple(bindings),
+            review_revision_id=data.get("review_revision_id"),
         )
 
     def _get_idempotency_sync(
@@ -1611,6 +2080,11 @@ class SQLAlchemyBusinessRepository:
         correction: HumanCorrection,
     ) -> dict[str, JsonValue]:
         return {
+            **(
+                {"review_revision_id": correction.review_revision_id}
+                if correction.review_revision_id is not None
+                else {}
+            ),
             "corrected_invoice": (
                 dict(correction.corrected_invoice)
                 if correction.corrected_invoice is not None
@@ -1631,6 +2105,8 @@ class SQLAlchemyBusinessRepository:
                 {
                     "evidence_id": item.evidence_id,
                     "selected_canonical_field_path": (item.selected_canonical_field_path),
+                    "selected_association_index": item.selected_association_index,
+                    "selected_ocr_reference": item.selected_ocr_reference,
                     "reason": item.reason,
                     "action": item.action,
                 }

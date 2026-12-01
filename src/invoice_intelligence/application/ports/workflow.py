@@ -118,6 +118,13 @@ class HumanCorrectionRepository(Protocol):
 class WorkflowExecutionGateway(Protocol):
     """Application-facing boundary implemented by the LangGraph runner."""
 
+    async def revalidate_reviewed(
+        self, identity: WorkflowIdentity, checkpoint_id: str,
+        reviewed_payload: dict[str, JsonValue], recovery_id: str,
+    ) -> Mapping[str, object]:
+        """仅从匹配的已审核快照重跑现有Validator，不制造HumanCorrection。"""
+        ...
+
     async def start(
         self,
         identity: WorkflowIdentity,

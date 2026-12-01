@@ -42,6 +42,21 @@ def _response(candidate: PromotionCandidateRecord) -> PromotionCandidateResponse
     )
 
 
+@router.get(
+    "/{candidate_id}",
+    response_model=PromotionCandidateResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_candidate(
+    candidate_id: Annotated[str, Path(min_length=1, max_length=128)],
+    service: PromotionCandidateServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> PromotionCandidateResponse:
+    return _response(
+        await service.get(tenant_id=context.tenant_id, candidate_id=candidate_id)
+    )
+
+
 @router.post(
     "",
     response_model=PromotionCandidateResponse,

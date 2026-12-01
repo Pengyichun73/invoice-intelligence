@@ -37,13 +37,15 @@ def _read_manifest(path: Path) -> dict[str, dict[str, dict[str, object]]]:
             raise ValueError(f"Line {line_number} has an invalid or repeated variant")
         if row.get("gold_complete") is not True:
             raise ValueError(f"Line {line_number} lacks complete independent review")
+        if type(row.get("index_source_overlap")) is not bool:
+            raise ValueError(f"Line {line_number} lacks a verified index overlap marker")
         fields = row.get("fields")
         if not isinstance(fields, dict) or set(fields) != FIELD_PATHS:
-            raise ValueError(f"Line {line_number} must contain all 19 field paths")
+            raise ValueError(f"Line {line_number} must contain all {len(FIELD_PATHS)} field paths")
         for path, result in fields.items():
             if not isinstance(result, dict) or any(
                 type(result.get(key)) is not bool
-                for key in ("review_required", "auto_accepted", "correct")
+                for key in ("review_required", "auto_accepted", "correct", "scorable")
             ):
                 raise ValueError(f"Line {line_number} has an incomplete field judgment")
             if result["review_required"] and result["auto_accepted"]:
@@ -72,13 +74,15 @@ def measure(path: Path) -> dict[str, object]:
     for row in rows:
         variant = row["variant"]
         for judgment in row["fields"].values():
+            if not judgment["scorable"]:
+                continue
             totals[variant]["review_fields"] += int(judgment["review_required"])
             totals[variant]["correct_fields"] += int(judgment["correct"])
             totals[variant]["wrong_auto_passes"] += int(
                 judgment["auto_accepted"] and not judgment["correct"]
             )
     return {
-        "contract_version": "memory-benefit-gate-v1",
+        "contract_version": "memory-benefit-gate-v4-diagnostic-overlap",
         "case_count": summary["case_count"],
         "template_group_count": summary["template_group_count"],
         **summary["metrics"],

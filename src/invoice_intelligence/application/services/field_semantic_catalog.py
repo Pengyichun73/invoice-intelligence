@@ -1,13 +1,20 @@
 """Versioned field semantic catalog composed from Schema and approved tenant metadata."""
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
-from typing import Generic, TypeVar
+from typing import TypeVar
 
+from invoice_intelligence.application.errors import ResourceConflictError
 from invoice_intelligence.application.ports.field_semantics import (
     FieldAliasRepository,
     FieldSemanticSchemaReader,
+)
+from invoice_intelligence.application.services.extraction_binding_context import (
+    current_isolated_binding,
 )
 from invoice_intelligence.domain.field_semantics import (
     FieldAlias,
@@ -20,13 +27,14 @@ from invoice_intelligence.domain.field_semantics import (
     FieldSemanticPromptCatalog,
     FieldSemanticPromptDefinition,
     compact_field_label,
+    field_label_matches,
     normalize_field_label,
 )
 
 SchemaT = TypeVar("SchemaT")
 
 
-class FieldSemanticCatalog(Generic[SchemaT]):
+class FieldSemanticCatalog[SchemaT]:
     """Expose Schema-authoritative fields plus approved tenant-specific aliases."""
 
     def __init__(
@@ -45,6 +53,53 @@ class FieldSemanticCatalog(Generic[SchemaT]):
         self._output_schema = output_schema
         self._schema_version = schema_version
         self._base_catalog_version = base_catalog_version
+        self._read_snapshots: ContextVar[
+            dict[
+                tuple[str, str | None, FieldSemanticCatalogVersion],
+                asyncio.Task[tuple[FieldSemanticDefinition, ...]],
+            ]
+            | None
+        ] = ContextVar("field_catalog_read_snapshots", default=None)
+        self._read_active_versions: ContextVar[dict[str, FieldSemanticCatalogVersion] | None] = (
+            ContextVar("field_catalog_read_active_versions", default=None)
+        )
+
+    @asynccontextmanager
+    async def read_scope(self) -> AsyncIterator[None]:
+        """同次复核共享目录，退出前重新比对，任何治理变化拒绝返回资格。"""
+        if self._read_snapshots.get() is not None:
+            yield
+            return
+        snapshots: dict[
+            tuple[str, str | None, FieldSemanticCatalogVersion],
+            asyncio.Task[tuple[FieldSemanticDefinition, ...]],
+        ] = {}
+        token = self._read_snapshots.set(snapshots)
+        active_versions: dict[str, FieldSemanticCatalogVersion] = {}
+        active_token = self._read_active_versions.set(active_versions)
+        try:
+            yield
+        finally:
+            self._read_snapshots.reset(token)
+            self._read_active_versions.reset(active_token)
+        for tenant, version in active_versions.items():
+            current = await self._aliases.get_active_catalog_version(tenant, self._schema_version)
+            if (current or self._base_catalog_version) != version:
+                raise ResourceConflictError("Active field catalog changed during source validation")
+        for (tenant, document_type, version), task in snapshots.items():
+            original = await task
+            try:
+                current = await self.list_definitions(
+                    tenant,
+                    document_type=document_type,
+                    catalog_version=version,
+                )
+            except ValueError as exc:
+                raise ResourceConflictError(
+                    "Field catalog invalidated during source validation"
+                ) from exc
+            if current != original:
+                raise ResourceConflictError("Field catalog changed during source validation")
 
     async def list_definitions(
         self,
@@ -56,11 +111,19 @@ class FieldSemanticCatalog(Generic[SchemaT]):
         """Compose a tenant view without persisting or mutating Entity Schema fields."""
 
         tenant = self._normalize_scope(tenant_id)
+        fixed = current_isolated_binding(tenant)
+        if fixed is not None and catalog_version is None:
+            catalog_version = FieldSemanticCatalogVersion(str(fixed["catalog_version"]))
         version = catalog_version or await self._aliases.get_active_catalog_version(
             tenant,
             self._schema_version,
         )
         version = version or self._base_catalog_version
+        active_versions = self._read_active_versions.get()
+        if catalog_version is None and active_versions is not None:
+            prior = active_versions.setdefault(tenant, version)
+            if prior != version:
+                raise ResourceConflictError("Active field catalog changed during source validation")
         if (
             catalog_version is not None
             and version != self._base_catalog_version
@@ -71,6 +134,26 @@ class FieldSemanticCatalog(Generic[SchemaT]):
             )
         ):
             raise ValueError("Field semantic catalog version is absent or invalidated")
+        snapshots = self._read_snapshots.get()
+        key = (tenant, document_type, version)
+        if snapshots is not None:
+            task = snapshots.get(key)
+            if task is not None:
+                return await task
+            if len(snapshots) < 16:
+                task = asyncio.create_task(
+                    self._compose_definitions(tenant, document_type, version)
+                )
+                snapshots[key] = task
+                return await task
+        return await self._compose_definitions(tenant, document_type, version)
+
+    async def _compose_definitions(
+        self,
+        tenant: str,
+        document_type: str | None,
+        version: FieldSemanticCatalogVersion,
+    ) -> tuple[FieldSemanticDefinition, ...]:
         base = self._schema_reader.read_field_semantics(
             self._output_schema,
             self._schema_version,
@@ -78,17 +161,13 @@ class FieldSemanticCatalog(Generic[SchemaT]):
         )
         if document_type is not None:
             normalized_document_type = self._normalize_scope(document_type)
-            base = tuple(
-                item for item in base if item.document_type == normalized_document_type
-            )
+            base = tuple(item for item in base if item.document_type == normalized_document_type)
         aliases = await self._aliases.list_approved_aliases(
             tenant,
             self._schema_version,
             version,
             document_type=document_type,
-            canonical_field_paths=tuple(
-                sorted({item.canonical_field_path for item in base})
-            ),
+            canonical_field_paths=tuple(sorted({item.canonical_field_path for item in base})),
         )
         aliases_by_scope: dict[tuple[str, str], list[FieldAlias]] = {}
         for alias in aliases:
@@ -97,9 +176,7 @@ class FieldSemanticCatalog(Generic[SchemaT]):
                 [],
             ).append(alias)
 
-        known_scopes = {
-            (item.document_type, item.canonical_field_path) for item in base
-        }
+        known_scopes = {(item.document_type, item.canonical_field_path) for item in base}
         orphan_scopes = set(aliases_by_scope).difference(known_scopes)
         if orphan_scopes:
             raise ValueError("Approved aliases reference fields absent from the Entity Schema")
@@ -155,13 +232,50 @@ class FieldSemanticCatalog(Generic[SchemaT]):
             None,
         )
 
+    async def is_approved_pattern_label(
+        self,
+        tenant_id: str,
+        evidence: FieldBindingEvidence,
+        field_path: str,
+    ) -> bool:
+        """用当前绑定的固定目录版本核验模式变体，不晋升未知标签。"""
+        decision = evidence.binding_decision
+        if decision is None or decision.schema_version != self._schema_version:
+            return False
+        definition = await self.get_definition(
+            tenant_id,
+            decision.document_type,
+            field_path,
+            catalog_version=decision.catalog_version,
+        )
+        if definition is None or not definition.is_valid:
+            return False
+        observed = compact_field_label(evidence.observed_label)
+        if observed != compact_field_label(evidence.normalized_label):
+            return False
+        if any(
+            compact_field_label(alias.alias_text) == observed
+            for alias in definition.negative_aliases
+        ):
+            return False
+        return any(
+            field_label_matches(field_path, observed, label)
+            for label in {
+                compact_field_label(definition.display_name),
+                compact_field_label(definition.canonical_field_path),
+                *(compact_field_label(alias.alias_text) for alias in definition.aliases),
+            }
+        )
+
     async def prompt_catalog(
         self,
         tenant_id: str,
+        *,
+        catalog_version: FieldSemanticCatalogVersion | None = None,
     ) -> FieldSemanticPromptCatalog:
         """Build an approved, versioned prompt projection for all Schema variants."""
 
-        definitions = await self.list_definitions(tenant_id)
+        definitions = await self.list_definitions(tenant_id, catalog_version=catalog_version)
         if not definitions:
             raise ValueError("Field semantic catalog has no current Schema definitions")
         versions = {item.catalog_version for item in definitions}
@@ -178,11 +292,9 @@ class FieldSemanticCatalog(Generic[SchemaT]):
                     description=item.description,
                     value_type=item.value_type,
                     approved_aliases=tuple(alias.alias_text for alias in item.aliases),
-                    negative_aliases=tuple(
-                        alias.alias_text for alias in item.negative_aliases
-                    ),
+                    negative_aliases=tuple(alias.alias_text for alias in item.negative_aliases),
                     context_anchors=tuple(
-                        anchor.text for anchor in item.context_anchors
+                        dict.fromkeys(anchor.text for anchor in item.context_anchors)
                     ),
                 )
                 for item in definitions
@@ -208,28 +320,37 @@ class FieldSemanticCatalog(Generic[SchemaT]):
         observed = normalize_field_label(evidence.normalized_label)
         compact_observed = compact_field_label(observed)
         nearby = tuple(normalize_field_label(item) for item in evidence.nearby_text)
+        nearby += tuple(
+            normalize_field_label(text)
+            for text in (
+                evidence.semantic_context.verified_labels if evidence.semantic_context else ()
+            )
+        )
         direct: dict[str, tuple[FieldSemanticDefinition, tuple[str, ...], float]] = {}
         for definition in definitions:
-            negative_matches = tuple(
-                alias
+            if any(
+                compact_field_label(alias.alias_text) == compact_observed
                 for alias in definition.negative_aliases
-                if compact_field_label(alias.alias_text) == compact_observed
-            )
-            if negative_matches:
+            ):
                 continue
             alias_ids = tuple(
                 alias.alias_id
                 for alias in definition.aliases
-                if compact_field_label(alias.alias_text) == compact_observed
+                if field_label_matches(definition.canonical_field_path, observed, alias.alias_text)
             )
             base_labels = {
                 normalize_field_label(definition.display_name),
                 normalize_field_label(definition.canonical_field_path),
                 normalize_field_label(definition.canonical_field_path.rsplit(".", 1)[-1]),
             }
-            base_match = compact_observed in {
-                compact_field_label(label) for label in base_labels
-            }
+            base_match = any(
+                field_label_matches(
+                    definition.canonical_field_path,
+                    observed,
+                    label,
+                )
+                for label in base_labels
+            )
             if base_match or alias_ids:
                 direct[definition.canonical_field_path] = (
                     definition,
@@ -254,7 +375,8 @@ class FieldSemanticCatalog(Generic[SchemaT]):
                     0.0,
                 )
 
-        paths = tuple(sorted(candidate_definitions))
+        # 同族召回用于比较，不代表标签实际命中了多个字段。
+        paths = tuple(sorted(direct))
         candidates: list[FieldBindingCandidate] = []
         for field_path, (definition, alias_ids, alias_score) in candidate_definitions.items():
             positive_anchors = tuple(
@@ -288,7 +410,7 @@ class FieldSemanticCatalog(Generic[SchemaT]):
                         item.anchor_id for item in matched_positive + matched_negative
                     ),
                     conflicting_field_paths=tuple(
-                        item for item in paths if item != field_path
+                        item for item in paths if item != field_path and field_path in direct
                     ),
                     alias_match_score=alias_score,
                     context_match_score=context_score,

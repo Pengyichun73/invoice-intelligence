@@ -12,15 +12,24 @@ from invoice_intelligence.application.ports.auth import AuthContextProvider, Sec
 from invoice_intelligence.application.ports.observability import PrivacyTelemetry
 from invoice_intelligence.application.services.accounting import AccountingService
 from invoice_intelligence.application.services.authorization import AuthorizationPolicy
+from invoice_intelligence.application.services.catalog_accuracy_validation import (
+    CatalogAccuracyValidationService,
+)
+from invoice_intelligence.application.services.catalog_publication import CatalogPublicationService
 from invoice_intelligence.application.services.document_access import DocumentAccessService
-from invoice_intelligence.application.services.field_alias_annotations import FieldAliasAnnotationService
 from invoice_intelligence.application.services.document_ingestion import (
     DocumentIngestionService,
 )
-from invoice_intelligence.application.services.invoice_batches import InvoiceBatchService
 from invoice_intelligence.application.services.evaluation_jobs import EvaluationJobService
 from invoice_intelligence.application.services.extraction_workflow import (
     ExtractionWorkflowService,
+)
+from invoice_intelligence.application.services.field_alias_annotations import (
+    FieldAliasAnnotationService,
+)
+from invoice_intelligence.application.services.invoice_batches import InvoiceBatchService
+from invoice_intelligence.application.services.memory_accuracy_validation import (
+    MemoryAccuracyValidationService,
 )
 from invoice_intelligence.application.services.memory_effectiveness import (
     MemoryEffectivenessService,
@@ -29,7 +38,10 @@ from invoice_intelligence.application.services.memory_gold import MemoryGoldServ
 from invoice_intelligence.application.services.memory_governance import (
     MemoryGovernanceService,
 )
+from invoice_intelligence.application.services.model_effectiveness import ModelEffectivenessService
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.application.services.promotion_candidates import PromotionCandidateService
+from invoice_intelligence.application.services.review_revisions import ReviewRevisionService
 from invoice_intelligence.application.services.review_tasks import ReviewTaskService
 from invoice_intelligence.application.services.training_jobs import TrainingJobService
 from invoice_intelligence.application.services.transaction_analysis import (
@@ -86,16 +98,22 @@ class ApiDependencies:
     field_alias_annotation_service: FieldAliasAnnotationService | None = None
     invoice_batch_service: InvoiceBatchService | None = None
     memory_effectiveness_service: MemoryEffectivenessService | None = None
+    model_effectiveness_service: ModelEffectivenessService | None = None
+    model_call_recorder: ModelCallRecorder | None = None
     memory_gold_service: MemoryGoldService | None = None
     auth_context_provider: AuthContextProvider | None = None
     security_audit_sink: SecurityAuditSink | None = None
     privacy_telemetry: PrivacyTelemetry | None = None
+    catalog_accuracy_validation_service: CatalogAccuracyValidationService | None = None
+    catalog_publication_service: CatalogPublicationService | None = None
+    memory_accuracy_validation_service: MemoryAccuracyValidationService | None = None
     transaction_analysis_service: TransactionAnalysisService | None = None
     promotion_candidate_service: PromotionCandidateService | None = None
     training_job_service: TrainingJobService | None = None
     evaluation_job_service: EvaluationJobService | None = None
     code_harness_service: CodeHarnessService | None = None
     code_harness_postmortem_service: PostmortemGovernanceService | None = None
+    review_revision_service: ReviewRevisionService | None = None
 
 
 def get_api_dependencies(request: Request) -> ApiDependencies:
@@ -106,6 +124,58 @@ def get_api_dependencies(request: Request) -> ApiDependencies:
 
 
 ApiDependencyBundle = Annotated[ApiDependencies, Depends(get_api_dependencies)]
+
+
+def get_review_revision_service(dependencies: ApiDependencyBundle) -> ReviewRevisionService:
+    if dependencies.review_revision_service is None:
+        raise ServiceUnavailableError("Review revision service is not configured")
+    return dependencies.review_revision_service
+
+
+ReviewRevisionServiceDependency = Annotated[
+    ReviewRevisionService,
+    Depends(get_review_revision_service),
+]
+
+
+def get_catalog_accuracy_validation_service(
+    dependencies: ApiDependencyBundle,
+) -> CatalogAccuracyValidationService:
+    if dependencies.catalog_accuracy_validation_service is None:
+        raise ServiceUnavailableError("Catalog validation service is not configured")
+    return dependencies.catalog_accuracy_validation_service
+
+
+CatalogAccuracyValidationDependency = Annotated[
+    CatalogAccuracyValidationService,
+    Depends(get_catalog_accuracy_validation_service),
+]
+
+
+def get_catalog_publication_service(dependencies: ApiDependencyBundle) -> CatalogPublicationService:
+    if dependencies.catalog_publication_service is None:
+        raise ServiceUnavailableError("Catalog publication service is not configured")
+    return dependencies.catalog_publication_service
+
+
+CatalogPublicationDependency = Annotated[
+    CatalogPublicationService,
+    Depends(get_catalog_publication_service),
+]
+
+
+def get_memory_accuracy_validation_service(
+    dependencies: ApiDependencyBundle,
+) -> MemoryAccuracyValidationService:
+    if dependencies.memory_accuracy_validation_service is None:
+        raise ServiceUnavailableError("Memory validation service is not configured")
+    return dependencies.memory_accuracy_validation_service
+
+
+MemoryAccuracyValidationDependency = Annotated[
+    MemoryAccuracyValidationService,
+    Depends(get_memory_accuracy_validation_service),
+]
 
 
 def get_document_ingestion_service(
@@ -149,6 +219,14 @@ def get_memory_effectiveness_service(
     if dependencies.memory_effectiveness_service is None:
         raise RuntimeError("Memory effectiveness service is not initialized")
     return dependencies.memory_effectiveness_service
+
+
+def get_model_effectiveness_service(
+    dependencies: ApiDependencyBundle,
+) -> ModelEffectivenessService:
+    if dependencies.model_effectiveness_service is None:
+        raise ServiceUnavailableError("Model effectiveness is not configured")
+    return dependencies.model_effectiveness_service
 
 
 def get_memory_gold_service(dependencies: ApiDependencyBundle) -> MemoryGoldService:
@@ -231,7 +309,8 @@ DocumentAccessDependency = Annotated[
     Depends(get_document_access_service),
 ]
 FieldAliasAnnotationServiceDependency = Annotated[
-    FieldAliasAnnotationService, Depends(get_field_alias_annotation_service),
+    FieldAliasAnnotationService,
+    Depends(get_field_alias_annotation_service),
 ]
 MaxUploadBytesDependency = Annotated[int, Depends(get_max_upload_bytes)]
 ExtractionWorkflowServiceDependency = Annotated[
@@ -245,6 +324,10 @@ MemoryGovernanceServiceDependency = Annotated[
 MemoryEffectivenessServiceDependency = Annotated[
     MemoryEffectivenessService,
     Depends(get_memory_effectiveness_service),
+]
+ModelEffectivenessServiceDependency = Annotated[
+    ModelEffectivenessService,
+    Depends(get_model_effectiveness_service),
 ]
 MemoryGoldServiceDependency = Annotated[MemoryGoldService, Depends(get_memory_gold_service)]
 ReviewTaskServiceDependency = Annotated[

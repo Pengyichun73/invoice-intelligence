@@ -53,6 +53,8 @@ class QwenPayloadGuard:
             ),
             reviewed_examples=context.reviewed_examples,
             focus_field_paths=context.focus_field_paths,
+            current_region_hint=context.current_region_hint,
+            current_region_hints=context.current_region_hints,
             field_semantic_catalog=context.field_semantic_catalog,
             budget=context.budget,
         )

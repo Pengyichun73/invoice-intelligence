@@ -1,9 +1,9 @@
 """Context-local remote usage aggregation for retrieval traces."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Iterator
 
 from invoice_intelligence.application.ports.governance import (
     RemoteCallAggregate,
@@ -58,6 +58,9 @@ class ContextVarRetrievalTelemetry:
         if observation.estimated_cost is not None:
             aggregate.estimated_cost += observation.estimated_cost
             aggregate.has_cost = True
+
+    def current_trace_id(self) -> str | None:
+        return self._current_trace.get()
 
     def snapshot(self, trace_id: str) -> RemoteCallAggregate:
         aggregate = self._aggregates.get(trace_id, _MutableAggregate())

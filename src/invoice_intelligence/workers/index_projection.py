@@ -13,6 +13,7 @@ from types import FrameType
 from invoice_intelligence.bootstrap import build_container, close_application_container
 from invoice_intelligence.config.logging import configure_logging
 from invoice_intelligence.config.settings import get_settings
+from invoice_intelligence.domain.examples import ExampleProjectionContract
 from invoice_intelligence.infrastructure.observability.metrics import get_metrics_registry
 
 logger = logging.getLogger(__name__)
@@ -30,18 +31,36 @@ def _install_stop_handlers(event: asyncio.Event) -> None:
 
 
 async def _process_tenant(
-    container, tenant_id: str, mode: str, batch_size: int, verify: bool,
-    stale_before: datetime, worker_id: str, lease_seconds: float,
+    container,
+    tenant_id: str,
+    mode: str,
+    batch_size: int,
+    verify: bool,
+    stale_before: datetime,
+    worker_id: str,
+    lease_seconds: float,
 ) -> int:
     processed = 0
     example_service = container.example_index_projection_service
     field_service = container.field_semantic_index_projection_service
     if mode in {"reviewed_examples", "both"} and example_service is not None:
         for version in await example_service.list_index_versions(tenant_id):
+            record = await example_service.get_index_governance(tenant_id, version)
+            if (
+                record is None
+                or record.projection_contract is not ExampleProjectionContract.FIELD_PATTERN_V1
+            ):
+                continue
+            manifests = getattr(container, "pattern_index_manifest_service", None)
+            if manifests is not None and await manifests.is_sealed(tenant_id, version):
+                continue
             await example_service.requeue_stale(tenant_id, version, stale_before)
             result = await example_service.project_pending(
-                tenant_id, version, limit=batch_size,
-                worker_id=worker_id, lease_seconds=lease_seconds,
+                tenant_id,
+                version,
+                limit=batch_size,
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
             )
             get_metrics_registry().record_worker(
                 worker="index_projection",
@@ -68,8 +87,11 @@ async def _process_tenant(
         for version in await field_service.list_index_versions(tenant_id):
             await field_service.requeue_stale(tenant_id, version, stale_before)
             result = await field_service.project_pending(
-                tenant_id, version, limit=batch_size,
-                worker_id=worker_id, lease_seconds=lease_seconds,
+                tenant_id,
+                version,
+                limit=batch_size,
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
             )
             get_metrics_registry().record_worker(
                 worker="field_semantic_projection",
@@ -99,7 +121,9 @@ async def _run() -> None:
     settings = get_settings()
     if not settings.index_projection_worker_enabled:
         raise RuntimeError("Index projection worker is disabled")
-    if not settings.resolved_business_database_url.get_secret_value().startswith("postgresql+psycopg://"):
+    if not settings.resolved_business_database_url.get_secret_value().startswith(
+        "postgresql+psycopg://"
+    ):
         raise RuntimeError("Index projection worker requires PostgreSQL business storage")
     if not settings.index_projection_worker_tenant_ids:
         raise RuntimeError("index_projection_worker_tenant_ids must contain at least one tenant")

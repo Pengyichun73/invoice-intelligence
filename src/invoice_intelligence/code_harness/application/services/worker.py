@@ -1,19 +1,25 @@
 """PostgreSQL-backed worker for one bounded Harness execution."""
 
 import asyncio
+import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
+
 from ...domain.errors import HarnessError, HarnessErrorCode
-from ...domain.execution import HarnessTask, HarnessTaskStatus
+from ...domain.execution import HarnessTask, HarnessTaskStatus, harness_execution_id
 from ...domain.postmortem import PostmortemSourceEvent
 from ...domain.versions import ExecutionVersionBinding
 from ...workflow.service import HarnessWorkflowService
 from ...workflow.state import HarnessStage, HarnessState
 from ..ports.postmortem import PostmortemRepository
 from ..ports.task_repository import HarnessTaskRepository
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,12 +49,14 @@ class HarnessWorkerService:
         config: HarnessWorkerConfig,
         clock: Callable[[], datetime] | None = None,
         postmortems: PostmortemRepository | None = None,
+        model_call_recorder: ModelCallRecorder | None = None,
     ) -> None:
         self._repository = repository
         self._workflow = workflow
         self._config = config
         self._clock = clock or (lambda: datetime.now(UTC))
         self._postmortems = postmortems
+        self._model_calls = model_call_recorder
 
     async def execute_one(self) -> HarnessTask | None:
         claimed = await self._repository.claim_next(
@@ -65,7 +73,7 @@ class HarnessWorkerService:
         except ValueError:
             initial_stage = HarnessStage.PREPARE_TASK
         try:
-            result = await asyncio.wait_for(
+            execution = asyncio.wait_for(
                 self._workflow.run(
                     HarnessState(
                         task_id=task.task_id,
@@ -84,6 +92,16 @@ class HarnessWorkerService:
                 ),
                 timeout=task.budget.max_wall_time_seconds,
             )
+            if self._model_calls is not None:
+                async with self._model_calls.bind(
+                    task.tenant_id,
+                    "code_harness",
+                    task.task_id,
+                    trace_id=task.trace_id,
+                ):
+                    result = await execution
+            else:
+                result = await execution
         except HarnessError as exc:
             result = _failed_state(task, exc.code)
         except TimeoutError:
@@ -129,9 +147,7 @@ class HarnessWorkerService:
             lease_expires_at=None,
             next_attempt_at=retry_at,
             next_stage=result.next_stage if status is HarnessTaskStatus.PENDING else None,
-            retry_reason_code=(
-                result.reason_code if status is HarnessTaskStatus.PENDING else None
-            ),
+            retry_reason_code=(result.reason_code if status is HarnessTaskStatus.PENDING else None),
         )
         persisted = await self._repository.update_task(
             updated,
@@ -167,7 +183,7 @@ class HarnessWorkerService:
         version_scope = _version_scope(task.versions)
         signature = state.error_signatures[-1]
         fingerprint = sha256(
-            f"{task.request_fingerprint}|{signature}|{version_scope}".encode("utf-8")
+            f"{task.request_fingerprint}|{signature}|{version_scope}".encode()
         ).hexdigest()
         event = PostmortemSourceEvent(
             event_id=f"harness:{task.task_id}:{task.attempt_count}",
@@ -176,9 +192,7 @@ class HarnessWorkerService:
             version_scope=version_scope,
             source_type="harness_success",
             payload_summary="bounded self-healing execution completed",
-            payload_checksum_sha256=sha256(
-                f"{task.task_id}|{signature}".encode("utf-8")
-            ).hexdigest(),
+            payload_checksum_sha256=sha256(f"{task.task_id}|{signature}".encode()).hexdigest(),
             created_at=self._clock(),
             error_signature=signature,
             root_cause=_root_cause(state.error_code),
@@ -192,11 +206,21 @@ class HarnessWorkerService:
             source_revision=state.source_revision,
             source_task_id=state.task_id,
             source_patch_id=state.patch_id,
-            source_execution_id=_execution_id(task.task_id, task.attempt_count),
+            source_execution_id=harness_execution_id(state.task_id, state.attempt_count),
         )
         try:
             await self._postmortems.record_source_event(event)
-        except (HarnessError, OSError, TimeoutError, ValueError):
+        except (HarnessError, OSError, TimeoutError, ValueError) as exc:
+            _LOGGER.warning(
+                "Harness 复盘来源保存失败",
+                extra={
+                    "event": "harness_postmortem_persistence_failed",
+                    "task_id": task.task_id,
+                    "tenant_id": task.tenant_id,
+                    "trace_id": task.trace_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return
 
 
@@ -219,19 +243,20 @@ def _failed_state(task: HarnessTask, code: HarnessErrorCode) -> HarnessState:
         ),
         error_code=code,
         next_stage=(
-            HarnessStage.RETRIEVE_CODE_CONTEXT.value
-            if code is HarnessErrorCode.TIMEOUT
-            else None
+            HarnessStage.RETRIEVE_CODE_CONTEXT.value if code is HarnessErrorCode.TIMEOUT else None
         ),
         reason_code=code,
     )
 
 
 def _version_scope(versions: ExecutionVersionBinding) -> str:
-    return "|".join(
-        f"{name}={getattr(versions, name)}"
-        for name in versions.__dataclass_fields__
-    )
+    scope = "|".join(f"{name}={getattr(versions, name)}" for name in versions.__dataclass_fields__)
+    if len(scope) <= 256 and all(
+        "|" not in value and "=" not in value for value in versions.as_dict().values()
+    ):
+        return scope
+    canonical = json.dumps(versions.as_dict(), sort_keys=True, separators=(",", ":"))
+    return "sha256:" + sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _root_cause(code: HarnessErrorCode | None) -> str:

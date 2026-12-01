@@ -32,7 +32,7 @@ from invoice_intelligence.domain.workflow import HumanCorrection
 
 @dataclass(frozen=True, slots=True)
 class ReviewTaskServiceConfig:
-    default_lease_seconds: int = 900
+    default_lease_seconds: int = 3600
     maximum_lease_seconds: int = 3600
 
     def __post_init__(self) -> None:

@@ -50,9 +50,7 @@ class PatternSensitiveDataRedactor:
         return replace(
             event,
             model_value=(
-                self._redact_value(event.model_value)
-                if field_is_sensitive
-                else event.model_value
+                self._redact_value(event.model_value) if field_is_sensitive else event.model_value
             ),
             corrected_value=(
                 self._redact_value(event.corrected_value)
@@ -106,7 +104,7 @@ class PatternSensitiveDataRedactor:
             return value
         if self._policy == "mask":
             return "[REDACTED]"
-        digest = sha256(f"{self._hash_salt}\0{value}".encode("utf-8")).hexdigest()
+        digest = sha256(f"{self._hash_salt}\0{value}".encode()).hexdigest()
         return f"sha256:{digest}"
 
     @staticmethod
@@ -242,9 +240,7 @@ class TenantExampleRedactor:
             ),
         )
         query_text = "\n".join(
-            part
-            for name, value in sections
-            for part in (name, self._canonical(value))
+            part for name, value in sections for part in (name, self._canonical(value))
         )
         lowered = query_text.casefold()
         if "base64," in lowered or "data:image" in lowered:
@@ -299,7 +295,7 @@ class TenantExampleRedactor:
             if not text.strip():
                 raise ValueError(f"{name} must not be empty")
         digest = sha256(
-            f"training-export\0{namespace}\0tenant:{tenant_id}\0{value}".encode("utf-8")
+            f"training-export\0{namespace}\0tenant:{tenant_id}\0{value}".encode()
         ).hexdigest()
         return f"sha256:{digest}"
 
@@ -325,7 +321,7 @@ class TenantExampleRedactor:
         if policy.strategy == "hash":
             if not policy.hash_salt:
                 raise ValueError("Tenant hash redaction requires an isolated salt")
-            digest = sha256(f"{policy.hash_salt}\0{value}".encode("utf-8")).hexdigest()
+            digest = sha256(f"{policy.hash_salt}\0{value}".encode()).hexdigest()
             return f"sha256:{digest}"
         if policy.strategy == "drop":
             return ""
@@ -342,9 +338,7 @@ class TenantExampleRedactor:
             raise ValueError("Tenant hash redaction requires an isolated salt")
         # Derive a stable tenant-specific salt from the configured secret; the raw
         # master salt is never sent to the index and is not stored in a candidate.
-        isolated_salt = sha256(
-            f"{policy.hash_salt}\0tenant:{tenant_id}".encode("utf-8")
-        ).hexdigest()
+        isolated_salt = sha256(f"{policy.hash_salt}\0tenant:{tenant_id}".encode()).hexdigest()
         return replace(policy, hash_salt=isolated_salt)
 
     @staticmethod

@@ -5,7 +5,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Generic, TypeVar
+from typing import TypeVar
 from uuid import uuid4
 
 from invoice_intelligence.application.errors import (
@@ -38,6 +38,7 @@ from invoice_intelligence.application.ports.workflow import ExtractionStateCodec
 from invoice_intelligence.application.services.memory_admission import (
     MemoryAdmissionService,
 )
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.domain.admission import MemoryAdmissionStatus
 from invoice_intelligence.domain.examples import ReviewedExample
 
@@ -93,7 +94,7 @@ class _PermanentAdmissionWorkError(_AdmissionWorkError):
     pass
 
 
-class MemoryAdmissionWorker(Generic[InvoiceT]):
+class MemoryAdmissionWorker[InvoiceT]:
     """Claim durable admission jobs and invoke the existing application service."""
 
     def __init__(
@@ -110,6 +111,7 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
         extraction_codec: ExtractionStateCodec,
         output_schema: type[InvoiceT],
         privacy_telemetry: PrivacyTelemetry | None = None,
+        model_call_recorder: ModelCallRecorder | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
@@ -124,6 +126,7 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
         self._output_schema = output_schema
         self._clock = clock or (lambda: datetime.now(UTC))
         self._privacy_telemetry = privacy_telemetry
+        self._model_calls = model_call_recorder
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run until signalled, finishing the currently claimed batch before exit."""
@@ -179,33 +182,44 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
 
         async def process(lease: MemoryAdmissionWorkLease) -> None:
             async with semaphore:
-                if self._privacy_telemetry is None:
-                    await self._process_lease(lease)
+                if self._model_calls is not None:
+                    async with self._model_calls.bind(
+                        lease.tenant_id,
+                        "memory_admission",
+                        lease.example_id,
+                    ):
+                        await process_with_trace(lease)
                     return
-                trace_id = uuid4().hex
+                await process_with_trace(lease)
+
+        async def process_with_trace(lease: MemoryAdmissionWorkLease) -> None:
+            if self._privacy_telemetry is None:
+                await self._process_lease(lease)
+                return
+            trace_id = uuid4().hex
+            with self._privacy_telemetry.span(
+                trace_id=trace_id,
+                tenant_id=lease.tenant_id,
+                stage=TraceStage.BACKGROUND_RECOVERY,
+                operation="process_memory_admission_lease",
+                attributes={
+                    "worker_id": lease.worker_id,
+                    "example_id": lease.example_id,
+                    "attempt_count": lease.attempt_count,
+                },
+            ):
                 with self._privacy_telemetry.span(
                     trace_id=trace_id,
                     tenant_id=lease.tenant_id,
-                    stage=TraceStage.BACKGROUND_RECOVERY,
-                    operation="process_memory_admission_lease",
+                    stage=TraceStage.MEMORY_ADMISSION,
+                    operation="evaluate_memory_admission",
                     attributes={
                         "worker_id": lease.worker_id,
                         "example_id": lease.example_id,
                         "attempt_count": lease.attempt_count,
                     },
                 ):
-                    with self._privacy_telemetry.span(
-                        trace_id=trace_id,
-                        tenant_id=lease.tenant_id,
-                        stage=TraceStage.MEMORY_ADMISSION,
-                        operation="evaluate_memory_admission",
-                        attributes={
-                            "worker_id": lease.worker_id,
-                            "example_id": lease.example_id,
-                            "attempt_count": lease.attempt_count,
-                        },
-                    ):
-                        await self._process_lease(lease)
+                    await self._process_lease(lease)
 
         async def recover(lease: MemoryRecoveryWorkLease) -> None:
             async with semaphore:
@@ -243,6 +257,13 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
                 record.tenant_id,
             )
             if stored_result is None:
+                run = await self._business.get_run(record.identity.run_id, record.tenant_id)
+                if run is None or run.identity.document_id != record.identity.document_id:
+                    raise _PermanentAdmissionWorkError("workflow_scope_invalid")
+                if run.status.value == "failed":
+                    raise _PermanentAdmissionWorkError("workflow_failed")
+                if run.status.value == "completed":
+                    raise _RetryableAdmissionWorkError("completed_result_not_ready")
                 raise _RetryableAdmissionWorkError("extraction_result_not_ready")
             if stored_result.document_id != record.identity.document_id:
                 raise _PermanentAdmissionWorkError("result_scope_invalid")
@@ -294,12 +315,14 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
         terminal: bool = False,
     ) -> None:
         normalized = self._error_code(error_code)
-        exhausted = lease.record.attempt_count >= self._config.max_attempts
+        # 等待人工审核完成只轮询本地事实，不消耗远程失败预算，也不终止事实恢复。
+        waiting = normalized == "extraction_result_not_ready"
+        exhausted = not waiting and lease.record.attempt_count >= self._config.max_attempts
         now = self._now()
         delay = min(
             self._config.backoff_max_seconds,
             self._config.backoff_base_seconds
-            * (2 ** max(0, lease.record.attempt_count - 1)),
+            * (2 ** min(31, max(0, lease.record.attempt_count - 1))),
         )
         scheduled = await self._recoveries.retry_memory_recovery(
             lease,
@@ -331,6 +354,8 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
             )
             if example is None:
                 raise _PermanentAdmissionWorkError("reviewed_example_missing")
+            if self._model_calls is not None:
+                self._model_calls.associate_run(example.run_id)
             await self._validate_correction_event(lease, example)
             run = await self._business.get_run(example.run_id, lease.tenant_id)
             if run is None or run.identity.document_id != example.document_id:
@@ -364,7 +389,32 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
                 examples=(example,),
             )
             case = result.cases[0]
+            if self._model_calls is not None and case.advisory_assessment_id is not None:
+                self._model_calls.record_decision(
+                    operation="memory_quality_advisory",
+                    identity_key=f"{case.advisory_assessment_id}:{case.admission.revision}",
+                    outcome=(
+                        "accepted"
+                        if case.admission.status is MemoryAdmissionStatus.APPROVED
+                        else "blocked"
+                        if case.admission.status is MemoryAdmissionStatus.REJECTED
+                        else "review_required"
+                    ),
+                    candidate_count=1,
+                    evidence_id=case.advisory_assessment_id,
+                    proposal_id=case.advisory_assessment_id,
+                    field_path=example.field_path,
+                )
+                await self._model_calls.flush_decisions()
             if case.admission.status is MemoryAdmissionStatus.PENDING:
+                if case.processing_disposition == "awaiting_human_governance":
+                    await self._complete(
+                        lease,
+                        case.admission.status,
+                        error_code="awaiting_human."
+                        + (case.processing_reason or "policy_decision"),
+                    )
+                    return
                 if case.advisory_error_code == RemoteInferenceRequestError.__name__:
                     raise _PermanentAdmissionWorkError("model_advisory_request_invalid")
                 raise _RetryableAdmissionWorkError(
@@ -450,8 +500,7 @@ class MemoryAdmissionWorker(Generic[InvoiceT]):
             or event.model_value != example.model_value
             or event.corrected_value != example.reviewed_value
             or event.correction_reason != example.correction_reason
-            or event.document_reference
-            != example.evidence_reference.document_reference
+            or event.document_reference != example.evidence_reference.document_reference
             or event.image_reference != example.evidence_reference.image_reference
             or not event.is_reviewed
             or not event.is_valid

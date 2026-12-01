@@ -5,6 +5,7 @@ import { formatFieldValue } from '../api/client'
 import { governanceApi } from '../api/governance'
 import { invoiceApi } from '../api/invoice'
 import StatusBadge from './StatusBadge.vue'
+import { useModalFocus } from '../composables/useModalFocus.js'
 
 const props = defineProps({
   open: Boolean,
@@ -18,7 +19,7 @@ const loading = ref(false)
 const error = ref('')
 const admissionError = ref('')
 const dialogRef = ref(null)
-let previousFocus = null
+useModalFocus({ element: dialogRef, isOpen: () => props.open, initialFocus: () => dialogRef.value?.querySelector('button'), onClose: close })
 const fields = computed(() => Object.entries(result.value?.result?.invoice || {}).map(([path, value]) => ({ path, value })))
 const admissionsByField = computed(() => admissions.value.reduce((byField, item) => {
   if (!byField[item.field_path]) byField[item.field_path] = []
@@ -33,15 +34,10 @@ watch(() => [props.open, props.runId, props.prefetchedResult], async (_values, _
   let cancelled = false
   onCleanup(() => { cancelled = true })
   if (!props.open || !props.runId) {
-    await nextTick()
-    previousFocus?.focus?.()
-    previousFocus = null
     return
   }
-  if (!previousFocus) previousFocus = document.activeElement
   await nextTick()
   if (cancelled) return
-  dialogRef.value?.querySelector('button')?.focus()
   loading.value = true
   error.value = ''
   admissionError.value = ''
@@ -71,20 +67,12 @@ watch(() => [props.open, props.runId, props.prefetchedResult], async (_values, _
 }, { immediate: true })
 
 function close() { emit('close') }
-function handleKeydown(event) {
-  if (event.key === 'Escape') { event.preventDefault(); close() }
-  if (event.key !== 'Tab') return
-  const controls = Array.from(dialogRef.value?.querySelectorAll('button:not([disabled])') || [])
-  if (!controls.length) return
-  if (event.shiftKey && document.activeElement === controls[0]) { event.preventDefault(); controls.at(-1).focus() }
-  else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0].focus() }
-}
 </script>
 
 <template>
   <Teleport to="body">
     <div v-if="open" class="dialog-backdrop" @click.self="close">
-      <section ref="dialogRef" class="dialog run-fields-dialog" role="dialog" aria-modal="true" aria-label="当前运行字段总览" @keydown="handleKeydown">
+      <section ref="dialogRef" class="dialog run-fields-dialog" role="dialog" aria-modal="true" aria-label="当前运行字段总览" tabindex="-1">
         <header><div><List :size="18" /><strong>当前运行字段总览</strong></div><button class="icon-btn" title="关闭" aria-label="关闭" @click="close"><X :size="17" /></button></header>
         <p class="run-fields-id">运行编号：<code>{{ runId }}</code></p>
         <p v-if="loading" role="status">正在读取当前运行数据...</p>

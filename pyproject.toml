@@ -34,6 +34,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+local-models = ["sentence-transformers>=5.2,<7.0"]
 dev = [
     "mypy>=1.15,<2.0",
     "pytest>=8.3,<9.0",

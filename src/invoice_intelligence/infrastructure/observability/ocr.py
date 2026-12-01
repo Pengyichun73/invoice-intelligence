@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -142,6 +143,7 @@ class SQLAlchemyOCRTelemetry(StructuredLoggingOCRTelemetry):
                         created_at=datetime.now(UTC),
                     )
                 )
+                session.flush()
                 session.add_all(
                     OCRPageMetricEventRow(
                         event_id=uuid4().hex,
@@ -157,7 +159,11 @@ class SQLAlchemyOCRTelemetry(StructuredLoggingOCRTelemetry):
         except SQLAlchemyError as exc:
             _LOGGER.warning(
                 "ocr_metric_persistence_failed",
-                extra={"error_type": type(exc).__name__},
+                extra={
+                    "trace_id": metric.trace_id,
+                    "metric_kind": "provider",
+                    **self._db_failure_details(exc),
+                },
             )
 
     def record_comparison(self, metric: OCRComparisonMetric) -> None:
@@ -183,8 +189,32 @@ class SQLAlchemyOCRTelemetry(StructuredLoggingOCRTelemetry):
         except SQLAlchemyError as exc:
             _LOGGER.warning(
                 "ocr_metric_persistence_failed",
-                extra={"error_type": type(exc).__name__},
+                extra={
+                    "trace_ids": metric.trace_ids,
+                    "metric_kind": "comparison",
+                    **self._db_failure_details(exc),
+                },
             )
+
+    @staticmethod
+    def _db_failure_details(exc: SQLAlchemyError) -> dict[str, str | None]:
+        original = getattr(exc, "orig", None)
+        sqlstate = getattr(original, "sqlstate", None)
+        constraint = getattr(getattr(original, "diag", None), "constraint_name", None)
+        return {
+            "error_type": type(exc).__name__,
+            "sqlstate": (
+                sqlstate
+                if isinstance(sqlstate, str) and re.fullmatch(r"[A-Z0-9]{5}", sqlstate)
+                else None
+            ),
+            "constraint_name": (
+                constraint
+                if isinstance(constraint, str)
+                and re.fullmatch(r"[A-Za-z0-9_]{1,128}", constraint)
+                else None
+            ),
+        }
 
     async def summarize(self) -> OCRMetricsSummary:
         return await asyncio.to_thread(self._summarize_sync)

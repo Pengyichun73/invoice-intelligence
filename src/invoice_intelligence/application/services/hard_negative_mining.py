@@ -3,11 +3,10 @@
 import json
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Callable
 
 from invoice_intelligence.application.errors import TrainingDataError
 from invoice_intelligence.application.ports.examples import ReviewedExampleRepository
@@ -195,9 +194,7 @@ class HardNegativeMiningService:
         for key in sorted(seeds):
             candidate = self._candidate_from_seed(seeds[key], tenant_id, schema_version, now)
             persisted.append(await self._training_data.upsert_candidate(candidate))
-        approved = sum(
-            item.status is CandidateReviewStatus.APPROVED for item in persisted
-        )
+        approved = sum(item.status is CandidateReviewStatus.APPROVED for item in persisted)
         return HardNegativeMiningResult(
             candidates=tuple(persisted),
             approved_from_human_review=approved,
@@ -368,16 +365,14 @@ class HardNegativeMiningService:
             "negative_example_id": seed.negative.example_id,
         }
         fingerprint = sha256(self._canonical(fingerprint_payload).encode("utf-8")).hexdigest()
-        candidate_id = sha256(f"hard-negative\0{fingerprint}".encode("utf-8")).hexdigest()
+        candidate_id = sha256(f"hard-negative\0{fingerprint}".encode()).hexdigest()
         review: HardNegativeReview | None = None
         status = CandidateReviewStatus.PENDING
         source_judgment_id: str | None = None
         if seed.source is CandidateProposalSource.REVIEWED_LABEL:
             status = CandidateReviewStatus.APPROVED
             review = HardNegativeReview(
-                review_id=sha256(
-                    f"inherited-negative-review\0{candidate_id}".encode("utf-8")
-                ).hexdigest(),
+                review_id=sha256(f"inherited-negative-review\0{candidate_id}".encode()).hexdigest(),
                 candidate_id=candidate_id,
                 tenant_id=tenant_id,
                 decision=CandidateReviewStatus.APPROVED,
@@ -392,9 +387,7 @@ class HardNegativeMiningService:
             status = CandidateReviewStatus.APPROVED
             review = HardNegativeReview(
                 review_id=sha256(
-                    f"retrieval-negative-review\0{candidate_id}\0{source_judgment_id}".encode(
-                        "utf-8"
-                    )
+                    f"retrieval-negative-review\0{candidate_id}\0{source_judgment_id}".encode()
                 ).hexdigest(),
                 candidate_id=candidate_id,
                 tenant_id=tenant_id,

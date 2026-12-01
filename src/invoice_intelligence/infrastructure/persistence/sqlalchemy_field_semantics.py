@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import Engine, delete, func, select, tuple_, update
+from sqlalchemy import Engine, delete, func, literal, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -17,6 +17,12 @@ from invoice_intelligence.application.errors import (
     ResourceConflictError,
     ResourceNotFoundError,
     WorkflowPersistenceError,
+)
+from invoice_intelligence.application.ports.catalog_publication import catalog_publication_scope
+from invoice_intelligence.application.ports.field_semantics import (
+    CatalogAliasSource,
+    CatalogMergeRecord,
+    CatalogVersionSummary,
 )
 from invoice_intelligence.domain.field_semantics import (
     FieldAlias,
@@ -38,20 +44,126 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_governance impor
     require_governance_audit,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
+    EvaluationJobRow,
     FieldAliasCandidateDecisionRow,
     FieldAliasCandidateRow,
     FieldAliasCandidateSourceRow,
     FieldAliasGlobalSupportSnapshotRow,
     FieldSemanticAliasDecisionRow,
     FieldSemanticAliasRow,
+    FieldSemanticCatalogMergeRow,
     FieldSemanticCatalogVersionRow,
     FieldSemanticContextAnchorRow,
+    FieldSemanticIndexVersionRow,
+    IdempotencyRequestRow,
     MemoryConflictFieldAliasCandidateRow,
     MemoryConflictRow,
 )
 
 
 class SQLAlchemyFieldAliasRepository:
+    async def discard_unused_catalog(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        reason: str,
+        invalidated_at: datetime,
+        audit: GovernanceAuditEvent,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._discard_unused_catalog_sync,
+            tenant_id,
+            schema_version,
+            catalog_version,
+            reason,
+            invalidated_at,
+            audit,
+        )
+
+    def _discard_unused_catalog_sync(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        reason: str,
+        now: datetime,
+        audit: GovernanceAuditEvent,
+    ) -> bool:
+        if (
+            audit.tenant_id != tenant_id
+            or audit.action is not GovernanceAction.DISCARD_FIELD_CATALOG
+            or audit.resource_type != "field_catalog"
+            or audit.resource_id != catalog_version
+            or audit.resource_version != catalog_version
+        ):
+            raise ResourceConflictError("Catalog discard audit scope is inconsistent")
+        with self._sessions.begin() as session:
+            statement = select(FieldSemanticCatalogVersionRow).where(
+                FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                FieldSemanticCatalogVersionRow.catalog_version == catalog_version,
+            )
+            if self._dialect_name == "postgresql":
+                statement = statement.with_for_update()
+            row = session.scalar(statement)
+            if row is None:
+                raise ResourceNotFoundError("Catalog was not found")
+            if not row.is_valid:
+                if row.invalidated_reason != reason:
+                    raise ResourceConflictError("Catalog already invalidated for another reason")
+                return False
+            if row.is_active or row.activated_at is not None:
+                raise ResourceConflictError("Published catalog must be retained")
+            if session.scalar(
+                select(FieldSemanticIndexVersionRow.index_version_id)
+                .where(
+                    FieldSemanticIndexVersionRow.tenant_id == tenant_id,
+                    FieldSemanticIndexVersionRow.catalog_version == catalog_version,
+                )
+                .limit(1)
+            ) or session.scalar(
+                select(EvaluationJobRow.job_id)
+                .where(
+                    EvaluationJobRow.tenant_id == tenant_id,
+                    EvaluationJobRow.catalog_version == catalog_version,
+                )
+                .limit(1)
+            ):
+                raise ResourceConflictError("Catalog has index or evaluation references")
+            aliases = set(
+                session.scalars(
+                    select(FieldSemanticAliasRow.alias_id).where(
+                        FieldSemanticAliasRow.tenant_id == tenant_id,
+                        FieldSemanticAliasRow.catalog_version_id == row.catalog_version_id,
+                    )
+                ).all()
+            )
+            merges = session.scalars(
+                select(FieldSemanticCatalogMergeRow).where(
+                    FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogMergeRow.catalog_version_id != row.catalog_version_id,
+                )
+            ).all()
+            if any(aliases.intersection(m.source_alias_ids_json) for m in merges):
+                raise ResourceConflictError("Catalog aliases are referenced by merged catalogs")
+            # 发布快照位于现有租户隔离的幂等命名空间，不扫描其他租户载荷。
+            snapshots = session.scalars(
+                select(IdempotencyRequestRow).where(
+                    IdempotencyRequestRow.operation
+                    == catalog_publication_scope(tenant_id, "snapshots"),
+                )
+            ).all()
+            for snapshot in snapshots:
+                preview = (snapshot.response_json or {}).get("preview")
+                if preview is None or catalog_version in preview.get("source_versions", ()):
+                    raise ResourceConflictError("Catalog has publication references")
+            row.is_valid = False
+            row.invalidated_at = now
+            row.invalidated_reason = reason
+            add_governance_audit(session, audit)
+            return True
+
     """Persist catalog versions, alias state, and append-only human decisions."""
 
     _ALLOWED_TRANSITIONS = {
@@ -79,6 +191,293 @@ class SQLAlchemyFieldAliasRepository:
             class_=Session,
             expire_on_commit=False,
         )
+
+    async def list_catalog_versions(
+        self, tenant_id: str, schema_version: str
+    ) -> tuple[CatalogVersionSummary, ...]:
+        return await asyncio.to_thread(self._list_catalog_versions_sync, tenant_id, schema_version)
+
+    async def list_catalog_sources(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        versions: tuple[str, ...],
+    ) -> tuple[CatalogAliasSource, ...]:
+        return await asyncio.to_thread(
+            self._list_catalog_sources_sync, tenant_id, schema_version, versions
+        )
+
+    async def begin_catalog_merge(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        source_digest: str,
+        sources: tuple[CatalogAliasSource, ...],
+        projected_alias_count: int,
+        actor_id: str,
+        reason: str,
+        idempotency_key: str,
+        created_at: datetime,
+    ) -> CatalogMergeRecord:
+        return await asyncio.to_thread(
+            self._begin_catalog_merge_sync,
+            tenant_id,
+            schema_version,
+            catalog_version,
+            source_digest,
+            sources,
+            projected_alias_count,
+            actor_id,
+            reason,
+            idempotency_key,
+            created_at,
+        )
+
+    async def complete_catalog_merge(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord:
+        return await asyncio.to_thread(
+            self._complete_catalog_merge_sync, tenant_id, catalog_version
+        )
+
+    async def get_catalog_merge(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord | None:
+        return await asyncio.to_thread(self._get_catalog_merge_sync, tenant_id, catalog_version)
+
+    @staticmethod
+    def _merge_record(row: FieldSemanticCatalogMergeRow, version: str) -> CatalogMergeRecord:
+        return CatalogMergeRecord(
+            catalog_version=version,
+            source_digest=row.source_digest,
+            source_alias_ids=tuple(row.source_alias_ids_json),
+            source_decision_ids=tuple(row.source_decision_ids_json),
+            status=row.status,
+        )
+
+    def _list_catalog_versions_sync(
+        self, tenant_id: str, schema_version: str
+    ) -> tuple[CatalogVersionSummary, ...]:
+        with self._sessions() as session:
+            versions = session.scalars(
+                select(FieldSemanticCatalogVersionRow)
+                .where(
+                    FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                )
+                .order_by(FieldSemanticCatalogVersionRow.created_at.desc())
+            ).all()
+            result = []
+            for version in versions:
+                count = (
+                    session.scalar(
+                        select(func.count())
+                        .select_from(FieldSemanticAliasRow)
+                        .where(
+                            FieldSemanticAliasRow.tenant_id == tenant_id,
+                            FieldSemanticAliasRow.catalog_version_id == version.catalog_version_id,
+                            FieldSemanticAliasRow.status == FieldAliasStatus.APPROVED.value,
+                            FieldSemanticAliasRow.is_valid.is_(True),
+                        )
+                    )
+                    or 0
+                )
+                merge = session.scalar(
+                    select(FieldSemanticCatalogMergeRow).where(
+                        FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                        FieldSemanticCatalogMergeRow.catalog_version_id
+                        == version.catalog_version_id,
+                    )
+                )
+                result.append(
+                    CatalogVersionSummary(
+                        version.catalog_version,
+                        version.is_active,
+                        version.is_valid,
+                        count,
+                        version.created_at,
+                        tuple(merge.source_alias_ids_json) if merge else (),
+                        activated_at=version.activated_at,
+                    )
+                )
+            return tuple(result)
+
+    def _list_catalog_sources_sync(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        versions: tuple[str, ...],
+    ) -> tuple[CatalogAliasSource, ...]:
+        with self._sessions() as session:
+            rows = session.scalars(
+                select(FieldSemanticCatalogVersionRow).where(
+                    FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                    FieldSemanticCatalogVersionRow.catalog_version.in_(versions),
+                    FieldSemanticCatalogVersionRow.is_valid.is_(True),
+                )
+            ).all()
+            if len(rows) != len(versions):
+                raise ResourceNotFoundError("A catalog version is absent or invalid")
+            aliases = session.scalars(
+                select(FieldSemanticAliasRow)
+                .where(
+                    FieldSemanticAliasRow.tenant_id == tenant_id,
+                    FieldSemanticAliasRow.schema_version == schema_version,
+                    FieldSemanticAliasRow.catalog_version_id.in_(
+                        [row.catalog_version_id for row in rows]
+                    ),
+                    FieldSemanticAliasRow.status == FieldAliasStatus.APPROVED.value,
+                    FieldSemanticAliasRow.is_valid.is_(True),
+                )
+                .order_by(FieldSemanticAliasRow.alias_id)
+            ).all()
+            result = []
+            for alias in aliases:
+                decision = session.scalar(
+                    select(FieldSemanticAliasDecisionRow)
+                    .where(
+                        FieldSemanticAliasDecisionRow.tenant_id == tenant_id,
+                        FieldSemanticAliasDecisionRow.alias_id == alias.alias_id,
+                        FieldSemanticAliasDecisionRow.status == FieldAliasStatus.APPROVED.value,
+                    )
+                    .order_by(FieldSemanticAliasDecisionRow.revision.desc())
+                )
+                if decision is None:
+                    raise WorkflowPersistenceError("Approved alias has no approval decision")
+                result.append(
+                    CatalogAliasSource(self._alias_from_row(session, alias), decision.decision_id)
+                )
+            return tuple(result)
+
+    def _begin_catalog_merge_sync(
+        self,
+        tenant_id: str,
+        schema_version: str,
+        catalog_version: str,
+        source_digest: str,
+        sources: tuple[CatalogAliasSource, ...],
+        projected_alias_count: int,
+        actor_id: str,
+        reason: str,
+        idempotency_key: str,
+        created_at: datetime,
+    ) -> CatalogMergeRecord:
+        key_hash = sha256(idempotency_key.encode()).hexdigest()
+        version_id = self._catalog_version_id(tenant_id, schema_version, catalog_version)
+        with self._sessions.begin() as session:
+            replay = session.scalar(
+                select(FieldSemanticCatalogMergeRow).where(
+                    FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogMergeRow.idempotency_key_hash == key_hash,
+                )
+            )
+            if replay is not None:
+                version = session.get(FieldSemanticCatalogVersionRow, replay.catalog_version_id)
+                if (
+                    version is None
+                    or replay.source_digest != source_digest
+                    or version.catalog_version != catalog_version
+                    or replay.created_by != actor_id
+                    or replay.reason != reason
+                ):
+                    raise IdempotencyConflictError("Catalog merge key is bound to another request")
+                return self._merge_record(replay, version.catalog_version)
+            existing = session.get(FieldSemanticCatalogVersionRow, version_id)
+            if existing is not None:
+                raise ResourceConflictError("Catalog draft already exists for this source snapshot")
+            session.add(
+                FieldSemanticCatalogVersionRow(
+                    catalog_version_id=version_id,
+                    tenant_id=tenant_id,
+                    schema_version=schema_version,
+                    catalog_version=catalog_version,
+                    is_active=False,
+                    is_valid=True,
+                    created_by=actor_id,
+                    created_at=created_at,
+                )
+            )
+            session.flush()
+            row = FieldSemanticCatalogMergeRow(
+                merge_id=sha256(f"{tenant_id}:{catalog_version}".encode()).hexdigest(),
+                tenant_id=tenant_id,
+                catalog_version_id=version_id,
+                schema_version=schema_version,
+                source_digest=source_digest,
+                source_alias_ids_json=[source.alias.alias_id for source in sources],
+                source_decision_ids_json=[source.decision_id for source in sources],
+                projected_alias_count=projected_alias_count,
+                idempotency_key_hash=key_hash,
+                created_by=actor_id,
+                reason=reason,
+                status="pending",
+                created_at=created_at,
+            )
+            session.add(row)
+            session.flush()
+            return self._merge_record(row, catalog_version)
+
+    def _complete_catalog_merge_sync(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord:
+        with self._sessions.begin() as session:
+            version = session.scalar(
+                select(FieldSemanticCatalogVersionRow).where(
+                    FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogVersionRow.catalog_version == catalog_version,
+                )
+            )
+            if version is None:
+                raise ResourceNotFoundError("Catalog merge was not found")
+            row = session.scalar(
+                select(FieldSemanticCatalogMergeRow)
+                .where(
+                    FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogMergeRow.catalog_version_id == version.catalog_version_id,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                raise ResourceNotFoundError("Catalog merge was not found")
+            count = (
+                session.scalar(
+                    select(func.count())
+                    .select_from(FieldSemanticAliasRow)
+                    .where(
+                        FieldSemanticAliasRow.tenant_id == tenant_id,
+                        FieldSemanticAliasRow.catalog_version_id == version.catalog_version_id,
+                        FieldSemanticAliasRow.status == FieldAliasStatus.APPROVED.value,
+                        FieldSemanticAliasRow.is_valid.is_(True),
+                    )
+                )
+                or 0
+            )
+            if count != row.projected_alias_count:
+                raise ResourceConflictError("Catalog merge is incomplete")
+            row.status = "ready"
+            return self._merge_record(row, catalog_version)
+
+    def _get_catalog_merge_sync(
+        self, tenant_id: str, catalog_version: str
+    ) -> CatalogMergeRecord | None:
+        with self._sessions() as session:
+            version = session.scalar(
+                select(FieldSemanticCatalogVersionRow).where(
+                    FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogVersionRow.catalog_version == catalog_version,
+                )
+            )
+            if version is None:
+                return None
+            row = session.scalar(
+                select(FieldSemanticCatalogMergeRow).where(
+                    FieldSemanticCatalogMergeRow.tenant_id == tenant_id,
+                    FieldSemanticCatalogMergeRow.catalog_version_id == version.catalog_version_id,
+                )
+            )
+            return self._merge_record(row, catalog_version) if row is not None else None
 
     async def register_catalog_version(
         self,
@@ -218,12 +617,20 @@ class SQLAlchemyFieldAliasRepository:
         )
 
     async def list_matching_aliases(
-        self, tenant_id: str, schema_version: str, document_type: str,
-        canonical_field_path: str, normalized_alias: str,
+        self,
+        tenant_id: str,
+        schema_version: str,
+        document_type: str,
+        canonical_field_path: str,
+        normalized_alias: str,
     ) -> tuple[FieldAlias, ...]:
         return await asyncio.to_thread(
-            self._list_matching_aliases_sync, tenant_id, schema_version,
-            document_type, canonical_field_path, normalized_alias,
+            self._list_matching_aliases_sync,
+            tenant_id,
+            schema_version,
+            document_type,
+            canonical_field_path,
+            normalized_alias,
         )
 
     def _register_catalog_version_sync(
@@ -271,16 +678,12 @@ class SQLAlchemyFieldAliasRepository:
                     select(FieldSemanticCatalogVersionRow).where(
                         FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
                         FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                        FieldSemanticCatalogVersionRow.catalog_version
-                        == catalog_version.value,
+                        FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
                     )
                 )
                 if row is None:
                     raise WorkflowPersistenceError("Catalog version was not persisted")
-                if (
-                    row.catalog_version_id != version_id
-                    or row.created_by != created_by
-                ):
+                if row.catalog_version_id != version_id or row.created_by != created_by:
                     raise WorkflowPersistenceError(
                         "Catalog version identity is bound to different metadata"
                     )
@@ -336,8 +739,7 @@ class SQLAlchemyFieldAliasRepository:
                 statement = select(FieldSemanticCatalogVersionRow).where(
                     FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
                     FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                    FieldSemanticCatalogVersionRow.catalog_version
-                    == catalog_version.value,
+                    FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
                 )
                 if self._dialect_name == "postgresql":
                     statement = statement.with_for_update()
@@ -357,8 +759,7 @@ class SQLAlchemyFieldAliasRepository:
                     .select_from(FieldSemanticAliasRow)
                     .where(
                         FieldSemanticAliasRow.tenant_id == tenant_id,
-                        FieldSemanticAliasRow.catalog_version_id
-                        == target.catalog_version_id,
+                        FieldSemanticAliasRow.catalog_version_id == target.catalog_version_id,
                         FieldSemanticAliasRow.status == FieldAliasStatus.PENDING.value,
                     )
                 )
@@ -406,11 +807,7 @@ class SQLAlchemyFieldAliasRepository:
                         FieldSemanticCatalogVersionRow.is_valid.is_(True),
                     )
                 )
-                return (
-                    FieldSemanticCatalogVersion(row.catalog_version)
-                    if row is not None
-                    else None
-                )
+                return FieldSemanticCatalogVersion(row.catalog_version) if row is not None else None
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to read active catalog version") from exc
 
@@ -434,8 +831,7 @@ class SQLAlchemyFieldAliasRepository:
                 statement = select(FieldSemanticCatalogVersionRow).where(
                     FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
                     FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                    FieldSemanticCatalogVersionRow.catalog_version
-                    == catalog_version.value,
+                    FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
                 )
                 if self._dialect_name == "postgresql":
                     statement = statement.with_for_update()
@@ -470,15 +866,17 @@ class SQLAlchemyFieldAliasRepository:
         self._require_text("schema_version", schema_version)
         try:
             with self._sessions() as session:
-                return session.scalar(
-                    select(FieldSemanticCatalogVersionRow.catalog_version_id).where(
-                        FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
-                        FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                        FieldSemanticCatalogVersionRow.catalog_version
-                        == catalog_version.value,
-                        FieldSemanticCatalogVersionRow.is_valid.is_(True),
+                return (
+                    session.scalar(
+                        select(FieldSemanticCatalogVersionRow.catalog_version_id).where(
+                            FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                            FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                            FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
+                            FieldSemanticCatalogVersionRow.is_valid.is_(True),
+                        )
                     )
-                ) is not None
+                    is not None
+                )
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to inspect catalog version") from exc
 
@@ -492,20 +890,20 @@ class SQLAlchemyFieldAliasRepository:
         self._require_text("schema_version", schema_version)
         try:
             with self._sessions() as session:
-                return session.scalar(
-                    select(FieldSemanticCatalogVersionRow.catalog_version_id).where(
-                        FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
-                        FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                        FieldSemanticCatalogVersionRow.catalog_version
-                        == catalog_version.value,
-                        FieldSemanticCatalogVersionRow.is_valid.is_(True),
-                        FieldSemanticCatalogVersionRow.activated_at.is_not(None),
+                return (
+                    session.scalar(
+                        select(FieldSemanticCatalogVersionRow.catalog_version_id).where(
+                            FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
+                            FieldSemanticCatalogVersionRow.schema_version == schema_version,
+                            FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
+                            FieldSemanticCatalogVersionRow.is_valid.is_(True),
+                            FieldSemanticCatalogVersionRow.activated_at.is_not(None),
+                        )
                     )
-                ) is not None
+                    is not None
+                )
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to inspect published catalog version"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to inspect published catalog version") from exc
 
     def _submit_alias_sync(self, alias: FieldAlias) -> FieldAlias:
         if alias.status is not FieldAliasStatus.PENDING or not alias.is_valid:
@@ -620,16 +1018,13 @@ class SQLAlchemyFieldAliasRepository:
         if target_status is FieldAliasStatus.PENDING:
             raise ValueError("Alias decisions cannot transition to pending")
         idempotency_hash = self._hash_text(idempotency_key)
-        decision_id = self._hash_text(
-            f"field-alias-decision\0{tenant_id}\0{idempotency_hash}"
-        )
+        decision_id = self._hash_text(f"field-alias-decision\0{tenant_id}\0{idempotency_hash}")
         try:
             with self._sessions.begin() as session:
                 replay = session.scalar(
                     select(FieldSemanticAliasDecisionRow).where(
                         FieldSemanticAliasDecisionRow.tenant_id == tenant_id,
-                        FieldSemanticAliasDecisionRow.idempotency_key_hash
-                        == idempotency_hash,
+                        FieldSemanticAliasDecisionRow.idempotency_key_hash == idempotency_hash,
                     )
                 )
                 if replay is not None:
@@ -678,15 +1073,18 @@ class SQLAlchemyFieldAliasRepository:
                     )
                 if not row.is_valid and target_status is not FieldAliasStatus.INVALIDATED:
                     raise WorkflowPersistenceError("Invalid field alias cannot be reviewed")
-                revision = int(
-                    session.scalar(
-                        select(func.max(FieldSemanticAliasDecisionRow.revision)).where(
-                            FieldSemanticAliasDecisionRow.tenant_id == tenant_id,
-                            FieldSemanticAliasDecisionRow.alias_id == alias_id,
+                revision = (
+                    int(
+                        session.scalar(
+                            select(func.max(FieldSemanticAliasDecisionRow.revision)).where(
+                                FieldSemanticAliasDecisionRow.tenant_id == tenant_id,
+                                FieldSemanticAliasDecisionRow.alias_id == alias_id,
+                            )
                         )
+                        or 0
                     )
-                    or 0
-                ) + 1
+                    + 1
+                )
                 session.add(
                     FieldSemanticAliasDecisionRow(
                         decision_id=decision_id,
@@ -735,8 +1133,7 @@ class SQLAlchemyFieldAliasRepository:
                     select(FieldSemanticCatalogVersionRow).where(
                         FieldSemanticCatalogVersionRow.tenant_id == tenant_id,
                         FieldSemanticCatalogVersionRow.schema_version == schema_version,
-                        FieldSemanticCatalogVersionRow.catalog_version
-                        == catalog_version.value,
+                        FieldSemanticCatalogVersionRow.catalog_version == catalog_version.value,
                         FieldSemanticCatalogVersionRow.is_valid.is_(True),
                     )
                 )
@@ -744,8 +1141,7 @@ class SQLAlchemyFieldAliasRepository:
                     return ()
                 statement = select(FieldSemanticAliasRow).where(
                     FieldSemanticAliasRow.tenant_id == tenant_id,
-                    FieldSemanticAliasRow.catalog_version_id
-                    == version.catalog_version_id,
+                    FieldSemanticAliasRow.catalog_version_id == version.catalog_version_id,
                     FieldSemanticAliasRow.schema_version == schema_version,
                     FieldSemanticAliasRow.status == FieldAliasStatus.APPROVED.value,
                     FieldSemanticAliasRow.is_valid.is_(True),
@@ -756,9 +1152,7 @@ class SQLAlchemyFieldAliasRepository:
                     )
                 if canonical_field_paths:
                     statement = statement.where(
-                        FieldSemanticAliasRow.canonical_field_path.in_(
-                            canonical_field_paths
-                        )
+                        FieldSemanticAliasRow.canonical_field_path.in_(canonical_field_paths)
                     )
                 rows = session.scalars(
                     statement.order_by(
@@ -773,11 +1167,16 @@ class SQLAlchemyFieldAliasRepository:
             raise WorkflowPersistenceError("Unable to list approved field aliases") from exc
 
     def _list_matching_aliases_sync(
-        self, tenant_id: str, schema_version: str, document_type: str,
-        canonical_field_path: str, normalized_alias: str,
+        self,
+        tenant_id: str,
+        schema_version: str,
+        document_type: str,
+        canonical_field_path: str,
+        normalized_alias: str,
     ) -> tuple[FieldAlias, ...]:
         for name, value in (
-            ("tenant_id", tenant_id), ("schema_version", schema_version),
+            ("tenant_id", tenant_id),
+            ("schema_version", schema_version),
             ("document_type", document_type),
             ("canonical_field_path", canonical_field_path),
             ("normalized_alias", normalized_alias),
@@ -785,19 +1184,25 @@ class SQLAlchemyFieldAliasRepository:
             self._require_text(name, value)
         try:
             with self._sessions() as session:
-                rows = session.scalars(select(FieldSemanticAliasRow).where(
-                    FieldSemanticAliasRow.tenant_id == tenant_id,
-                    FieldSemanticAliasRow.schema_version == schema_version,
-                    FieldSemanticAliasRow.document_type == document_type,
-                    FieldSemanticAliasRow.canonical_field_path == canonical_field_path,
-                    FieldSemanticAliasRow.normalized_alias == normalized_alias,
-                    FieldSemanticAliasRow.is_negative.is_(False),
-                    FieldSemanticAliasRow.status.in_((
-                        FieldAliasStatus.APPROVED.value,
-                        FieldAliasStatus.SUSPENDED.value,
-                        FieldAliasStatus.INVALIDATED.value,
-                    )),
-                ).order_by(FieldSemanticAliasRow.alias_id)).all()
+                rows = session.scalars(
+                    select(FieldSemanticAliasRow)
+                    .where(
+                        FieldSemanticAliasRow.tenant_id == tenant_id,
+                        FieldSemanticAliasRow.schema_version == schema_version,
+                        FieldSemanticAliasRow.document_type == document_type,
+                        FieldSemanticAliasRow.canonical_field_path == canonical_field_path,
+                        FieldSemanticAliasRow.normalized_alias == normalized_alias,
+                        FieldSemanticAliasRow.is_negative.is_(False),
+                        FieldSemanticAliasRow.status.in_(
+                            (
+                                FieldAliasStatus.APPROVED.value,
+                                FieldAliasStatus.SUSPENDED.value,
+                                FieldAliasStatus.INVALIDATED.value,
+                            )
+                        ),
+                    )
+                    .order_by(FieldSemanticAliasRow.alias_id)
+                ).all()
                 return tuple(self._alias_from_row(session, row) for row in rows)
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to list matching field aliases") from exc
@@ -826,8 +1231,8 @@ class SQLAlchemyFieldAliasRepository:
             )
         return row
 
+    @staticmethod
     def _alias_from_row(
-        self,
         session: Session,
         row: FieldSemanticAliasRow,
     ) -> FieldAlias:
@@ -873,10 +1278,12 @@ class SQLAlchemyFieldAliasRepository:
             catalog_version=FieldSemanticCatalogVersion(version.catalog_version),
             status=FieldAliasStatus(row.status),
             submitted_by=row.submitted_by,
-            submitted_at=self._aware(row.submitted_at),
+            submitted_at=SQLAlchemyFieldAliasRepository._aware(row.submitted_at),
             reviewed_by=row.reviewed_by,
             reviewed_at=(
-                self._aware(row.reviewed_at) if row.reviewed_at is not None else None
+                SQLAlchemyFieldAliasRepository._aware(row.reviewed_at)
+                if row.reviewed_at is not None
+                else None
             ),
             review_reason=row.review_reason,
             is_valid=row.is_valid,
@@ -906,8 +1313,7 @@ class SQLAlchemyFieldAliasRepository:
             and persisted.source_run_id == submitted.source_run_id
             and persisted.source_document_id == submitted.source_document_id
             and persisted.source_evidence_id == submitted.source_evidence_id
-            and persisted.source_binding_decision_id
-            == submitted.source_binding_decision_id
+            and persisted.source_binding_decision_id == submitted.source_binding_decision_id
             and persisted.submission_reason == submitted.submission_reason
         )
 
@@ -942,7 +1348,7 @@ class SQLAlchemyFieldAliasRepository:
             statement = sqlite_insert(model).values(**values).on_conflict_do_nothing()
         else:
             raise WorkflowPersistenceError("Unsupported business database dialect")
-        return session.execute(statement).rowcount == 1
+        return session.scalar(statement.returning(literal(1))) == 1
 
     @staticmethod
     def _catalog_version_id(
@@ -1002,6 +1408,20 @@ class SQLAlchemyFieldAliasCandidateRepository:
             expire_on_commit=False,
         )
 
+    async def save_schema_proposal(
+        self,
+        candidate: FieldAliasCandidate,
+        source_alias_id: str,
+    ) -> FieldAliasCandidate:
+        self._require_text("source_alias_id", source_alias_id)
+        return await asyncio.to_thread(
+            self._save_pending_sync,
+            candidate,
+            None,
+            None,
+            source_alias_id,
+        )
+
     async def save_pending(
         self,
         candidate: FieldAliasCandidate,
@@ -1013,6 +1433,21 @@ class SQLAlchemyFieldAliasCandidateRepository:
             candidate,
             support,
             global_support,
+        )
+
+    async def save_context_proposal(
+        self,
+        candidate: FieldAliasCandidate,
+        source_alias_id: str,
+    ) -> FieldAliasCandidate:
+        self._require_text("source_alias_id", source_alias_id)
+        return await asyncio.to_thread(
+            self._save_pending_sync,
+            candidate,
+            None,
+            None,
+            source_alias_id,
+            True,
         )
 
     async def get(
@@ -1098,6 +1533,13 @@ class SQLAlchemyFieldAliasCandidateRepository:
     async def count_sources(self, tenant_id: str, candidate_id: str) -> int:
         return await asyncio.to_thread(self._count_sources_sync, tenant_id, candidate_id)
 
+    async def list_sources(
+        self,
+        tenant_id: str,
+        candidate_id: str,
+    ) -> tuple[FieldAliasCandidateSupport, ...]:
+        return await asyncio.to_thread(self._list_sources_sync, tenant_id, candidate_id)
+
     async def get_global_support(
         self,
         candidate_id: str,
@@ -1141,20 +1583,28 @@ class SQLAlchemyFieldAliasCandidateRepository:
         candidate: FieldAliasCandidate,
         support: FieldAliasCandidateSupport | None,
         global_support: GlobalFieldAliasSupportSnapshot | None,
+        source_alias_id: str | None = None,
+        context_revision: bool = False,
     ) -> FieldAliasCandidate:
         if candidate.status is not FieldAliasStatus.PENDING:
             raise ValueError("New field alias candidates must be pending")
         if candidate.scope is FieldAliasCandidateScope.TENANT:
             if (
-                support is None
+                (support is None and source_alias_id is None)
                 or global_support is not None
-                or support.candidate_id != candidate.candidate_id
-                or support.tenant_id != candidate.tenant_id
+                or (
+                    support is not None
+                    and (
+                        support.candidate_id != candidate.candidate_id
+                        or support.tenant_id != candidate.tenant_id
+                    )
+                )
             ):
                 raise ValueError("Tenant candidates require one matching support fact")
-        elif support is not None or (
-            global_support is None
-            or global_support.candidate_id != candidate.candidate_id
+        elif (
+            source_alias_id is not None
+            or support is not None
+            or (global_support is None or global_support.candidate_id != candidate.candidate_id)
         ):
             raise ValueError("Global candidates require one aggregate support snapshot")
         values = {
@@ -1181,6 +1631,48 @@ class SQLAlchemyFieldAliasCandidateRepository:
         }
         try:
             with self._sessions.begin() as session:
+                if source_alias_id is not None:
+                    source_row = session.scalar(
+                        select(FieldSemanticAliasRow)
+                        .where(
+                            FieldSemanticAliasRow.alias_id == source_alias_id,
+                            FieldSemanticAliasRow.tenant_id == candidate.tenant_id,
+                        )
+                        .with_for_update()
+                    )
+                    if source_row is None:
+                        raise WorkflowPersistenceError("Schema proposal source is unavailable")
+                    source_catalog = session.scalar(
+                        select(FieldSemanticCatalogVersionRow)
+                        .where(
+                            FieldSemanticCatalogVersionRow.catalog_version_id
+                            == source_row.catalog_version_id,
+                            FieldSemanticCatalogVersionRow.tenant_id == candidate.tenant_id,
+                        )
+                        .with_for_update()
+                    )
+                    if source_catalog is None or not source_catalog.is_valid:
+                        raise WorkflowPersistenceError("Schema proposal catalog is unavailable")
+                    source = SQLAlchemyFieldAliasRepository._alias_from_row(session, source_row)
+                    schema_compatible = (
+                        source.schema_version == candidate.schema_version
+                        and candidate.policy_version == "field-alias-context-revision-v1"
+                        if context_revision
+                        else source.schema_version == "4.0.0"
+                        and candidate.schema_version == "5.0.0"
+                        and source.context_anchors == candidate.context_anchors
+                    )
+                    if (
+                        not schema_compatible
+                        or not source.eligible_for_binding
+                        or source.is_negative
+                        or source.canonical_field_path in {"invoice_date", "bookkeeping_datetime"}
+                        or source.canonical_field_path != candidate.canonical_field_path
+                        or source.document_type != candidate.document_type
+                        or source.alias_text != candidate.alias_text
+                        or source.normalized_alias != candidate.normalized_alias
+                    ):
+                        raise WorkflowPersistenceError("Schema proposal source is incompatible")
                 candidate_created = self._insert_do_nothing(
                     session,
                     FieldAliasCandidateRow,
@@ -1199,10 +1691,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 if support_created and not candidate_created:
                     session.execute(
                         update(FieldAliasCandidateRow)
-                        .where(
-                            FieldAliasCandidateRow.candidate_id
-                            == candidate.candidate_id
-                        )
+                        .where(FieldAliasCandidateRow.candidate_id == candidate.candidate_id)
                         .values(
                             revision=FieldAliasCandidateRow.revision + 1,
                             updated_at=candidate.updated_at,
@@ -1288,8 +1777,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 rows = session.scalars(
                     select(FieldAliasCandidateRow)
                     .where(
-                        FieldAliasCandidateRow.scope
-                        == FieldAliasCandidateScope.TENANT.value,
+                        FieldAliasCandidateRow.scope == FieldAliasCandidateScope.TENANT.value,
                         FieldAliasCandidateRow.tenant_id == tenant_id,
                         FieldAliasCandidateRow.schema_version == schema_version,
                         FieldAliasCandidateRow.document_type == document_type,
@@ -1337,13 +1825,10 @@ class SQLAlchemyFieldAliasCandidateRepository:
         try:
             with self._sessions() as session:
                 statement = select(FieldAliasCandidateRow).where(
-                    FieldAliasCandidateRow.scope
-                    == FieldAliasCandidateScope.TENANT.value,
+                    FieldAliasCandidateRow.scope == FieldAliasCandidateScope.TENANT.value,
                     FieldAliasCandidateRow.tenant_id == tenant_id,
                     FieldAliasCandidateRow.schema_version == schema_version,
-                    FieldAliasCandidateRow.status.in_(
-                        tuple(status.value for status in statuses)
-                    ),
+                    FieldAliasCandidateRow.status.in_(tuple(status.value for status in statuses)),
                 )
                 if document_type is not None:
                     statement = statement.where(
@@ -1351,8 +1836,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     )
                 if canonical_field_path is not None:
                     statement = statement.where(
-                        FieldAliasCandidateRow.canonical_field_path
-                        == canonical_field_path
+                        FieldAliasCandidateRow.canonical_field_path == canonical_field_path
                     )
                 if after_candidate_id is not None:
                     cursor_row = session.scalar(
@@ -1365,7 +1849,9 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     if cursor_row is None:
                         return ()
                     statement = statement.where(
-                        tuple_(FieldAliasCandidateRow.updated_at, FieldAliasCandidateRow.candidate_id)
+                        tuple_(
+                            FieldAliasCandidateRow.updated_at, FieldAliasCandidateRow.candidate_id
+                        )
                         < (cursor_row.updated_at, after_candidate_id)
                     )
                 rows = session.scalars(
@@ -1407,9 +1893,56 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 ).all()
                 return tuple(reviewers)
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to list field alias source reviewers"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to list field alias source reviewers") from exc
+
+    def _list_sources_sync(
+        self,
+        tenant_id: str,
+        candidate_id: str,
+    ) -> tuple[FieldAliasCandidateSupport, ...]:
+        self._require_text("tenant_id", tenant_id)
+        self._require_text("candidate_id", candidate_id)
+        try:
+            with self._sessions() as session:
+                candidate = session.get(FieldAliasCandidateRow, candidate_id)
+                if (
+                    candidate is None
+                    or candidate.scope != FieldAliasCandidateScope.TENANT.value
+                    or candidate.tenant_id != tenant_id
+                ):
+                    return ()
+                rows = session.scalars(
+                    select(FieldAliasCandidateSourceRow)
+                    .where(
+                        FieldAliasCandidateSourceRow.tenant_id == tenant_id,
+                        FieldAliasCandidateSourceRow.candidate_id == candidate_id,
+                    )
+                    .order_by(
+                        FieldAliasCandidateSourceRow.occurred_at,
+                        FieldAliasCandidateSourceRow.support_id,
+                    )
+                ).all()
+                return tuple(
+                    FieldAliasCandidateSupport(
+                        support_id=row.support_id,
+                        candidate_id=row.candidate_id,
+                        tenant_id=row.tenant_id,
+                        document_id=row.document_id,
+                        run_id=row.run_id,
+                        evidence_id=row.evidence_id,
+                        binding_decision_id=row.binding_decision_id,
+                        reviewer_id=row.reviewer_id,
+                        source_catalog_version=FieldSemanticCatalogVersion(
+                            row.source_catalog_version
+                        ),
+                        reason=row.reason,
+                        template_fingerprint=row.template_fingerprint,
+                        occurred_at=self._aware(row.occurred_at),
+                    )
+                    for row in rows
+                )
+        except (ValueError, SQLAlchemyError) as exc:
+            raise WorkflowPersistenceError("Unable to list field alias source facts") from exc
 
     def _summarize_support_sync(
         self,
@@ -1435,9 +1968,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                         func.count(FieldAliasCandidateSourceRow.support_id),
                         func.count(func.distinct(FieldAliasCandidateSourceRow.document_id)),
                         func.count(
-                            func.distinct(
-                                FieldAliasCandidateSourceRow.template_fingerprint
-                            )
+                            func.distinct(FieldAliasCandidateSourceRow.template_fingerprint)
                         ),
                         func.count(func.distinct(FieldAliasCandidateSourceRow.reviewer_id)),
                     ).where(
@@ -1519,10 +2050,8 @@ class SQLAlchemyFieldAliasCandidateRepository:
             with self._sessions.begin() as session:
                 replay = session.scalar(
                     select(FieldAliasCandidateDecisionRow).where(
-                        FieldAliasCandidateDecisionRow.candidate_id
-                        == decision.candidate_id,
-                        FieldAliasCandidateDecisionRow.idempotency_key_hash
-                        == idempotency_hash,
+                        FieldAliasCandidateDecisionRow.candidate_id == decision.candidate_id,
+                        FieldAliasCandidateDecisionRow.idempotency_key_hash == idempotency_hash,
                     )
                 )
                 if replay is not None:
@@ -1538,13 +2067,9 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     return self._candidate_at_decision(current, replay)
 
                 if decision.previous_revision != expected_revision:
-                    raise ValueError(
-                        "Decision previous_revision must match expected_revision"
-                    )
+                    raise ValueError("Decision previous_revision must match expected_revision")
                 if decision.revision != expected_revision + 1:
-                    raise ValueError(
-                        "Decision revision must increment expected_revision once"
-                    )
+                    raise ValueError("Decision revision must increment expected_revision once")
 
                 predicates = [
                     FieldAliasCandidateRow.candidate_id == decision.candidate_id,
@@ -1567,19 +2092,15 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     "updated_at": decision.decided_at,
                 }
                 if decision.promoted_catalog_version is not None:
-                    values["promoted_catalog_version"] = (
-                        decision.promoted_catalog_version.value
-                    )
+                    values["promoted_catalog_version"] = decision.promoted_catalog_version.value
                 result = session.execute(
                     update(FieldAliasCandidateRow).where(*predicates).values(**values)
                 )
                 if result.rowcount != 1:
                     concurrent_replay = session.scalar(
                         select(FieldAliasCandidateDecisionRow).where(
-                            FieldAliasCandidateDecisionRow.candidate_id
-                            == decision.candidate_id,
-                            FieldAliasCandidateDecisionRow.idempotency_key_hash
-                            == idempotency_hash,
+                            FieldAliasCandidateDecisionRow.candidate_id == decision.candidate_id,
+                            FieldAliasCandidateDecisionRow.idempotency_key_hash == idempotency_hash,
                         )
                     )
                     if concurrent_replay is not None:
@@ -1595,9 +2116,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                             current,
                             tenant_id,
                         ):
-                            raise ResourceNotFoundError(
-                                "Alias candidate does not exist"
-                            )
+                            raise ResourceNotFoundError("Alias candidate does not exist")
                         return self._candidate_at_decision(
                             current,
                             concurrent_replay,
@@ -1682,8 +2201,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 row = session.scalar(
                     select(FieldAliasCandidateDecisionRow).where(
                         FieldAliasCandidateDecisionRow.candidate_id == candidate_id,
-                        FieldAliasCandidateDecisionRow.idempotency_key_hash
-                        == idempotency_key_hash,
+                        FieldAliasCandidateDecisionRow.idempotency_key_hash == idempotency_key_hash,
                     )
                 )
                 return self._decision_from_row(row) if row is not None else None
@@ -1707,9 +2225,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     session.scalars(
                         select(MemoryConflictFieldAliasCandidateRow.conflict_id).where(
                             MemoryConflictFieldAliasCandidateRow.tenant_id == tenant_id,
-                            MemoryConflictFieldAliasCandidateRow.candidate_id.in_(
-                                candidate_ids
-                            ),
+                            MemoryConflictFieldAliasCandidateRow.candidate_id.in_(candidate_ids),
                         )
                     ).all()
                 )
@@ -1769,8 +2285,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                 FieldAliasCandidateSourceRow.tenant_id == support.tenant_id,
                 FieldAliasCandidateSourceRow.run_id == support.run_id,
                 FieldAliasCandidateSourceRow.evidence_id == support.evidence_id,
-                FieldAliasCandidateSourceRow.binding_decision_id
-                == support.binding_decision_id,
+                FieldAliasCandidateSourceRow.binding_decision_id == support.binding_decision_id,
             )
         )
         if row is None or any(
@@ -1840,9 +2355,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
             submitted_at=cls._aware(row.submitted_at),
             updated_at=cls._aware(row.updated_at),
             reviewed_by=row.reviewed_by,
-            reviewed_at=(
-                cls._aware(row.reviewed_at) if row.reviewed_at is not None else None
-            ),
+            reviewed_at=(cls._aware(row.reviewed_at) if row.reviewed_at is not None else None),
             review_reason=row.review_reason,
             promoted_catalog_version=(
                 FieldSemanticCatalogVersion(row.promoted_catalog_version)
@@ -1900,9 +2413,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
                     normalized_text=str(item.get("normalized_text", "")),
                     relation=FieldContextRelation(str(item.get("relation", ""))),
                     max_distance=(
-                        int(item["max_distance"])
-                        if item.get("max_distance") is not None
-                        else None
+                        int(item["max_distance"]) if item.get("max_distance") is not None else None
                     ),
                     is_negative=bool(item.get("is_negative", False)),
                 )
@@ -2000,14 +2511,8 @@ class SQLAlchemyFieldAliasCandidateRepository:
     @staticmethod
     def _row_in_scope(row: FieldAliasCandidateRow, tenant_id: str | None) -> bool:
         if tenant_id is None:
-            return (
-                row.scope == FieldAliasCandidateScope.GLOBAL.value
-                and row.tenant_id is None
-            )
-        return (
-            row.scope == FieldAliasCandidateScope.TENANT.value
-            and row.tenant_id == tenant_id
-        )
+            return row.scope == FieldAliasCandidateScope.GLOBAL.value and row.tenant_id is None
+        return row.scope == FieldAliasCandidateScope.TENANT.value and row.tenant_id == tenant_id
 
     def _insert_do_nothing(
         self,
@@ -2021,7 +2526,7 @@ class SQLAlchemyFieldAliasCandidateRepository:
             statement = sqlite_insert(model).values(**values).on_conflict_do_nothing()
         else:
             raise WorkflowPersistenceError("Unsupported business database dialect")
-        return session.execute(statement).rowcount == 1
+        return session.scalar(statement.returning(literal(1))) == 1
 
     @staticmethod
     def _require_text(name: str, value: str) -> None:

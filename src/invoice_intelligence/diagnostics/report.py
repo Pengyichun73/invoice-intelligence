@@ -6,6 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from invoice_intelligence.diagnostics.remote_failure import (
+    remote_failure_kind,
+    remote_recovery_guidance,
+)
+from invoice_intelligence.diagnostics.schema import safe_schema_diagnostics
+
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _ROUTE = re.compile(r"^/[A-Za-z0-9_./{}:-]{1,255}$")
 _TIMESTAMP = re.compile(
@@ -20,6 +26,15 @@ _FIELDS = (
     "resource_type", "resource_id", "run_id", "document_id", "worker_id",
     "status_code", "attempt_count", "duration_ms", "model_version",
     "provider_version", "config_version", "index_version",
+    "failure_kind", "attempt_number", "max_attempts", "latency_ms", "request_sent",
+    "remote_status_code",
+    "queue_wait_ms",
+    "remote_error_code", "remote_error_type", "remote_request_id", "request_id",
+    "reference_error_code",
+    "failure_stage", "response_contract_valid", "retry_exhausted",
+    "artifact_id", "artifact_checksum", "artifact_status",
+    "source_type", "source_id", "batch_id", "protocol", "provider", "model",
+    "call_number",
 )
 _SOURCE_HINTS = {
     "ingestion": "src/invoice_intelligence/application/services/document_ingestion.py",
@@ -46,31 +61,64 @@ def safe_identifier(value: object, *, limit: int = 128) -> str | None:
     return value
 
 
-def _safe_event(raw: dict[str, Any]) -> dict[str, str | int | float | bool]:
-    event: dict[str, str | int | float | bool] = {}
+def _safe_event(raw: dict[str, Any]) -> dict[str, Any]:
+    event: dict[str, Any] = {}
     for name in _FIELDS:
         value = raw.get(name)
         if name == "timestamp":
             if isinstance(value, str) and _TIMESTAMP.fullmatch(value):
                 event[name] = value
-        elif name in {"status_code", "attempt_count", "validation_error_count"}:
+        elif name in {"status_code", "attempt_count", "validation_error_count",
+                      "attempt_number", "max_attempts", "remote_status_code", "call_number"}:
             if type(value) is int and 0 <= value <= 100_000:
                 event[name] = value
-        elif name == "duration_ms":
+        elif name in {"duration_ms", "latency_ms", "queue_wait_ms"}:
             if isinstance(value, (int, float)) and not isinstance(value, bool) and (
                 0 <= value <= 86_400_000
             ):
                 event[name] = value
-        elif name == "db_connection_invalidated":
+        elif name in {"db_connection_invalidated", "request_sent",
+                      "response_contract_valid", "retry_exhausted"}:
             if isinstance(value, bool):
                 event[name] = value
         elif name == "http_route":
             if isinstance(value, str) and _ROUTE.fullmatch(value):
                 event[name] = value
+        elif name == "failure_stage":
+            if isinstance(value, str) and value in {
+                         "structured_response_validation", "response_artifact_retention",
+                         "transport", "response_decode", "schema_validation",
+                         "response_validation"}:
+                event[name] = value
         else:
             safe = safe_identifier(value)
             if safe is not None:
                 event[name] = safe
+    diagnostics = safe_schema_diagnostics(raw.get("schema_diagnostics"))
+    if diagnostics:
+        event["schema_diagnostics"] = diagnostics
+    if raw.get("failure_stage") == "structured_response_validation":
+        event["failure_stage"] = "structured_response_validation"
+        errors = raw.get("validation_errors")
+        if isinstance(errors, list):
+            event["validation_error_count"] = min(len(errors), 8)
+            allowed_path = {"matches", "candidate_id", "field_path", "relation",
+                            "support_pattern_ids", "conflict_pattern_ids",
+                            "candidate_field_paths", "unknown"}
+            allowed_types = {"missing", "extra_forbidden", "literal_error", "string_type",
+                             "string_too_short", "string_too_long", "list_type", "too_long",
+                             "too_short", "int_type", "float_type", "bool_type", "dict_type",
+                             "value_error", "json_invalid", "model_type"}
+            if errors and isinstance(errors[0], dict):
+                first = errors[0]
+                if isinstance(first.get("path"), (list, tuple)):
+                    event["validation_error_path"] = ".".join(
+                        str(part) if (type(part) is int and 0 <= part <= 1000)
+                        or (isinstance(part, str) and part in allowed_path) else "unknown"
+                        for part in first["path"][:8]
+                    )
+                if isinstance(first.get("type"), str) and first["type"] in allowed_types:
+                    event["validation_error_type"] = first["type"]
     return event
 
 
@@ -78,6 +126,8 @@ def _failed(event: dict[str, str | int | float | bool]) -> bool:
     status_code = event.get("status_code")
     return (
         event.get("outcome") in {"failed", "failure", "error"}
+        or event.get("response_contract_valid") is False
+        or event.get("artifact_status") in {"failed", "scope_missing", "unconfigured"}
         or "error_code" in event
         or "error_type" in event
         or isinstance(status_code, int) and status_code >= 500
@@ -213,12 +263,18 @@ def build_packet(
             "absence of an event does not prove the stage did not run",
         ],
     }
+    kinds = tuple(dict.fromkeys(kind for event in chosen
+                                if (kind := remote_failure_kind(event)) is not None))
+    if kinds:
+        packet["remote_recovery"] = [remote_recovery_guidance(kind) for kind in kinds]
     while len(json.dumps(packet, ensure_ascii=False)) > max_chars and chosen:
         chosen.pop(0)
     if len(json.dumps(packet, ensure_ascii=False)) > max_chars:
         packet["facts"] = {"omitted": "output_budget"}
     if len(json.dumps(packet, ensure_ascii=False)) > max_chars:
         packet["first_failure"] = None
+    if len(json.dumps(packet, ensure_ascii=False)) > max_chars:
+        packet.pop("remote_recovery", None)
     if len(json.dumps(packet, ensure_ascii=False)) > max_chars:
         raise ValueError("diagnostic packet cannot fit the output budget")
     return packet

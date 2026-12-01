@@ -37,6 +37,77 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=_NAMING_CONVENTION)
 
 
+class ModelCallEventRow(Base):
+    __tablename__ = "model_call_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(64))
+    run_id: Mapped[str | None] = mapped_column(String(64))
+    trace_id: Mapped[str | None] = mapped_column(String(64))
+    operation: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    execution_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    call_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    estimated_cost: Mapped[float | None] = mapped_column(Float)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_model_calls_tenant_time", "tenant_id", "occurred_at"),
+        Index("ix_model_calls_tenant_run", "tenant_id", "run_id"),
+        Index("ix_model_calls_tenant_batch", "tenant_id", "batch_id"),
+        Index("ix_model_calls_tenant_source", "tenant_id", "source_type", "source_id"),
+    )
+
+
+class ModelDecisionEventRow(Base):
+    __tablename__ = "model_decision_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(64))
+    run_id: Mapped[str | None] = mapped_column(String(64))
+    operation: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposal_id: Mapped[str | None] = mapped_column(String(128))
+    evidence_id: Mapped[str | None] = mapped_column(String(128))
+    field_path: Mapped[str | None] = mapped_column(String(128))
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    candidate_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    blocker_codes: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_model_decisions_tenant_time", "tenant_id", "occurred_at"),
+        Index("ix_model_decisions_tenant_run", "tenant_id", "run_id"),
+        Index("ix_model_decisions_tenant_batch", "tenant_id", "batch_id"),
+        Index("ix_model_decisions_tenant_proposal", "tenant_id", "operation", "proposal_id"),
+    )
+
+
+class ModelHumanDecisionLinkRow(Base):
+    __tablename__ = "model_human_decision_links"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fact_type: Mapped[str] = mapped_column(String(64), primary_key=True)
+    fact_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    model_event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    revision: Mapped[int | None] = mapped_column(Integer)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_model_human_links_tenant_event", "tenant_id", "model_event_id"),)
+
+
 class TransactionCandidateRow(Base):
     __tablename__ = "transaction_candidates"
     candidate_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -118,15 +189,24 @@ class InvoiceBatchRow(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    __table_args__ = (UniqueConstraint("tenant_id", "idempotency_hash", name="uq_invoice_batch_key"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_hash", name="uq_invoice_batch_key"),
+    )
 
 
 class InvoiceBatchFileRow(Base):
     __tablename__ = "invoice_batch_files"
     file_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    batch_id: Mapped[str] = mapped_column(String(64), ForeignKey("invoice_batches.batch_id", ondelete="RESTRICT"), nullable=False, index=True)
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("invoice_batches.batch_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False)
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False
+    )
     ordinal: Mapped[int] = mapped_column(Integer(), nullable=False)
     filename: Mapped[str | None] = mapped_column(String(256), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -135,7 +215,9 @@ class InvoiceBatchFileRow(Base):
     groups_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     attempt_count: Mapped[int] = mapped_column(Integer(), nullable=False, default=0)
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -149,18 +231,31 @@ class InvoiceBatchFileRow(Base):
 class InvoiceBatchItemRow(Base):
     __tablename__ = "invoice_batch_items"
     item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    batch_id: Mapped[str] = mapped_column(String(64), ForeignKey("invoice_batches.batch_id", ondelete="RESTRICT"), nullable=False, index=True)
-    file_id: Mapped[str] = mapped_column(String(64), ForeignKey("invoice_batch_files.file_id", ondelete="RESTRICT"), nullable=False)
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("invoice_batches.batch_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    file_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("invoice_batch_files.file_id", ondelete="RESTRICT"), nullable=False
+    )
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     ordinal: Mapped[int] = mapped_column(Integer(), nullable=False)
     regions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     derived_pages_json: Mapped[list[dict[str, int]] | None] = mapped_column(JSON, nullable=True)
-    document_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=True)
-    run_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=True)
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=True
+    )
+    run_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=True
+    )
     run_attempt: Mapped[int] = mapped_column(Integer(), nullable=False, default=1)
     retry_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    __table_args__ = (UniqueConstraint("batch_id", "ordinal", name="uq_invoice_batch_item_ordinal"),)
+    __table_args__ = (
+        UniqueConstraint("batch_id", "ordinal", name="uq_invoice_batch_item_ordinal"),
+    )
 
 
 class StoredObjectRow(Base):
@@ -224,7 +319,9 @@ class ExtractionWorkItemRow(Base):
     __table_args__ = (
         Index("ix_extraction_work_run_kind_status", "run_id", "kind", "status"),
         UniqueConstraint(
-            "tenant_id", "kind", "idempotency_hash",
+            "tenant_id",
+            "kind",
+            "idempotency_hash",
             name="uq_extraction_work_idempotency",
         ),
     )
@@ -267,6 +364,65 @@ class ExtractionResultRow(Base):
     )
     result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ReviewRevisionRow(Base):
+    __tablename__ = "review_revisions"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    run_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    active_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot: Mapped[str] = mapped_column(String(64), nullable=False)
+    fields_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    baseline_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    impact_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    submission_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    submission_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    recovery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    example_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "key_hash", name="uq_review_revision_key"),
+        UniqueConstraint("tenant_id", "active_run_id", name="uq_review_revision_active"),
+        CheckConstraint("revision > 0", name="ck_review_revision_revision"),
+        CheckConstraint(
+            "status IN ('pending_review', 'submitted', 'completed')",
+            name="ck_review_revision_status",
+        ),
+        Index("ix_review_revision_run", "tenant_id", "run_id", "created_at"),
+    )
+
+
+class ReviewRevisionSourceRow(Base):
+    __tablename__ = "review_revision_sources"
+
+    task_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("review_revisions.task_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    example_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("reviewed_examples.example_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    admission_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (Index("ix_review_revision_source", "tenant_id", "example_id"),)
 
 
 class ReviewTaskRow(Base):
@@ -365,8 +521,12 @@ class FieldAliasAnnotationRow(Base):
 
     annotation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    run_id: Mapped[str] = mapped_column(String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False)
-    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False
+    )
     document_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     reviewer_id: Mapped[str] = mapped_column(String(128), nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -376,7 +536,9 @@ class FieldAliasAnnotationRow(Base):
     reason: Mapped[str] = mapped_column(String(512), nullable=False)
     candidate_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    __table_args__ = (Index("ix_field_alias_annotations_source", "tenant_id", "run_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_field_alias_annotations_source", "tenant_id", "run_id", "created_at"),
+    )
 
 
 class FieldAliasSuggestionJobRow(Base):
@@ -384,19 +546,29 @@ class FieldAliasSuggestionJobRow(Base):
 
     job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    run_id: Mapped[str] = mapped_column(String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False)
-    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("extraction_runs.run_id", ondelete="RESTRICT"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False
+    )
     requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
-    suggestions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    suggestions_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
     model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    __table_args__ = (Index("ix_field_alias_suggestion_jobs_pending", "status", "lease_expires_at", "created_at"),)
+    __table_args__ = (
+        Index("ix_field_alias_suggestion_jobs_pending", "status", "lease_expires_at", "created_at"),
+    )
 
 
 class HumanCorrectionRow(Base):
@@ -542,7 +714,7 @@ class CorrectionMemoryRow(Base):
     field_path: Mapped[str] = mapped_column(Text, nullable=False)
     schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
     event_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(Vector(1536), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(1024), nullable=False)
     is_reviewed: Mapped[bool] = mapped_column(Boolean, nullable=False)
     is_valid: Mapped[bool] = mapped_column(Boolean, nullable=False)
     occurrence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -627,6 +799,11 @@ class IndexVersionRow(Base):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     version: Mapped[str] = mapped_column(String(256), nullable=False)
     schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    projection_contract: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default="legacy_values_v1",
+    )
     dense_model_version_id: Mapped[str] = mapped_column(
         String(64),
         ForeignKey("model_versions.model_version_id", ondelete="RESTRICT"),
@@ -859,6 +1036,28 @@ class ReviewedExampleRow(Base):
             "last_seen_at",
         ),
     )
+
+
+class ExampleSchemaMigrationRow(Base):
+    __tablename__ = "example_schema_migrations"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    source_example_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("reviewed_examples.example_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    target_example_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("reviewed_examples.example_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    source_schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    migrated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class MemoryAdmissionDecisionRow(Base):
@@ -1390,6 +1589,34 @@ class FieldSemanticCatalogVersionRow(Base):
             postgresql_where=text("is_active"),
             sqlite_where=text("is_active = 1"),
         ),
+    )
+
+
+class FieldSemanticCatalogMergeRow(Base):
+    __tablename__ = "field_semantic_catalog_merges"
+
+    merge_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    catalog_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("field_semantic_catalog_versions.catalog_version_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_alias_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    source_decision_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    projected_alias_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key_hash", name="uq_catalog_merge_idempotency"),
+        CheckConstraint("status IN ('pending', 'ready')", name="ck_catalog_merge_status"),
     )
 
 
@@ -1997,7 +2224,10 @@ class FieldSemanticIndexProjectionRow(Base):
         ),
         Index(
             "ix_field_semantic_index_projections_lease",
-            "tenant_id", "index_version_id", "status", "lease_expires_at",
+            "tenant_id",
+            "index_version_id",
+            "status",
+            "lease_expires_at",
         ),
         Index(
             "ix_field_semantic_index_projections_queue",
@@ -2074,7 +2304,10 @@ class ExampleIndexProjectionRow(Base):
         ),
         Index(
             "ix_example_index_projections_lease",
-            "tenant_id", "index_version_id", "status", "lease_expires_at",
+            "tenant_id",
+            "index_version_id",
+            "status",
+            "lease_expires_at",
         ),
         Index(
             "ix_example_index_projections_queue",
@@ -2794,7 +3027,8 @@ class EvaluationReportArtifactRow(Base):
 
     artifact_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     evaluation_run_key: Mapped[str] = mapped_column(
-        String(64), ForeignKey("evaluation_runs.evaluation_run_key", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("evaluation_runs.evaluation_run_key", ondelete="RESTRICT"),
         nullable=False,
     )
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -2806,7 +3040,8 @@ class EvaluationReportArtifactRow(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "evaluation_run_key", "report_kind",
+            "evaluation_run_key",
+            "report_kind",
             name="uq_evaluation_report_run_kind",
         ),
         CheckConstraint(
@@ -2845,7 +3080,9 @@ class MemoryGovernanceAuditRow(Base):
             "'reject_field_alias', "
             "'disable_field_alias', 'delete_field_alias', 'resolve_conflict', 'dismiss_conflict', "
             "'disable_example', 'invalidate_schema', 'rebuild_index', "
-            "'submit_feedback')",
+            "'submit_feedback', 'revise_source_evidence', 'revise_reviewed_value', "
+            "'create_catalog_validation', 'issue_catalog_acceptance', "
+            "'create_memory_validation', 'issue_memory_acceptance', 'discard_field_catalog')",
             name="ck_memory_governance_audits_action",
         ),
         Index(
@@ -3004,7 +3241,8 @@ class MemoryBenefitJudgmentRow(Base):
     judgment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     run_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("memory_benefit_runs.run_id", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("memory_benefit_runs.run_id", ondelete="RESTRICT"),
         nullable=False,
     )
     case_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -3024,13 +3262,37 @@ class MemoryBenefitJudgmentRow(Base):
     )
 
 
+class MemoryBenefitCheckpointRow(Base):
+    __tablename__ = "memory_benefit_checkpoints"
+
+    checkpoint_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"), nullable=False
+    )
+    document_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    gold_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    dataset_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    bindings_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    judgments_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "document_id", name="uq_memory_benefit_checkpoint_document"),
+    )
+
+
 class MemoryGoldAnnotationRow(Base):
     __tablename__ = "memory_gold_annotations"
 
     annotation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     document_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("memory_gold_cases.document_id", ondelete="RESTRICT"),
+        String(36),
+        ForeignKey("memory_gold_cases.document_id", ondelete="RESTRICT"),
         nullable=False,
     )
     slot: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -3495,21 +3757,27 @@ class EvaluationJobRow(Base):
     job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     snapshot_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("evaluation_snapshots.snapshot_id", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("evaluation_snapshots.snapshot_id", ondelete="RESTRICT"),
         nullable=True,
     )
     dataset_key: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("evaluation_datasets.dataset_key", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("evaluation_datasets.dataset_key", ondelete="RESTRICT"),
     )
     dataset_id: Mapped[str | None] = mapped_column(String(128))
     evidence_class: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="diagnostic_only",
+        String(32),
+        nullable=False,
+        default="diagnostic_only",
     )
     suite: Mapped[str | None] = mapped_column(String(64))
     retrieval_policy_version: Mapped[str | None] = mapped_column(String(128))
     catalog_version: Mapped[str | None] = mapped_column(String(128))
     admission_policy_version: Mapped[str | None] = mapped_column(String(128))
     field_binding_policy_version: Mapped[str | None] = mapped_column(String(128))
+    index_content_digest: Mapped[str | None] = mapped_column(String(64))
+    index_isolated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     evaluation_run_id: Mapped[str | None] = mapped_column(String(128))
     dataset_version: Mapped[str] = mapped_column(String(128), nullable=False)
     schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -3560,7 +3828,8 @@ class EvaluationJobRow(Base):
             "(status = 'running' AND worker_id IS NOT NULL AND lease_token IS NOT NULL "
             "AND lease_expires_at IS NOT NULL) OR "
             "(status <> 'running' AND worker_id IS NULL AND lease_token IS NULL "
-            "AND lease_expires_at IS NULL)", name="ck_evaluation_job_lease",
+            "AND lease_expires_at IS NULL)",
+            name="ck_evaluation_job_lease",
         ),
         Index("ix_evaluation_jobs_queue", "status", "next_attempt_at", "lease_expires_at"),
     )
@@ -3570,13 +3839,15 @@ class MemoryBenefitJobCaseRow(Base):
     __tablename__ = "memory_benefit_job_cases"
 
     job_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
         primary_key=True,
     )
     ordinal: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     document_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("documents.document_id", ondelete="RESTRICT"),
+        String(36),
+        ForeignKey("documents.document_id", ondelete="RESTRICT"),
         nullable=False,
     )
 
@@ -3592,7 +3863,8 @@ class EvaluationScheduleRow(Base):
     schedule_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     snapshot_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("evaluation_snapshots.snapshot_id", ondelete="RESTRICT"),
+        String(64),
+        ForeignKey("evaluation_snapshots.snapshot_id", ondelete="RESTRICT"),
         nullable=False,
     )
     index_version: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -3614,8 +3886,10 @@ class EvaluationJobReportRow(Base):
 
     report_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     job_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
-        nullable=False, unique=True,
+        String(64),
+        ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
     )
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     metrics_json: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
@@ -3627,8 +3901,10 @@ class EvaluationJobArtifactRow(Base):
 
     artifact_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     job_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
-        nullable=False, unique=True,
+        String(64),
+        ForeignKey("evaluation_jobs.job_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
     )
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -3657,12 +3933,16 @@ class CodeHarnessTaskRow(Base):
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("tenant_id", "idempotency_key_hash", name="uq_code_harness_task_idempotency"),
+        UniqueConstraint(
+            "tenant_id", "idempotency_key_hash", name="uq_code_harness_task_idempotency"
+        ),
         Index("ix_code_harness_tasks_scope", "tenant_id", "repository_id", "status"),
     )
 
@@ -3717,7 +3997,9 @@ class CodeHarnessSnapshotRow(Base):
     versions_json: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     __table_args__ = (
-        UniqueConstraint("tenant_id", "repository_id", "revision", name="uq_code_harness_snapshot_revision"),
+        UniqueConstraint(
+            "tenant_id", "repository_id", "revision", name="uq_code_harness_snapshot_revision"
+        ),
     )
 
 
@@ -3793,7 +4075,9 @@ class CodeHarnessPostmortemRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     __table_args__ = (
         UniqueConstraint(
-            "tenant_id", "fingerprint", "version_scope",
+            "tenant_id",
+            "fingerprint",
+            "version_scope",
             name="uq_code_harness_postmortem_scope",
         ),
     )
@@ -3848,5 +4132,7 @@ class CodeHarnessProjectionRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     __table_args__ = (
-        UniqueConstraint("tenant_id", "snapshot_id", "index_version", name="uq_code_harness_projection"),
+        UniqueConstraint(
+            "tenant_id", "snapshot_id", "index_version", name="uq_code_harness_projection"
+        ),
     )

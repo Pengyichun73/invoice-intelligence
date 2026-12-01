@@ -22,6 +22,7 @@ from invoice_intelligence.application.ports.projection_lease import ProjectionLe
 from invoice_intelligence.application.services.field_semantic_catalog import (
     FieldSemanticCatalog,
 )
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.application.services.projection_heartbeat import projection_heartbeat
 from invoice_intelligence.domain.examples import (
     IndexProjectionStatus,
@@ -74,6 +75,7 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         batch_size: int = 32,
         privacy_telemetry: PrivacyTelemetry | None = None,
         integrity_verifier: IndexIntegrityVerifier | None = None,
+        model_call_recorder: ModelCallRecorder | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("Field semantic projection batch_size must be positive")
@@ -85,6 +87,7 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         self._batch_size = batch_size
         self._privacy_telemetry = privacy_telemetry
         self._integrity_verifier = integrity_verifier
+        self._model_calls = model_call_recorder
 
     async def register_index_version(
         self,
@@ -151,7 +154,9 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         )
         with span:
             return await self._project_pending(
-                tenant_id, index_version, limit=limit,
+                tenant_id,
+                index_version,
+                limit=limit,
                 worker_id=worker_id or f"api-projection:{uuid4().hex}",
                 lease_seconds=lease_seconds,
             )
@@ -174,14 +179,26 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         claimed = 0
         for _ in range(claim_limit):
             leases = await self._projections.claim_pending(
-                tenant_id, index_version, 1, worker_id, lease_seconds,
+                tenant_id,
+                index_version,
+                1,
+                worker_id,
+                lease_seconds,
             )
             if not leases:
                 break
             lease = leases[0]
             claimed += 1
             try:
-                await self._project_one(lease, lease_seconds)
+                if self._model_calls is not None:
+                    async with self._model_calls.bind(
+                        tenant_id,
+                        "index_projection",
+                        f"semantic:{index_version.value}:{lease.item.semantic_id}",
+                    ):
+                        await self._project_one(lease, lease_seconds)
+                else:
+                    await self._project_one(lease, lease_seconds)
             except Exception as exc:
                 failed += 1
                 await self._record_failure(lease, exc)
@@ -215,10 +232,12 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         if self._integrity_verifier is not None:
             try:
                 definitions = await self._catalog.list_definitions(
-                    tenant_id, catalog_version=record.catalog_version,
+                    tenant_id,
+                    catalog_version=record.catalog_version,
                 )
                 eligible = tuple(
-                    definition for definition in definitions
+                    definition
+                    for definition in definitions
                     if definition.is_valid
                     and definition.tenant_scope == tenant_id
                     and definition.schema_version == record.schema_version
@@ -230,9 +249,7 @@ class FieldSemanticIndexProjectionService[SchemaT]:
                 )
             except ValueError:
                 return False
-            expected_sources = {
-                task.semantic_id: task.source_fingerprint for task in tasks
-            }
+            expected_sources = {task.semantic_id: task.source_fingerprint for task in tasks}
             if not tasks or len(expected_sources) != len(tasks):
                 return False
             return await self._integrity_verifier.verify_field_semantics(
@@ -240,8 +257,54 @@ class FieldSemanticIndexProjectionService[SchemaT]:
             )
         return True
 
+    async def get_active_index_version(
+        self,
+        tenant_id: str,
+        schema_version: str,
+    ) -> FieldSemanticIndexVersionRecord | None:
+        return await self._projections.get_active_version(tenant_id, schema_version)
+
+    async def verified_index_digest(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        *,
+        catalog_version: str | None = None,
+        schema_version: str | None = None,
+    ) -> str | None:
+        record = await self._projections.get_version(tenant_id, index_version)
+        if record is None or not record.ready_for_activation or self._integrity_verifier is None:
+            return None
+        if (catalog_version is not None and record.catalog_version.value != catalog_version) or (
+            schema_version is not None and record.schema_version != schema_version
+        ):
+            return None
+        definitions = await self._catalog.list_definitions(
+            tenant_id,
+            catalog_version=record.catalog_version,
+        )
+        eligible = tuple(
+            d
+            for d in definitions
+            if d.is_valid
+            and d.tenant_scope == tenant_id
+            and d.schema_version == record.schema_version
+            and d.catalog_version == record.catalog_version
+        )
+        if len(eligible) != 18 or len({d.canonical_field_path for d in eligible}) != 18:
+            return None
+        sources = {
+            task.semantic_id: task.source_fingerprint
+            for task in (self._task_for_definition(tenant_id, d, index_version) for d in eligible)
+        }
+        return await self._integrity_verifier.verified_field_digest(
+            tenant_id, index_version, sources
+        )
+
     async def check_index_health(
-        self, tenant_id: str, index_version: IndexVersion,
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
     ) -> FieldSemanticIndexHealth:
         record = await self._projections.get_version(tenant_id, index_version)
         if record is None:
@@ -256,7 +319,8 @@ class FieldSemanticIndexProjectionService[SchemaT]:
             else:
                 try:
                     definitions = await self._catalog.list_definitions(
-                        tenant_id, catalog_version=record.catalog_version,
+                        tenant_id,
+                        catalog_version=record.catalog_version,
                     )
                     tasks = tuple(
                         self._task_for_definition(tenant_id, definition, index_version)
@@ -266,12 +330,16 @@ class FieldSemanticIndexProjectionService[SchemaT]:
                         and definition.schema_version == record.schema_version
                         and definition.catalog_version == record.catalog_version
                     )
-                    expected_sources = {
-                        task.semantic_id: task.source_fingerprint for task in tasks
-                    }
-                    matching = bool(tasks) and len(expected_sources) == len(tasks) and (
-                        await self._integrity_verifier.verify_field_semantics(
-                            tenant_id, index_version, expected_sources,
+                    expected_sources = {task.semantic_id: task.source_fingerprint for task in tasks}
+                    matching = (
+                        bool(tasks)
+                        and len(expected_sources) == len(tasks)
+                        and (
+                            await self._integrity_verifier.verify_field_semantics(
+                                tenant_id,
+                                index_version,
+                                expected_sources,
+                            )
                         )
                     )
                 except Exception as exc:
@@ -312,6 +380,11 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         self,
         tenant_id: str,
         index_version: IndexVersion,
+        *,
+        catalog_actor: str | None = None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+        restore_published_catalog: bool = False,
     ) -> None:
         """Switch the derived alias, then commit PostgreSQL as the authoritative version."""
 
@@ -323,10 +396,28 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         previous = await self._projections.get_active_version(tenant_id, record.schema_version)
         await self._index_store.switch_alias(tenant_id, index_version)
         try:
-            await self._projections.activate_version(tenant_id, index_version)
+            if restore_published_catalog:
+                await self._projections.activate_version(
+                    tenant_id,
+                    index_version,
+                    catalog_actor=catalog_actor,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                    restore_published_catalog=True,
+                )
+            else:
+                await self._projections.activate_version(
+                    tenant_id,
+                    index_version,
+                    catalog_actor=catalog_actor,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                )
         except Exception:
             if previous is not None and previous.index_version != index_version:
                 await self._index_store.switch_alias(tenant_id, previous.index_version)
+            elif previous is None:
+                await self._index_store.clear_alias(tenant_id)
             raise
 
     async def rebuild_index_version(
@@ -339,6 +430,19 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         count = await self._projections.reset_version(tenant_id, index_version)
         await self._index_store.delete_tenant(tenant_id, index_version)
         return count
+
+    async def clear_active_version(self, tenant_id: str, schema_version: str) -> None:
+        """首次发布失败时恢复无活动字段索引，不删除原有构建。"""
+        previous = await self._projections.get_active_version(tenant_id, schema_version)
+        if previous is None:
+            return
+        await self._index_store.clear_alias(tenant_id)
+        try:
+            await self._projections.clear_active_version(tenant_id, schema_version)
+        except Exception:
+            if previous is not None:
+                await self._index_store.switch_alias(tenant_id, previous.index_version)
+            raise
 
     async def invalidate_catalog(
         self,
@@ -379,7 +483,9 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         return await self._projections.delete_tenant(tenant_id)
 
     async def _project_one(
-        self, lease: ProjectionLease[FieldSemanticProjectionTask], lease_seconds: float,
+        self,
+        lease: ProjectionLease[FieldSemanticProjectionTask],
+        lease_seconds: float,
     ) -> None:
         task = lease.item
         if task.status is not IndexProjectionStatus.PROCESSING:
@@ -387,9 +493,14 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         document = self._document_for_task(task)
         async with projection_heartbeat(
             lambda: self._projections.renew_lease(
-                task.tenant_id, task.semantic_id, task.index_version,
-                lease.worker_id, lease.token, lease_seconds,
-            ), lease_seconds,
+                task.tenant_id,
+                task.semantic_id,
+                task.index_version,
+                lease.worker_id,
+                lease.token,
+                lease_seconds,
+            ),
+            lease_seconds,
         ):
             dense = await self._embed_dense(document.dense_index_text)
             sparse = await self._embed_sparse(document.sparse_index_text)
@@ -401,8 +512,12 @@ class FieldSemanticIndexProjectionService[SchemaT]:
             )
             await self._index_store.upsert((projection,))
         await self._projections.mark_projected(
-            task.tenant_id, task.semantic_id, task.index_version,
-            projection.projection_checksum, lease.worker_id, lease.token,
+            task.tenant_id,
+            task.semantic_id,
+            task.index_version,
+            projection.projection_checksum,
+            lease.worker_id,
+            lease.token,
         )
 
     async def _embed_dense(self, text: str) -> tuple[float, ...]:
@@ -453,12 +568,11 @@ class FieldSemanticIndexProjectionService[SchemaT]:
         index_version: IndexVersion,
     ) -> FieldSemanticProjectionTask:
         semantic_id = cls._semantic_id(tenant_id, definition)
-        approved_aliases, negative_aliases, context_anchors = (
-            cls._approved_projection_metadata(definition)
+        approved_aliases, negative_aliases, context_anchors = cls._approved_projection_metadata(
+            definition
         )
         projection_identity = (
-            f"field-semantic-projection\0{tenant_id}\0{semantic_id}\0"
-            f"{index_version.value}"
+            f"field-semantic-projection\0{tenant_id}\0{semantic_id}\0{index_version.value}"
         )
         projection_id = sha256(projection_identity.encode("utf-8")).hexdigest()
         return FieldSemanticProjectionTask(
@@ -588,9 +702,7 @@ class FieldSemanticIndexProjectionService[SchemaT]:
     def _source_fingerprint(cls, definition: FieldSemanticDefinition) -> str:
         if definition.tenant_scope is None or not definition.is_valid:
             raise ValueError("Only valid tenant catalog definitions may be fingerprinted")
-        aliases, negative_aliases, anchors = cls._approved_projection_metadata(
-            definition
-        )
+        aliases, negative_aliases, anchors = cls._approved_projection_metadata(definition)
         payload = cls._projection_source_payload(
             schema_version=definition.schema_version,
             document_type=definition.document_type,
@@ -649,11 +761,7 @@ class FieldSemanticIndexProjectionService[SchemaT]:
 
     @classmethod
     def _sectioned_text(cls, sections: tuple[tuple[str, object], ...]) -> str:
-        text = "\n".join(
-            item
-            for name, value in sections
-            for item in (name, cls._canonical(value))
-        )
+        text = "\n".join(item for name, value in sections for item in (name, cls._canonical(value)))
         lowered = text.casefold()
         if "base64," in lowered or "data:image" in lowered:
             raise ValueError("Field semantic index cannot contain inline image data")

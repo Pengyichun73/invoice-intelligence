@@ -1,5 +1,18 @@
 # Invoice Intelligence 企业案例 RAG 与不规则图片查询方案
 
+2026-11-28 工程修复及约定28组多分支贯通通过，工作区后端已离线部署，Ruff积欠清零。
+发票Entity、Schema、评分与Workflow路由保持；租约接管覆盖事实及Checkpointer，发布失败后可显式恢复再重试。
+本轮只使用合成票据和Provider替身，不能据此宣称真实准确率、记忆收益或生产就绪。
+部署、分层证据及剩余边界见[最终修复验收](docs/final-remediation-2026-11-27.md)。
+2026-11-27 日常流程调整为“字段映射与同义名审批 → 构建目录与索引 → 治理检查 → 人工确认发布”。
+Gold仅用于独立可选准确性评估；冷启动允许字段先行，案例未就绪则明确不启用案例记忆，已有记忆不得隐式关闭。
+不以同义名分数覆盖当前证据或硬冲突，评分规则保持。新旧凭证、部署及验收状态见[治理发布说明](docs/governance-release-2026-11-27.md)。
+
+当前逐项验收状态从[项目状态入口](docs/project-status.md)及
+[当前版本验收清单](docs/current-version-acceptance-2026-11-26.md)读取。
+本文保留方案和阶段性能力说明；历史记录须结合清单所列后续证据，不能覆盖 9 月隔离演练、
+10/21 配对激活及 11/26 实际提取结果，也不能将这些结果推定为生产已通过。
+
 ## 文件与对象存储方案
 
 系统提供 Local development 与 S3-compatible production Adapter。原始文件、渲染图片、派生文本
@@ -303,14 +316,14 @@ registered -> offline_evaluated -> shadow -> canary -> human_approved -> product
 | PaddleOCR HTTP Adapter 与多源比对 | 已实现 | 可选接入主 Workflow；OCR observation 不直接覆盖 Vision |
 | OIDC/JWT、可信租户与 RBAC | 受限可用 | 基础链路及 Training 的 `training:submit` 规则已实现；生产部署仍需独立验收 |
 | Human Review Task Service | 已实现 | claim/lease、转派、恢复、幂等提交和 Workflow resume 已具备 |
-| 索引重建与投影 Worker | 受限可用 | 两类队列已有租约到期、稳定 worker ID、续租、超时重领和迟到写入 fencing；尚缺隔离 PostgreSQL 双 Worker 与真实 Milvus 完整性演练 |
-| S3-compatible 对象存储 | 受限可用 | Adapter、checksum、presign、生命周期已实现；Compose DB 凭据链路仍阻塞生产启动 |
-| 自动离线评估调度 | 受限可用 | 诊断型 Snapshot/Job/Schedule、PostgreSQL queue、Stub Worker 与可选 HTTPS Suite Runner Adapter 已实现；远端执行及隔离证据未验收，诊断指标不能作为晋升证据 |
+| 索引重建与投影 Worker | 受限可用 | 两类队列具备租约、恢复和 fencing；9 月已完成隔离 PostgreSQL 双 Worker／真实 Milvus 演练，当前版本容量和长稳仍待验收 |
+| S3-compatible 对象存储 | 受限可用 | Adapter、checksum、presign、生命周期已实现；历史恢复演练未覆盖应用 S3 下载全链路，目标环境仍待验收 |
+| 自动离线评估调度 | 受限可用 | Snapshot/Job/Schedule、PostgreSQL queue、Worker 与可选 HTTPS Suite Runner Adapter 已实现；当前版本完整变体及证据链待复验，诊断指标不能作为晋升证据 |
 | 远程训练控制面 | 已实现为可选 Adapter | 默认 Stub fail closed；MLflow-compatible REST 需显式 endpoint、凭据和 artifact allowlist |
 | 模型晋升与回滚 | 受限可用 | 门禁事实从 Evaluation/Artifact/Version Registry 重载，审批/CAS/历史目标回滚受控；真实部署与自动晋升仍禁用 |
 | 独立财务 Domain | 受限可用 | 同租户完成 Run 校验和状态机已实现；仅提供 mock 外部 Provider |
 | 交易分析 Domain | 受限可用 | 同租户 completed Result 派生候选、幂等/CAS 已实现；规则仍是开发 Mock，历史候选需重新核验 |
-| Docker Compose | 受限可用 | 数据库 secret/DSN 已统一解析，Evaluation Worker 与 Scheduler 已接入队列；容器连接和生产安全演练尚未完成 |
+| Docker Compose | 受限可用 | 数据库 secret/DSN 已统一解析，Worker 与 Scheduler 已接入；已有开发环境健康运行记录，当前版本可追溯部署及生产验收尚未完成 |
 
 ## 12. 生产化分阶段计划
 
@@ -355,9 +368,9 @@ Training RBAC、Compose 数据库 secret/DSN、Transaction 来源/幂等/CAS 与
 ## 14. 主要剩余风险
 
 - OIDC/RBAC 及 Training 路由权限已实现，但生产身份与部署仍需独立验收；
-- Compose 数据库 password secret 已接入应用 DSN，但尚未验证容器端到端连接，当前部署不能称为生产就绪；
+- 开发环境已有数据库和容器运行证据，但当前源码、运行镜像、数据库 revision 及配置对应仍需按版本采集，不能以健康检查认定生产就绪；
 - Promotion 仅切换 PostgreSQL 注册状态，尚未接入真实模型部署；Transaction 规则仍为开发 Mock，历史候选需重新核验；
-- Evaluation Worker/Scheduler 可运行诊断型队列，但尚不能自动运行真实 Suite 变体评估；
+- Evaluation Worker/Scheduler 和 Suite Runner 已有实现，当前版本全变体执行、完整证据及代表性留出集效果仍待验收；
 - Milvus 是派生索引，必须持续验证 PostgreSQL 投影状态与 Alias 一致；
 - 租户删除、保留策略、密钥轮换和审计归档需要运营制度配套；
 - 远程模型的可用模型名、地域 Endpoint 和价格应以客户账户当时的官方目录为准；

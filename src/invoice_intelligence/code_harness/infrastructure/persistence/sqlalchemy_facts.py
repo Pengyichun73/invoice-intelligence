@@ -1,6 +1,7 @@
 """PostgreSQL persistence for immutable Harness execution facts."""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -8,11 +9,6 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from ...application.ports.facts import HarnessFactRepository
-from ...domain.errors import HarnessError, HarnessErrorCode
-from ...domain.patch_model import PatchProposal
-from ...domain.repository import RepositorySnapshot
-from ...domain.watchdog import WatchdogObservation
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CodeHarnessExecutionRow,
     CodeHarnessPatchRow,
@@ -20,15 +16,25 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CodeHarnessWatchdogRow,
 )
 
+from ...application.ports.facts import HarnessFactRepository
+from ...domain.errors import HarnessError, HarnessErrorCode
+from ...domain.patch_model import PatchProposal
+from ...domain.repository import RepositorySnapshot
+from ...domain.watchdog import WatchdogObservation
+
 
 class SQLAlchemyHarnessFactRepository(HarnessFactRepository):
     def __init__(self, engine: Engine) -> None:
         self._sessions = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
 
-    async def save_snapshot(self, snapshot: RepositorySnapshot, *, created_at: datetime) -> None:
-        await asyncio.to_thread(self._save_snapshot, snapshot, created_at)
+    async def save_snapshot(
+        self, snapshot: RepositorySnapshot, *, created_at: datetime
+    ) -> RepositorySnapshot:
+        return await asyncio.to_thread(self._save_snapshot, snapshot, created_at)
 
-    def _save_snapshot(self, snapshot: RepositorySnapshot, created_at: datetime) -> None:
+    def _save_snapshot(
+        self, snapshot: RepositorySnapshot, created_at: datetime
+    ) -> RepositorySnapshot:
         values = {
             "snapshot_id": snapshot.snapshot_id,
             "tenant_id": snapshot.tenant_id,
@@ -52,14 +58,38 @@ class SQLAlchemyHarnessFactRepository(HarnessFactRepository):
         try:
             with self._sessions.begin() as session:
                 existing = session.get(CodeHarnessSnapshotRow, snapshot.snapshot_id)
+                if existing is None:
+                    existing = session.scalar(
+                        select(CodeHarnessSnapshotRow).where(
+                            CodeHarnessSnapshotRow.tenant_id == snapshot.tenant_id,
+                            CodeHarnessSnapshotRow.repository_id == snapshot.repository_id,
+                            CodeHarnessSnapshotRow.revision == snapshot.revision,
+                        )
+                    )
                 if existing is not None:
-                    if not _same_snapshot(existing, values):
+                    if not _same_snapshot(
+                        existing, {**values, "snapshot_id": existing.snapshot_id}
+                    ):
                         raise HarnessError(HarnessErrorCode.SNAPSHOT_CAPTURE_CONFLICT)
-                    return
+                    return replace(snapshot, snapshot_id=existing.snapshot_id)
                 session.add(CodeHarnessSnapshotRow(**values))
+                session.flush()
+                return snapshot
         except HarnessError:
             raise
         except IntegrityError as exc:
+            with self._sessions() as session:
+                existing = session.scalar(
+                    select(CodeHarnessSnapshotRow).where(
+                        CodeHarnessSnapshotRow.tenant_id == snapshot.tenant_id,
+                        CodeHarnessSnapshotRow.repository_id == snapshot.repository_id,
+                        CodeHarnessSnapshotRow.revision == snapshot.revision,
+                    )
+                )
+                if existing is not None and _same_snapshot(
+                    existing, {**values, "snapshot_id": existing.snapshot_id}
+                ):
+                    return replace(snapshot, snapshot_id=existing.snapshot_id)
             raise HarnessError(HarnessErrorCode.SNAPSHOT_CAPTURE_CONFLICT) from exc
         except SQLAlchemyError as exc:
             raise HarnessError(HarnessErrorCode.HARD_FAILURE) from exc
@@ -222,24 +252,12 @@ class SQLAlchemyHarnessFactRepository(HarnessFactRepository):
 
 
 def _same_snapshot(row: CodeHarnessSnapshotRow, values: dict[str, Any]) -> bool:
-    return all(
-        getattr(row, key) == value
-        for key, value in values.items()
-        if key != "created_at"
-    )
+    return all(getattr(row, key) == value for key, value in values.items() if key != "created_at")
 
 
 def _same_patch(row: CodeHarnessPatchRow, values: dict[str, Any]) -> bool:
-    return all(
-        getattr(row, key) == value
-        for key, value in values.items()
-        if key != "created_at"
-    )
+    return all(getattr(row, key) == value for key, value in values.items() if key != "created_at")
 
 
 def _same_watchdog(row: CodeHarnessWatchdogRow, values: dict[str, Any]) -> bool:
-    return all(
-        getattr(row, key) == value
-        for key, value in values.items()
-        if key != "created_at"
-    )
+    return all(getattr(row, key) == value for key, value in values.items() if key != "created_at")

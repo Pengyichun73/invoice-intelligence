@@ -15,7 +15,15 @@ pytest-cache-files-*/
 .ruff_cache/
 .mypy_cache/
 .venv/
+.venv-*/
 venv/
+logs/
+frontend/dist/
+artifacts/
+references/
+.local/
+.superpowers/
+.tmp-*/
 dist/
 build/
 *.egg-info/

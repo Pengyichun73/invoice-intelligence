@@ -1,7 +1,7 @@
 """Read-only exact index over a controlled repository snapshot."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 from ...application.ports.code_index import (
     CodeContext,
@@ -39,7 +39,12 @@ class SnapshotCodeIndex:
             for edge in artifact.call_edges:
                 _assert_code_scope(edge, snapshot)
         self._symbols: tuple[_IndexedSymbol, ...] = tuple(
-            _IndexedSymbol(symbol, contents.get(symbol.file_path, b"")[symbol.byte_range.start : symbol.byte_range.end])
+            _IndexedSymbol(
+                symbol,
+                contents.get(symbol.file_path, b"")[
+                    symbol.byte_range.start : symbol.byte_range.end
+                ],
+            )
             for artifact in parsed
             for symbol in artifact.symbols
         )

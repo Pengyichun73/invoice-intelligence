@@ -1,9 +1,9 @@
 """A small deterministic runner for the fixed Harness stages."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from .state import HarnessStage, HarnessState
-
 
 StageHandler = Callable[[HarnessState], Awaitable[HarnessState]]
 
@@ -29,8 +29,8 @@ class HarnessRunner:
     async def run(self, state: HarnessState) -> HarnessState:
         current = state
         while True:
+            await asyncio.sleep(0)
             next_state = await self._handlers[current.stage](current)
             if next_state.stage is current.stage:
                 return next_state
             current = next_state
-

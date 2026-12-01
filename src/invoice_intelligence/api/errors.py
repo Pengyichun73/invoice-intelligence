@@ -51,7 +51,29 @@ def install_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(HarnessError, _harness_error)
 
 
-async def _bad_request(_: Request, error: Exception) -> JSONResponse:
+async def _bad_request(request: Request, error: Exception) -> JSONResponse:
+    reason_codes = {
+        "Selected OCR value box is not part of the saved evidence": (
+            "source_revision.value_reference_missing"
+        ),
+        "Selected OCR value does not match the reviewed value": (
+            "source_revision.reviewed_value_mismatch"
+        ),
+        "Selected label reference is not the saved label box": (
+            "source_revision.label_reference_missing"
+        ),
+        "Evidence observation was not saved for this Run": "source_revision.observation_missing",
+        "Source revision target field does not match the reviewed field": (
+            "source_revision.target_mismatch"
+        ),
+    }
+    _LOGGER.warning(
+        "API request rejected",
+        extra={
+            **_failure_log_fields(request, error, 400),
+            "error_code": reason_codes.get(str(error), "bad_request"),
+        },
+    )
     return _response(400, "bad_request", str(error))
 
 
@@ -69,11 +91,41 @@ async def _unauthorized(_: Request, error: Exception) -> JSONResponse:
     return response
 
 
-async def _conflict(_: Request, error: Exception) -> JSONResponse:
+async def _conflict(request: Request, error: Exception) -> JSONResponse:
+    reasons = {
+        "Accuracy publication acceptance required": "publication.acceptance_unavailable",
+        "Accuracy publication runtime changed": "publication.runtime_changed",
+    }
+    if str(error) in reasons:
+        _LOGGER.warning(
+            "Publication evidence conflict",
+            extra={
+                **_failure_log_fields(request, error, 409),
+                "error_code": reasons[str(error)],
+            },
+        )
     return _response(409, "conflict", str(error))
 
 
-async def _unprocessable(_: Request, error: Exception) -> JSONResponse:
+async def _unprocessable(request: Request, error: Exception) -> JSONResponse:
+    binding_reasons = {
+        "Selected OCR reference does not match the reviewed value": "review_binding.value_mismatch",
+        "Selected OCR association does not match the reviewed value": (
+            "review_binding.association_mismatch"
+        ),
+        "Selected OCR reference conflicts with the reviewed field": "review_binding.field_conflict",
+        "Selected OCR box is already assigned to a different field": "review_binding.shared_box",
+        "Selected OCR reference is outside the saved current scope": (
+            "review_binding.scope_mismatch"
+        ),
+    }
+    _LOGGER.warning(
+        "API review validation rejected",
+        extra={
+            **_failure_log_fields(request, error, 422),
+            "error_code": binding_reasons.get(str(error), "unprocessable_entity"),
+        },
+    )
     return _response(422, "unprocessable_entity", str(error))
 
 
@@ -82,8 +134,7 @@ async def _request_validation(request: Request, error: Exception) -> JSONRespons
     if isinstance(error, RequestValidationError):
         issues = error.errors()
         diagnostics = [
-            f"{'.'.join(str(part) for part in item['loc'])}:{item['type']}"
-            for item in issues[:10]
+            f"{'.'.join(str(part) for part in item['loc'])}:{item['type']}" for item in issues[:10]
         ]
     else:
         issues = []
@@ -126,9 +177,7 @@ async def _internal(request: Request, error: Exception) -> JSONResponse:
     return _response(500, "internal_server_error", "Internal server error")
 
 
-def _failure_log_fields(
-    request: Request, error: Exception, status_code: int
-) -> dict[str, object]:
+def _failure_log_fields(request: Request, error: Exception, status_code: int) -> dict[str, object]:
     context = getattr(request.state, "trusted_tenant_context", None)
     route = getattr(request.scope.get("route"), "path", None)
     started_at = getattr(request.state, "request_started_at", None)

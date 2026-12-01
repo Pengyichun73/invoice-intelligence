@@ -1,14 +1,19 @@
 """SQLAlchemy object lifecycle queue."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 from sqlalchemy import Engine, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from invoice_intelligence.application.errors import WorkflowPersistenceError
 from invoice_intelligence.domain.storage import ObjectKind, StoredObjectRecord, StoredObjectStatus
-from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import StoredObjectRow
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
+    IdempotencyRequestRow,
+    StoredObjectRow,
+)
 
 
 class SQLAlchemyStoredObjectRepository:
@@ -17,6 +22,108 @@ class SQLAlchemyStoredObjectRepository:
 
     async def register_available(self, record: StoredObjectRecord) -> None:
         await asyncio.to_thread(self._register_available, record)
+
+    async def retain_publication_evidence(
+        self, tenant_id: str, records: tuple[StoredObjectRecord, ...],
+        reference: dict[str, str], actor_id: str, reason: str,
+    ) -> None:
+        if not records or not actor_id.strip() or not reason.strip():
+            raise ValueError("Publication evidence retention requires audit context")
+        await asyncio.to_thread(
+            self._retain_publication_evidence, tenant_id, records, reference, actor_id, reason,
+        )
+
+    def _retain_publication_evidence(
+        self, tenant_id: str, records: tuple[StoredObjectRecord, ...],
+        reference: dict[str, str], actor_id: str, reason: str,
+    ) -> None:
+        now = datetime.now(UTC)
+        operation = "publication-retention:" + sha256(tenant_id.encode()).hexdigest()
+        request_hash = sha256(json.dumps(
+            [(item.object_id, item.checksum, item.revision) for item in records],
+            sort_keys=True,
+        ).encode()).hexdigest()
+        with self._sessions.begin() as session:
+            audit_key = reference["checksum"] + ":" + request_hash
+            if session.scalar(select(IdempotencyRequestRow.id).where(
+                IdempotencyRequestRow.operation == operation,
+                IdempotencyRequestRow.idempotency_key == audit_key,
+            )):
+                return
+            changes = []
+            for expected in sorted(records, key=lambda item: item.object_id):
+                row = session.scalar(select(StoredObjectRow).where(
+                    StoredObjectRow.tenant_id == tenant_id,
+                    StoredObjectRow.object_id == expected.object_id,
+                ).with_for_update())
+                if (row is None or expected.tenant_id != tenant_id
+                        or row.revision != expected.revision or row.checksum != expected.checksum
+                        or row.storage_uri != expected.storage_uri
+                        or row.size_bytes != expected.size_bytes
+                        or row.object_kind != expected.kind.value
+                        or row.media_type != expected.media_type
+                        or row.status not in {"available", "delete_pending"}
+                        or row.worker_id is not None or row.lease_expires_at is not None
+                        or row.delete_after is not None or row.deleted_at is not None):
+                    raise WorkflowPersistenceError(
+                        "Publication evidence retention snapshot changed"
+                    )
+                expiry = row.retention_until
+                if expiry is not None and expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=UTC)
+                if row.status == "delete_pending" and (expiry is None or expiry > now):
+                    raise WorkflowPersistenceError(
+                        "Publication evidence has an explicit deletion request"
+                    )
+                changes.append({
+                    "object_id": row.object_id, "checksum": row.checksum,
+                    "previous_revision": row.revision, "previous_status": row.status,
+                    "previous_retention_until": (row.retention_until.isoformat()
+                                                 if row.retention_until else None),
+                })
+                row.status = StoredObjectStatus.AVAILABLE.value
+                row.retention_until = datetime.max.replace(tzinfo=UTC)
+                row.revision += 1
+                row.updated_at = now
+                row.next_attempt_at = None
+            session.add(IdempotencyRequestRow(
+                operation=operation, idempotency_key=audit_key, request_hash=request_hash,
+                resource_id=reference["object_id"], status="completed",
+                response_json={
+                    "version": "publication-evidence-retention-v1", "tenant_id": tenant_id,
+                    "actor_id": actor_id, "reason": reason, "reference": reference,
+                    "objects": changes,
+                }, created_at=now, updated_at=now,
+            ))
+
+    async def list_for_document(
+        self, tenant_id: str, document_id: str, *, limit: int, created_before: datetime,
+    ) -> tuple[StoredObjectRecord, ...]:
+        if not 1 <= limit <= 64:
+            raise ValueError("Invalid artifact listing bound")
+
+        def read() -> tuple[StoredObjectRecord, ...]:
+            with self._sessions() as session:
+                rows = session.scalars(select(StoredObjectRow).where(
+                    StoredObjectRow.tenant_id == tenant_id,
+                    StoredObjectRow.parent_document_id == document_id,
+                    StoredObjectRow.object_kind == ObjectKind.DERIVED_TEXT.value,
+                    StoredObjectRow.created_at <= created_before,
+                ).order_by(StoredObjectRow.created_at.desc()).limit(limit)).all()
+                return tuple(self._to_domain(row) for row in rows)
+
+        return await asyncio.to_thread(read)
+
+    async def get(self, tenant_id: str, object_id: str) -> StoredObjectRecord | None:
+        def read() -> StoredObjectRecord | None:
+            with self._sessions() as session:
+                row = session.scalar(select(StoredObjectRow).where(
+                    StoredObjectRow.tenant_id == tenant_id,
+                    StoredObjectRow.object_id == object_id,
+                ))
+                return self._to_domain(row) if row is not None else None
+
+        return await asyncio.to_thread(read)
 
     def _register_available(self, record: StoredObjectRecord) -> None:
         now = datetime.now(UTC)

@@ -424,11 +424,13 @@ class SQLAlchemyReviewTaskRepository:
                             state_condition,
                         )
                         .values(**values)
+                        .execution_options(synchronize_session=False)
                     ),
                 )
                 if changed.rowcount != 1:
                     raise ResourceConflictError("Review task revision, lease, or status changed")
                 self._add_audit(session, audit)
+                session.expire(row)
                 row = session.get(ReviewTaskRow, review_id)
                 if row is None:
                     raise WorkflowPersistenceError("Updated review task was not found")

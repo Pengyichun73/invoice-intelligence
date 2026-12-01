@@ -5,6 +5,9 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
+from time import monotonic
+
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 
 from ..application.ports.code_index import (
     CodeContext,
@@ -13,16 +16,16 @@ from ..application.ports.code_index import (
     CodeQuery,
 )
 from ..application.ports.code_model import CodeGenerationRequest, CodeModel
+from ..application.ports.facts import HarnessFactRepository
+from ..application.ports.harness_observability import HarnessObservability
 from ..application.ports.parser import CodeParser, ParsedArtifact
 from ..application.ports.sandbox import SandboxExecutor, SandboxPolicy
+from ..application.services.repository_inspection import RepositoryInspectionService
 from ..domain.errors import HarnessError, HarnessErrorCode
-from ..domain.execution import HarnessTaskStatus
+from ..domain.execution import HarnessTaskStatus, harness_execution_id
 from ..domain.patch_model import PatchProposal
 from ..domain.repository import RepositorySnapshot, RepositorySource
 from ..domain.watchdog import WatchdogObservation, WatchdogOutcome
-from ..application.services.repository_inspection import RepositoryInspectionService
-from ..application.ports.facts import HarnessFactRepository
-from ..application.ports.harness_observability import HarnessObservability
 from ..infrastructure.patching.structured_patch import validate_patch
 from .policy import route_after_watchdog
 from .runner import HarnessRunner
@@ -37,22 +40,24 @@ class HarnessWorkflowDependencies:
     sources: Mapping[tuple[str, str], RepositorySource]
     parser: CodeParser | None = None
     code_index: CodeIndex | None = None
-    local_code_index_factory: Callable[
-        [RepositorySnapshot, tuple[ParsedArtifact, ...], Mapping[str, bytes]],
-        CodeIndex,
-    ] | None = None
+    local_code_index_factory: (
+        Callable[
+            [RepositorySnapshot, tuple[ParsedArtifact, ...], Mapping[str, bytes]],
+            CodeIndex,
+        ]
+        | None
+    ) = None
     code_model: CodeModel | None = None
     sandbox: SandboxExecutor | None = None
     sandbox_policy: SandboxPolicy | None = None
     observability: HarnessObservability | None = None
     facts: HarnessFactRepository | None = None
+    model_call_recorder: ModelCallRecorder | None = None
     # 仅用于单进程编排期间传递不可变快照；事实仍必须由持久化层保存。
     _snapshots: dict[
         str,
         tuple[RepositorySnapshot, Mapping[str, bytes], tuple[ParsedArtifact, ...]],
-    ] = field(
-        default_factory=dict, init=False, repr=False
-    )
+    ] = field(default_factory=dict, init=False, repr=False)
     _snapshot_indexes: dict[str, CodeIndex] = field(default_factory=dict, init=False, repr=False)
     _patches: dict[str, PatchProposal] = field(default_factory=dict, init=False, repr=False)
     _context_payloads: dict[str, tuple[CodeContext, ...]] = field(
@@ -99,7 +104,11 @@ class HarnessWorkflowService:
                 reason_code=HarnessErrorCode.BUDGET_EXHAUSTED,
             )
         try:
-            stage = HarnessStage(state.next_stage) if state.next_stage else HarnessStage.INSPECT_REPOSITORY
+            stage = (
+                HarnessStage(state.next_stage)
+                if state.next_stage
+                else HarnessStage.INSPECT_REPOSITORY
+            )
         except ValueError:
             return self._fail(state, HarnessErrorCode.HARD_FAILURE)
         return state.next(stage)
@@ -124,10 +133,12 @@ class HarnessWorkflowService:
             ):
                 return self._fail(state, HarnessErrorCode.TENANT_SCOPE_MISMATCH)
             if self._dependencies.facts is not None:
-                await self._dependencies.facts.save_snapshot(
+                saved_snapshot = await self._dependencies.facts.save_snapshot(
                     snapshot,
                     created_at=datetime.now(UTC),
                 )
+                if isinstance(saved_snapshot, RepositorySnapshot):
+                    snapshot = saved_snapshot
             if self._dependencies.parser is None:
                 return self._fail(state, HarnessErrorCode.PARSER_NOT_CONFIGURED)
             with self._span(state, "inspect_repository", "parser"):
@@ -187,9 +198,7 @@ class HarnessWorkflowService:
         try:
             with self._span(state, "retrieve_code_context", "code_index"):
                 query = CodeQuery(
-                    keyword=state.error_code.value
-                    if state.error_code
-                    else state.repository_id,
+                    keyword=state.error_code.value if state.error_code else state.repository_id,
                 )
                 hits = await code_index.search_structured(
                     scope=scope,
@@ -225,6 +234,9 @@ class HarnessWorkflowService:
         record = self._dependencies._snapshots.get(state.task_id)
         if record is None:
             return self._fail(state, HarnessErrorCode.SNAPSHOT_NOT_FOUND)
+        calls = self._dependencies.model_call_recorder
+        call_number = calls.begin_call() if calls is not None else 0
+        started_at = monotonic()
         try:
             with self._span(state, "generate_patch", "code_model"):
                 proposal = await self._dependencies.code_model.generate_patch(
@@ -241,7 +253,25 @@ class HarnessWorkflowService:
                     )
                 )
         except (HarnessError, OSError, TimeoutError, ValueError):
+            if calls is not None:
+                calls.record(
+                    call_number=call_number,
+                    operation="code_generate_patch",
+                    provider="code_model",
+                    model_version=state.versions.model_version,
+                    outcome="provider_error",
+                    latency_ms=(monotonic() - started_at) * 1000,
+                )
             return self._fail(state, HarnessErrorCode.MODEL_PROVIDER_NOT_CONFIGURED)
+        if calls is not None:
+            calls.record(
+                call_number=call_number,
+                operation="code_generate_patch",
+                provider="code_model",
+                model_version=state.versions.model_version,
+                outcome="success",
+                latency_ms=(monotonic() - started_at) * 1000,
+            )
         if proposal.tenant_id != state.tenant_id or proposal.repository_id != state.repository_id:
             return self._fail(state, HarnessErrorCode.TENANT_SCOPE_MISMATCH)
         if self._dependencies.facts is not None:
@@ -304,7 +334,7 @@ class HarnessWorkflowService:
             return self._fail(state, HarnessErrorCode.SANDBOX_UNAVAILABLE)
         if self._dependencies.facts is not None:
             await self._dependencies.facts.save_execution(
-                execution_id=_execution_id(state.task_id, state.attempt_count),
+                execution_id=harness_execution_id(state.task_id, state.attempt_count),
                 task_id=state.task_id,
                 attempt_id=f"{state.task_id}:{state.attempt_count}",
                 status="succeeded" if result.succeeded else "failed",
@@ -357,26 +387,16 @@ class HarnessWorkflowService:
                 HarnessStage.REPAIR_OR_FINISH,
                 status=HarnessTaskStatus.SUCCEEDED,
             )
-        repeated = (
-            len(state.error_signatures) >= 2
-            and state.error_signatures[-1] == state.error_signatures[-2]
-        )
         same_patch = (
             len(state.prior_patch_fingerprints) >= 2
-            and state.prior_patch_fingerprints[-1]
-            == state.prior_patch_fingerprints[-2]
+            and state.prior_patch_fingerprints[-1] == state.prior_patch_fingerprints[-2]
         )
         same_error = (
             len(state.error_signatures) >= 2
             and state.error_signatures[-1] == state.error_signatures[-2]
         )
-        materially_changed = (
-            not same_error
-            and (
-                state.changed_ast_fingerprint
-                or state.changed_symbols
-                or state.changed_diagnostics
-            )
+        materially_changed = not same_error and (
+            state.changed_ast_fingerprint or state.changed_symbols or state.changed_diagnostics
         )
         if state.error_code in {
             HarnessErrorCode.SANDBOX_NOT_CONFIGURED,
@@ -426,6 +446,21 @@ class HarnessWorkflowService:
         )
 
     async def _repair_or_finish(self, state: HarnessState) -> HarnessState:
+        if (
+            state.status
+            not in {
+                HarnessTaskStatus.SUCCEEDED,
+                HarnessTaskStatus.QUARANTINED,
+                HarnessTaskStatus.FAILED,
+            }
+            and state.attempt_count >= state.budget.max_attempts
+        ):
+            state = state.next(
+                HarnessStage.REPAIR_OR_FINISH,
+                status=HarnessTaskStatus.QUARANTINED,
+                error_code=HarnessErrorCode.BUDGET_EXHAUSTED,
+                reason_code=HarnessErrorCode.BUDGET_EXHAUSTED,
+            )
         if state.status in {
             HarnessTaskStatus.SUCCEEDED,
             HarnessTaskStatus.QUARANTINED,
@@ -437,9 +472,7 @@ class HarnessWorkflowService:
             self._dependencies._context_payloads.pop(state.task_id, None)
             return state
         try:
-            next_stage = HarnessStage(
-                state.next_stage or HarnessStage.RETRIEVE_CODE_CONTEXT.value
-            )
+            next_stage = HarnessStage(state.next_stage or HarnessStage.RETRIEVE_CODE_CONTEXT.value)
         except ValueError:
             return self._fail(state, HarnessErrorCode.HARD_FAILURE)
         return state.next(
@@ -492,11 +525,7 @@ class HarnessWorkflowService:
 
 def _stable_signature(code: str, diagnostics: tuple[str, ...]) -> str:
     normalized = "|".join(item.strip()[:256] for item in diagnostics)
-    return sha256(f"{code}|{normalized}".encode("utf-8")).hexdigest()
-
-
-def _execution_id(task_id: str, attempt_count: int) -> str:
-    return sha256(f"{task_id}|{attempt_count}".encode("utf-8")).hexdigest()
+    return sha256(f"{code}|{normalized}".encode()).hexdigest()
 
 
 def _error_code(value: str | None) -> HarnessErrorCode:

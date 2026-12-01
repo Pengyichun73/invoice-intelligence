@@ -6,6 +6,7 @@ from invoice_intelligence.application.ports.capabilities import (
     ProviderCapability,
     ProviderCapabilityManifest,
 )
+from invoice_intelligence.infrastructure.embeddings.local_bge import LocalBGEEmbeddingProvider
 from invoice_intelligence.infrastructure.embeddings.openai import OpenAIEmbeddingProvider
 from invoice_intelligence.infrastructure.indexing.milvus_examples import (
     MilvusExampleIndexStore,
@@ -21,6 +22,7 @@ from invoice_intelligence.infrastructure.qwen.memory_quality import (
 from invoice_intelligence.infrastructure.qwen.query_rewrite import QwenQueryRewriteProvider
 from invoice_intelligence.infrastructure.qwen.reranking import QwenRerankingProvider
 from invoice_intelligence.infrastructure.qwen.vision import QwenVisionExtractionProvider
+from invoice_intelligence.infrastructure.reranking.local_bge import LocalBGERerankingProvider
 from invoice_intelligence.infrastructure.vision.openai import OpenAIVisionExtractionProvider
 
 
@@ -65,12 +67,20 @@ BUILTIN_PROVIDER_CAPABILITIES = MappingProxyType(
             "openai_embedding",
             ProviderCapability.DENSE_EMBEDDING,
         ),
+        LocalBGEEmbeddingProvider: _manifest(
+            "local_bge_embedding",
+            ProviderCapability.DENSE_EMBEDDING,
+        ),
         QwenDenseEmbeddingProvider: _manifest(
             "qwen_embedding",
             ProviderCapability.DENSE_EMBEDDING,
         ),
         QwenRerankingProvider: _manifest(
             "qwen_reranking",
+            ProviderCapability.RERANKING,
+        ),
+        LocalBGERerankingProvider: _manifest(
+            "local_bge_reranking",
             ProviderCapability.RERANKING,
         ),
         QwenQueryRewriteProvider: _manifest(

@@ -3,11 +3,10 @@
 import hmac
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Callable
 
 from invoice_intelligence.application.errors import TrainingDataError
 from invoice_intelligence.application.ports.examples import ReviewedExampleRepository
@@ -159,10 +158,7 @@ class TrainingDatasetExportService:
             cross_tenant,
             now,
         )
-        profiles = {
-            tenant_id: self._redactor.training_profile(tenant_id)
-            for tenant_id in tenants
-        }
+        profiles = {tenant_id: self._redactor.training_profile(tenant_id) for tenant_id in tenants}
         if any(profile.strategy == "none" for profile in profiles.values()):
             raise TrainingDataError("Training export forbids the none redaction strategy")
 
@@ -539,7 +535,7 @@ class TrainingDatasetExportService:
             cluster = assignments.get((example.tenant_id, example.template_fingerprint))
             if cluster is None or cohort_id is None:
                 raise TrainingDataError("Cross-tenant template cluster assignment is incomplete")
-            return f"sha256:{sha256(f'{cohort_id}\0{cluster}'.encode('utf-8')).hexdigest()}"
+            return f"sha256:{sha256(f'{cohort_id}\0{cluster}'.encode()).hexdigest()}"
         return self._redactor.redact_training_identifier(
             example.tenant_id,
             example.template_fingerprint,
@@ -656,11 +652,9 @@ class TrainingDatasetExportService:
             ).hexdigest()
             split = self._split_for_group(group_fingerprint)
             record_fingerprint = sha256(
-                f"{dataset_fingerprint}\0{item.fingerprint}\0{split.value}".encode("utf-8")
+                f"{dataset_fingerprint}\0{item.fingerprint}\0{split.value}".encode()
             ).hexdigest()
-            record_id = sha256(
-                f"training-record\0{record_fingerprint}".encode("utf-8")
-            ).hexdigest()
+            record_id = sha256(f"training-record\0{record_fingerprint}".encode()).hexdigest()
             records.append(
                 TrainingDatasetRecord(
                     record_id=record_id,
@@ -683,7 +677,7 @@ class TrainingDatasetExportService:
             (
                 f"{self._split_policy.salt_version}\0"
                 f"{self._split_policy.rule_version}\0{group_fingerprint}"
-            ).encode("utf-8"),
+            ).encode(),
             sha256,
         ).digest()
         value = int.from_bytes(digest[:8], "big") / 2**64

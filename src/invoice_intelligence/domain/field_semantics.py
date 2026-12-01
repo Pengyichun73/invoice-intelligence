@@ -15,6 +15,11 @@ from invoice_intelligence.domain.examples import (
     RetrievalScore,
     SparseVector,
 )
+from invoice_intelligence.domain.field_patterns import (
+    FieldPatternMatchReference,
+    FieldPatternReference,
+)
+from invoice_intelligence.domain.semantic_context import SemanticContext
 
 
 class FieldAliasStatus(StrEnum):
@@ -567,9 +572,7 @@ class FieldSemanticPromptCatalog:
         _require_normalized("schema_version", self.schema_version)
         if not self.definitions:
             raise ValueError("Field semantic prompt catalog must contain definitions")
-        scopes = tuple(
-            (item.document_type, item.canonical_field_path) for item in self.definitions
-        )
+        scopes = tuple((item.document_type, item.canonical_field_path) for item in self.definitions)
         if len(scopes) != len(set(scopes)):
             raise ValueError("Field semantic prompt definitions must have unique scopes")
 
@@ -662,9 +665,7 @@ class FieldSemanticVectorProjection:
                 if token_index < 0 or token_index <= previous_index:
                     raise ValueError("Sparse token indexes must be non-negative and ordered")
                 if not math.isfinite(weight) or weight < 0.0:
-                    raise ValueError(
-                        "Sparse embedding weights must be finite and non-negative"
-                    )
+                    raise ValueError("Sparse embedding weights must be finite and non-negative")
                 previous_index = token_index
 
 
@@ -789,9 +790,7 @@ class FieldSemanticIndexVersionRecord:
             self.invalidated_at is not None or self.invalidated_reason is not None
         ):
             raise ValueError("Valid index versions cannot carry invalidation metadata")
-        if not self.is_valid and (
-            self.invalidated_at is None or self.invalidated_reason is None
-        ):
+        if not self.is_valid and (self.invalidated_at is None or self.invalidated_reason is None):
             raise ValueError("Invalid index versions require invalidation metadata")
 
     @property
@@ -824,6 +823,8 @@ class FieldBindingDecisionSummary:
     top2_score: float | None
     score_margin: float | None
     requires_review: bool
+    component_scores: tuple[tuple[str, float], ...] = ()
+    score_candidate_path: str | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -840,6 +841,9 @@ class FieldBindingDecisionSummary:
                 self.selected_canonical_field_path,
             )
         _require_unique_text("binding reason code", self.reason_codes)
+        binding_score_components(self.component_scores)
+        if self.score_candidate_path is not None:
+            _require_normalized("score candidate field", self.score_candidate_path)
         if not self.reason_codes:
             raise ValueError("Binding decision summaries require a reason code")
         for name, score in (
@@ -856,11 +860,93 @@ class FieldBindingDecisionSummary:
             if (
                 self.selected_canonical_field_path is not None
                 or self.requires_review
-                or self.authority is not FieldBindingDecisionAuthority.HUMAN_REVIEWER
+                or (
+                    self.authority is not FieldBindingDecisionAuthority.HUMAN_REVIEWER
+                    and not {
+                        "field_binding.explicit_non_target_contact",
+                        "field_binding.explicit_non_target_sequence",
+                        "field_binding.current_detail_column_without_total",
+                    }.intersection(self.reason_codes)
+                )
             ):
                 raise ValueError("Ignored bindings cannot select a field or require review")
         elif self.selected_canonical_field_path is not None or not self.requires_review:
             raise ValueError("Non-accepted binding summaries must remain unselected")
+
+
+@dataclass(frozen=True, slots=True)
+class FieldValueAssociation:
+    """有界当前图候选；排序分不是正确概率。"""
+
+    field_path: str
+    value_box: tuple[int, int, int, int]
+    value_text: str
+    source_scope: str
+    relation: str
+    ranking_score: float
+    reason_codes: tuple[str, ...] = ()
+    semantic_context: SemanticContext | None = None
+    geometry_score: float = 0.0
+    text_match_score: float = 0.0
+    type_compatibility_score: float = 0.0
+    structure_score: float = 0.0
+    region_score: float = 0.0
+    competition_penalty: float = 0.0
+    layout_association_score: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("field_path", "value_text", "source_scope", "relation"):
+            _require_normalized(name, getattr(self, name))
+        if self.relation not in {"inline", "adjacent", "summary"}:
+            raise ValueError("Unsupported association relation")
+        if len(self.value_box) != 4 or any(
+            not isinstance(value, int) or isinstance(value, bool) for value in self.value_box
+        ):
+            raise ValueError("Association value_box requires four integers")
+        left, top, right, bottom = self.value_box
+        if min(self.value_box) < 0 or right <= left or bottom <= top:
+            raise ValueError("Association value_box must have positive area")
+        _require_score("association ranking_score", self.ranking_score)
+        for name, score in (
+            ("geometry_score", self.geometry_score),
+            ("text_match_score", self.text_match_score),
+            ("type_compatibility_score", self.type_compatibility_score),
+            ("structure_score", self.structure_score),
+            ("region_score", self.region_score),
+            ("competition_penalty", self.competition_penalty),
+            ("layout_association_score", self.layout_association_score),
+        ):
+            _require_score(name, score)
+        _require_unique_text("association reason code", self.reason_codes)
+        if self.semantic_context and any(
+            c.source_scope != self.source_scope for c in self.semantic_context.components
+        ):
+            raise ValueError("Association semantic scope mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewOCRBox:
+    """当前范围的真实OCR框；可展示和人工选取，不是自动关联证明。"""
+
+    reference_id: str
+    text: str
+    bounding_box: tuple[int, int, int, int]
+    source_scope: str
+    kind: str = "text"
+    verified: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("reference_id", "text", "source_scope"):
+            _require_normalized(name, getattr(self, name))
+        if self.kind not in {"text", "role_title", "column_header", "summary", "label"}:
+            raise ValueError("Invalid review OCR box kind")
+        box = self.bounding_box
+        if len(box) != 4 or any(type(v) is not int for v in box):
+            raise ValueError("Review OCR box requires integer coordinates")
+        if min(box) < 0 or box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError("Review OCR box requires positive area")
+        if type(self.verified) is not bool:
+            raise ValueError("Invalid review OCR verification status")
 
 
 @dataclass(frozen=True, slots=True)
@@ -879,8 +965,30 @@ class FieldBindingEvidence:
     context_observations: tuple[FieldContextObservation, ...] = ()
     candidate_field_paths: tuple[str, ...] = ()
     binding_decision: FieldBindingDecisionSummary | None = None
+    current_value_text: str | None = None
+    current_value_box: tuple[int, int, int, int] | None = None
+    current_value_source: str | None = None
+    current_value_unique: bool = False
+    association_verified: bool = False
+    association_reason_codes: tuple[str, ...] = ()
+    association_candidates: tuple[FieldValueAssociation, ...] = ()
+    role_support: tuple[str, ...] = ()
+    role_conflicts: tuple[str, ...] = ()
+    pattern_references: tuple[FieldPatternReference, ...] = ()
+    pattern_matches: tuple[FieldPatternMatchReference, ...] = ()
+    local_region_box: tuple[int, int, int, int] | None = None
+    local_region_anchor_ids: tuple[str, ...] = ()
+    local_region_verified: bool = False
+    local_region_reason_codes: tuple[str, ...] = ()
+    review_ocr_boxes: tuple[ReviewOCRBox, ...] = ()
+    structure_anchors: tuple[ReviewOCRBox, ...] = ()
+    semantic_context: SemanticContext | None = None
+    human_selected_ocr_reference: str | None = None
+    human_association_confirmed: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.human_association_confirmed) is not bool:
+            raise ValueError("Invalid human association confirmation status")
         for name, value in (
             ("evidence_id", self.evidence_id),
             ("document_id", self.document_id),
@@ -901,6 +1009,21 @@ class FieldBindingEvidence:
             left, top, right, bottom = self.bounding_box
             if min(self.bounding_box) < 0 or right <= left or bottom <= top:
                 raise ValueError("Field binding bounding_box must have positive area")
+        if self.current_value_text is not None:
+            _require_normalized("current_value_text", self.current_value_text)
+        if self.current_value_box is not None:
+            left, top, right, bottom = self.current_value_box
+            if min(self.current_value_box) < 0 or right <= left or bottom <= top:
+                raise ValueError("Current value bounding_box must have positive area")
+        if self.current_value_source is not None:
+            _require_normalized("current_value_source", self.current_value_source)
+        if self.current_value_unique and (
+            self.current_value_text is None
+            or self.current_value_box is None
+            or self.bounding_box is None
+            or self.current_value_source is None
+        ):
+            raise ValueError("Unique current value requires located label and value evidence")
         observations = tuple(
             (
                 item.normalized_text,
@@ -912,6 +1035,47 @@ class FieldBindingEvidence:
         if len(observations) != len(set(observations)):
             raise ValueError("Field binding context observations must be unique")
         _require_unique_text("candidate field path", self.candidate_field_paths)
+        for name in ("association_reason_codes", "role_support", "role_conflicts"):
+            _require_unique_text(name, getattr(self, name))
+        if len(self.association_candidates) > 24:
+            raise ValueError("Association candidates exceed the bounded contract")
+        if len(self.pattern_references) > 12:
+            raise ValueError("Pattern references exceed the bounded contract")
+        if len(self.pattern_matches) > 24:
+            raise ValueError("Pattern matches exceed the bounded contract")
+        if len(self.review_ocr_boxes) > 256 or len(self.structure_anchors) > 24:
+            raise ValueError("Review OCR context exceeds bounds")
+        _require_unique_text(
+            "review OCR references",
+            tuple(b.reference_id for b in self.review_ocr_boxes),
+        )
+        if len({b.source_scope for b in (*self.review_ocr_boxes, *self.structure_anchors)}) > 1:
+            raise ValueError("Review OCR boxes must share one current source scope")
+        if self.semantic_context is not None:
+            scopes = {b.source_scope for b in (*self.review_ocr_boxes, *self.structure_anchors)}
+            scopes.update(c.source_scope for c in self.semantic_context.components)
+            if len(scopes) > 1:
+                raise ValueError("Semantic context must share current source scope")
+        if self.human_selected_ocr_reference is not None and (
+            self.human_selected_ocr_reference not in {b.reference_id for b in self.review_ocr_boxes}
+        ):
+            raise ValueError("Human selection must reference a saved current OCR box")
+        _require_unique_text("local region anchors", self.local_region_anchor_ids)
+        _require_unique_text("local region reasons", self.local_region_reason_codes)
+        if len(self.local_region_anchor_ids) > 24:
+            raise ValueError("Local region anchors exceed the bounded contract")
+        if self.local_region_box is not None:
+            left, top, right, bottom = self.local_region_box
+            if min(self.local_region_box) < 0 or right <= left or bottom <= top:
+                raise ValueError("Local region bounding_box must have positive area")
+        if self.local_region_verified and (
+            self.local_region_box is None or not self.local_region_anchor_ids
+        ):
+            raise ValueError("Verified local region requires bounds and current anchors")
+        if self.association_verified and (
+            not self.current_value_unique or not self.association_candidates or self.role_conflicts
+        ):
+            raise ValueError("Verified association requires unique current evidence")
         if self.binding_decision is not None:
             if self.binding_decision.evidence_id != self.evidence_id:
                 raise ValueError("Binding decision summary must reference this evidence")
@@ -928,6 +1092,8 @@ class FieldBindingReviewDecision:
     selected_canonical_field_path: str | None
     reason: str
     action: Literal["map", "ignore"] = "map"
+    selected_association_index: int | None = None
+    selected_ocr_reference: str | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -936,12 +1102,27 @@ class FieldBindingReviewDecision:
         ):
             _require_normalized(name, value)
         if self.action == "map":
-            _require_normalized("selected_canonical_field_path", self.selected_canonical_field_path or "")
+            _require_normalized(
+                "selected_canonical_field_path", self.selected_canonical_field_path or ""
+            )
         elif self.action == "ignore":
             if self.selected_canonical_field_path is not None:
                 raise ValueError("Ignored label cannot select a canonical field")
         else:
             raise ValueError("Unknown field binding review action")
+        if self.selected_association_index is not None and (
+            isinstance(self.selected_association_index, bool)
+            or not isinstance(self.selected_association_index, int)
+            or not 0 <= self.selected_association_index < 24
+            or self.action != "map"
+        ):
+            raise ValueError("Invalid selected current association")
+        if self.selected_ocr_reference is not None:
+            if not isinstance(self.selected_ocr_reference, str):
+                raise ValueError("Invalid selected OCR reference")
+            _require_normalized("selected OCR reference", self.selected_ocr_reference)
+            if self.action != "map" or self.selected_association_index is not None:
+                raise ValueError("OCR reference and association index are mutually exclusive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1102,6 +1283,18 @@ class FieldBindingDecision:
             )
             if not selected.rules_passed:
                 raise ValueError("Accepted bindings must pass deterministic rules")
+        elif self.status is FieldBindingStatus.IGNORED:
+            if (
+                self.selected_canonical_field_path is not None
+                or self.requires_review
+                or self.candidates
+                or not {
+                    "field_binding.explicit_non_target_contact",
+                    "field_binding.explicit_non_target_sequence",
+                    "field_binding.current_detail_column_without_total",
+                }.intersection(self.reason_codes)
+            ):
+                raise ValueError("Ignored bindings require explicit current non-target evidence")
         elif self.selected_canonical_field_path is not None or not self.requires_review:
             raise ValueError("Non-accepted bindings must remain unselected for review")
         if self.status is FieldBindingStatus.REVIEW_REQUIRED and not self.candidates:
@@ -1126,7 +1319,50 @@ class FieldBindingDecision:
             top2_score=self.top2_score,
             score_margin=self.score_margin,
             requires_review=self.requires_review,
+            component_scores=(
+                tuple(
+                    zip(
+                        ("alias", "context", "position", "value_type", "retrieval", "rerank"),
+                        (
+                            self.candidates[0].alias_match_score,
+                            self.candidates[0].context_match_score,
+                            self.candidates[0].position_match_score,
+                            self.candidates[0].value_type_match_score,
+                            self.candidates[0].retrieval_rank_score,
+                            self.candidates[0].rerank_rank_score,
+                        ),
+                        strict=True,
+                    )
+                )
+                if self.candidates
+                else ()
+            ),
+            score_candidate_path=self.candidates[0].canonical_field_path
+            if self.candidates
+            else None,
         )
+
+
+def binding_score_components(value: object) -> tuple[tuple[str, float], ...]:
+    """只允许六项有界分数，不保存向量、召回正文或业务值。"""
+    if not isinstance(value, (list, tuple)) or len(value) > 6:
+        raise ValueError("Binding score components must be bounded")
+    output = []
+    allowed = {"alias", "context", "position", "value_type", "retrieval", "rerank"}
+    for item in value:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or item[0] not in allowed
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], (int, float))
+        ):
+            raise ValueError("Binding score component invalid")
+        _require_score(item[0], item[1])
+        output.append((item[0], float(item[1])))
+    if len({item[0] for item in output}) != len(output):
+        raise ValueError("Binding score components must be unique")
+    return tuple(output)
 
 
 def normalize_field_label(value: str) -> str:
@@ -1135,8 +1371,7 @@ def normalize_field_label(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     punctuation_normalized = "".join(
         " "
-        if character.isspace()
-        or unicodedata.category(character).startswith(("P", "C"))
+        if character.isspace() or unicodedata.category(character).startswith(("P", "C"))
         else character
         for character in normalized
     )
@@ -1160,13 +1395,42 @@ def compact_field_label(value: str) -> str:
     )
 
 
+def field_label_matches(field_path: str, observed: str, expected: str) -> bool:
+    """日期后缀受控等价；业务前缀和其他字段仍精确匹配。"""
+    left, right = compact_field_label(observed), compact_field_label(expected)
+    if left == right:
+        return True
+    prefix = {"bookkeeping_datetime": "入账", "invoice_date": "开票"}.get(field_path)
+    if prefix is None:
+        return False
+    labels = {prefix + suffix for suffix in ("日期", "时间")}
+    return left in labels and right in labels
+
+
+def is_non_target_contact_label(value: str) -> bool:
+    """只排除18字段之外的明确联系、税号和银行标签，不过滤模糊业务标签。"""
+    label = value.translate(str.maketrans("：＝", ":=")).split(":", 1)[0].split("=", 1)[0]
+    return compact_field_label(label) in {
+        "电话",
+        "联系电话",
+        "电话号码",
+        "地址",
+        "联系地址",
+        "通讯地址",
+        "地址电话",
+        "开户行及账号",
+        "开户行及帐号",
+        "开户银行及账号",
+        "开户银行及帐号",
+        "纳税人识别号",
+        "纳税人识别号码",
+    }
+
+
 def canonical_field_path_template(field_path: str) -> str:
     """Replace runtime array indexes with the stable Schema template marker."""
 
-    return ".".join(
-        "*" if segment.isdecimal() else segment
-        for segment in field_path.split(".")
-    )
+    return ".".join("*" if segment.isdecimal() else segment for segment in field_path.split("."))
 
 
 def _require_normalized(name: str, value: str) -> None:

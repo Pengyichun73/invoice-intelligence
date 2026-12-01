@@ -1,9 +1,10 @@
 """Framework-independent structured extraction result metadata."""
 
 import math
+import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Generic, TypeVar
+from typing import Literal, TypeVar
 
 from invoice_intelligence.domain.examples import ReviewedExamplePromptContext
 from invoice_intelligence.domain.field_semantics import (
@@ -80,23 +81,48 @@ class FieldPatternHint:
 
 
 @dataclass(frozen=True, slots=True)
+class CurrentRegionHint:
+    """Value-free current-image label and value coordinates in a crop."""
+
+    field_path: str
+    page_number: int
+    label_box: tuple[int, int, int, int]
+    value_box: tuple[int, int, int, int] | None
+    coordinate_space: Literal["attached_crop_pixels", "attached_page_pixels"] = (
+        "attached_crop_pixels"
+    )
+
+    def __post_init__(self) -> None:
+        if not self.field_path.strip() or self.page_number <= 0:
+            raise ValueError("Current region needs a field and page")
+        for box in (self.label_box, self.value_box):
+            if box is None:
+                continue
+            if min(box) < 0 or box[2] <= box[0] or box[3] <= box[1]:
+                raise ValueError("Current region boxes need positive area")
+
+
+@dataclass(frozen=True, slots=True)
 class VisionPromptContext:
     """Historical Prompt inputs kept separate from current-image business data."""
 
     correction_events: tuple[CorrectionEvent, ...] = ()
     reviewed_examples: ReviewedExamplePromptContext | None = None
     focus_field_paths: tuple[str, ...] = ()
+    current_region_hint: CurrentRegionHint | None = None
+    current_region_hints: tuple[CurrentRegionHint, ...] = ()
     field_semantic_catalog: FieldSemanticPromptCatalog | None = None
     budget: PromptContextBudget = PromptContextBudget()
+
+    def __post_init__(self) -> None:
+        if len(self.current_region_hints) > 18:
+            raise ValueError("Current region hints exceed the field bound")
 
     @property
     def has_history(self) -> bool:
         return bool(
             self.correction_events
-            or (
-                self.reviewed_examples is not None
-                and self.reviewed_examples.has_examples
-            )
+            or (self.reviewed_examples is not None and self.reviewed_examples.has_examples)
         )
 
 
@@ -179,9 +205,7 @@ class RawOCRObservation:
                 raise ValueError(f"{name} must be non-empty and normalized")
         if self.page_number <= 0:
             raise ValueError("page_number must be greater than zero")
-        if not isinstance(self.observed_text, str) or not isinstance(
-            self.normalized_text, str
-        ):
+        if not isinstance(self.observed_text, str) or not isinstance(self.normalized_text, str):
             raise TypeError("OCR text observations must be strings")
         _validate_bounding_box(self.bounding_box)
         _validate_provider_score(self.provider_score)
@@ -319,7 +343,176 @@ InvoiceT = TypeVar("InvoiceT")
 
 
 @dataclass(frozen=True, slots=True)
-class ExtractionResult(Generic[InvoiceT]):
+class CurrentEvidenceReview:
+    field_path: str
+    outcome: str
+    candidate_id: str | None
+    evidence_ids: tuple[str, ...]
+    reason: str
+    applied: bool = False
+    version: str = "current-evidence-review-v1"
+    normalization_version: str | None = None
+    trigger_reason: str | None = None
+    format_rule: str | None = None
+    application_reason: str | None = None
+    input_snapshot_checksum: str | None = None
+    coverage_status: str | None = None
+    reference_error: str | None = None
+    source_status: str | None = None
+    relation: str | None = None
+    relation_category: str | None = None
+    expression_references: tuple[str, ...] = ()
+    selected_observation_refs: tuple[str, ...] = ()
+    comparison_checksum: str | None = None
+    pattern_error: str | None = None
+
+    def __post_init__(self) -> None:
+        from invoice_intelligence.domain.value_normalization import (
+            FORMAT_RULES,
+            NORMALIZATION_VERSION,
+        )
+
+        if (
+            self.normalization_version not in {None, NORMALIZATION_VERSION}
+            or self.trigger_reason
+            not in {None, "current_candidates_unresolved", "field_summary_review"}
+            or self.format_rule is not None
+            and self.format_rule not in FORMAT_RULES
+            or self.application_reason
+            not in {
+                None,
+                "verified",
+                "structure_unverified",
+                "role_conflict",
+                "shared_box",
+                "source_conflict",
+                "candidate_unavailable",
+                "binding_score_insufficient",
+                "format_rule_incompatible",
+                "shadow_only",
+                "evidence_insufficient",
+                "current_conflict",
+                "readonly_context",
+                "budget_excluded",
+                "text_too_long",
+                "source_unavailable",
+                "invalid_reference",
+            }
+            or self.coverage_status
+            not in {
+                None,
+                "included",
+                "readonly",
+                "budget_excluded",
+                "text_too_long",
+                "source_unavailable",
+            }
+            or self.reference_error
+            not in {
+                None,
+                "missing_field",
+                "duplicate_field",
+                "unknown_candidate",
+                "candidate_field_mismatch",
+                "readonly_field",
+                "outcome_incompatible",
+                "format_rule_incompatible",
+                "invalid_pattern",
+                "unknown_observation",
+            }
+            or self.source_status
+            not in {
+                None,
+                "available",
+                "source_unavailable",
+                "role_conflict",
+                "raw_ocr_missing",
+                "no_unique_ocr_source",
+                "label_association_missing",
+                "remote_data_restricted",
+            }
+            or self.input_snapshot_checksum is not None
+            and re.fullmatch(r"[0-9a-f]{64}", self.input_snapshot_checksum) is None
+        ):
+            raise ValueError("Invalid current evidence review diagnostics")
+        if (
+            not self.field_path
+            or self.outcome not in {"selected", "insufficient", "conflict", "consistent"}
+            or self.version
+            not in {
+                "current-evidence-review-v1",
+                "current-evidence-review-v2",
+                "current-evidence-review-v3",
+                "current-evidence-review-v4",
+            }
+            or self.version == "current-evidence-review-v1"
+            and self.outcome == "consistent"
+            or type(self.applied) is not bool
+            or self.applied
+            and self.outcome != "selected"
+            or self.reason
+            not in {
+                "current_structure_support",
+                "evidence_insufficient",
+                "current_conflict",
+                "readonly_context",
+            }
+            or len(self.evidence_ids) > (64 if not self.version.endswith("v1") else 24)
+            or len(set(self.evidence_ids)) != len(self.evidence_ids)
+            or any(not isinstance(e, str) or not e for e in self.evidence_ids)
+            or self.outcome == "selected"
+            and (
+                not isinstance(self.candidate_id, str)
+                or re.fullmatch(
+                    r"r\d{2,6}" if not self.version.endswith("v1") else r"r\d{2}", self.candidate_id
+                )
+                is None
+                or not self.evidence_ids
+                or self.reason != "current_structure_support"
+            )
+            or self.outcome != "selected"
+            and (
+                self.candidate_id is not None
+                or self.reason
+                != {
+                    "insufficient": "evidence_insufficient",
+                    "conflict": "current_conflict",
+                    "consistent": "readonly_context",
+                }[self.outcome]
+            )
+        ):
+            raise ValueError("Invalid current evidence review")
+        if (
+            self.pattern_error not in {None, "invalid_pattern"}
+            or self.relation not in {None, "literal", "format", "semantic", "different", "unknown"}
+            or self.relation_category not in {None, "abbreviation", "context", "unit"}
+            or len(self.expression_references) > 128
+            or len(self.selected_observation_refs) > 128
+            or len(set(self.selected_observation_refs)) != len(self.selected_observation_refs)
+            or any(not re.fullmatch(r"o\d{2,6}", ref) for ref in self.selected_observation_refs)
+            or len(set(self.expression_references)) != len(self.expression_references)
+            or any(
+                not re.fullmatch(r"[rv]\d{2,6}(?:_\d{2,6})?", ref)
+                for ref in self.expression_references
+            )
+            or self.comparison_checksum is not None
+            and re.fullmatch(r"[0-9a-f]{64}", self.comparison_checksum) is None
+            or self.version not in {"current-evidence-review-v3", "current-evidence-review-v4"}
+            and any(
+                (
+                    self.relation,
+                    self.relation_category,
+                    self.expression_references,
+                    self.selected_observation_refs,
+                    self.comparison_checksum,
+                )
+            )
+        ):
+            raise ValueError("Invalid semantic review diagnostics")
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult[InvoiceT]:
     """Business extraction plus evidence; never contains model reasoning traces."""
 
     invoice: InvoiceT | None
@@ -330,3 +523,4 @@ class ExtractionResult(Generic[InvoiceT]):
     ocr_observations: tuple[OCRFieldObservation, ...] = ()
     ocr_comparisons: tuple[OCRVisionComparison, ...] = ()
     field_binding_evidence: tuple[FieldBindingEvidence, ...] = ()
+    current_evidence_reviews: tuple[CurrentEvidenceReview, ...] = ()

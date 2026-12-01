@@ -1,29 +1,144 @@
+x-external-dns: &external-dns [8.8.8.8, 1.1.1.1]
+x-host-gateway: &host-gateway ["host.docker.internal:host-gateway"]
+
 services:
   api:
+    dns: *external-dns
+    extra_hosts: *host-gateway
     environment:
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_AUTH_MODE: oidc
       INVOICE_INTELLIGENCE_DEV_TENANT_ID: ""
       INVOICE_INTELLIGENCE_OIDC_ISSUER: http://127.0.0.1:18080/realms/invoice-acceptance
       INVOICE_INTELLIGENCE_OIDC_AUDIENCE: invoice-intelligence-api
       INVOICE_INTELLIGENCE_OIDC_JWKS_URL: http://keycloak:8080/realms/invoice-acceptance/protocol/openid-connect/certs
       INVOICE_INTELLIGENCE_OIDC_CLIENT_ID: invoice-intelligence-console
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_MODE: ${INVOICE_MEMORY_PATTERN_MODE:-shadow}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_VALIDATION_TENANTS: ${INVOICE_MEMORY_PATTERN_VALIDATION_TENANTS:-[]}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_RELEASE_OBJECTS: ${INVOICE_MEMORY_PATTERN_RELEASE_OBJECTS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_ISOLATED_BINDINGS: ${INVOICE_MEMORY_PATTERN_ISOLATED_BINDINGS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_ACCURACY_VALIDATION_BINDINGS: ${INVOICE_MEMORY_ACCURACY_VALIDATION_BINDINGS:-{}}
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
-    ports: !override ["127.0.0.1:8000:8000"]
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "2.0", memory: 2G}}}
+    ports: !override ["127.0.0.1:8200:8000"]
   extraction-worker:
+    dns: *external-dns
+    extra_hosts: *host-gateway
     environment:
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
       INVOICE_INTELLIGENCE_EXAMPLE_RETRIEVAL_MAX_FIELDS: "19"
-  invoice-segmentation-worker:
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_MODE: ${INVOICE_MEMORY_PATTERN_MODE:-shadow}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_VALIDATION_TENANTS: ${INVOICE_MEMORY_PATTERN_VALIDATION_TENANTS:-[]}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_RELEASE_OBJECTS: ${INVOICE_MEMORY_PATTERN_RELEASE_OBJECTS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_ISOLATED_BINDINGS: ${INVOICE_MEMORY_PATTERN_ISOLATED_BINDINGS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_ACCURACY_VALIDATION_BINDINGS: ${INVOICE_MEMORY_ACCURACY_VALIDATION_BINDINGS:-{}}
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "2.0", memory: 2G}}}
+  evaluation-worker:
+    dns: *external-dns
+    extra_hosts: *host-gateway
     environment:
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8077
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_FIELD_LABEL_MATCHING_MODE: "off"
+      INVOICE_INTELLIGENCE_QUERY_REWRITE_PROVIDER: disabled
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
+      INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
+  invoice-segmentation-worker:
+    dns: *external-dns
+    extra_hosts: *host-gateway
+    environment:
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
+      INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_MODE: ${INVOICE_MEMORY_PATTERN_MODE:-shadow}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_VALIDATION_TENANTS: ${INVOICE_MEMORY_PATTERN_VALIDATION_TENANTS:-[]}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_RELEASE_OBJECTS: ${INVOICE_MEMORY_PATTERN_RELEASE_OBJECTS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_PATTERN_ISOLATED_BINDINGS: ${INVOICE_MEMORY_PATTERN_ISOLATED_BINDINGS:-{}}
+      INVOICE_INTELLIGENCE_MEMORY_ACCURACY_VALIDATION_BINDINGS: ${INVOICE_MEMORY_ACCURACY_VALIDATION_BINDINGS:-{}}
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
   memory-admission:
     environment:
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
   index-rebuild:
     environment:
+      INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: local
+      INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
+      INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
+    depends_on:
+      local-bge-embedding: {condition: service_healthy}
+      local-bge-rerank: {condition: service_healthy}
+  local-bge-embedding:
+    image: invoice-intelligence-local-bge-embedding:latest
+    pull_policy: never
+    profiles: [core]
+    restart: unless-stopped
+    environment:
+      LOCAL_BGE_KIND: embedding
+      LOCAL_BGE_DEVICE: cuda
+      LOCAL_BGE_MODEL_PATH: /models/bge-large-zh-v1.5
+      LOCAL_BGE_GPU_LOCK_PATH: /gpu-lock/inference.lock
+      LOCAL_BGE_GPU_MIN_FREE_MIB: "1792"
+    gpus: all
+    volumes:
+      - type: bind
+        source: G:/models/huggingface/hub/models--BAAI--bge-large-zh-v1.5/snapshots/79e7739b6ab944e86d6171e44d24c997fc1e0116
+        target: /models/bge-large-zh-v1.5
+        read_only: true
+      - type: volume
+        source: local_bge_gpu_lock
+        target: /gpu-lock
+    healthcheck: {test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8078/health', timeout=120)"], interval: 20s, timeout: 125s, retries: 3, start_period: 180s}
+    deploy: {resources: {limits: {cpus: "2.0", memory: 2500M}}}
+  local-bge-rerank:
+    image: invoice-intelligence-local-bge-rerank:latest
+    pull_policy: never
+    profiles: [core]
+    restart: unless-stopped
+    environment:
+      LOCAL_BGE_KIND: rerank
+      LOCAL_BGE_DEVICE: cuda
+      LOCAL_BGE_MODEL_PATH: /models/bge-reranker-base
+      LOCAL_BGE_GPU_LOCK_PATH: /gpu-lock/inference.lock
+      LOCAL_BGE_GPU_MIN_FREE_MIB: "1792"
+    gpus: all
+    volumes:
+      - type: bind
+        source: G:/models/modelscope/BAAI/bge-reranker-base
+        target: /models/bge-reranker-base
+        read_only: true
+      - type: volume
+        source: local_bge_gpu_lock
+        target: /gpu-lock
+    healthcheck: {test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8078/health', timeout=120)"], interval: 20s, timeout: 125s, retries: 3, start_period: 180s}
+    deploy: {resources: {limits: {cpus: "2.0", memory: 2500M}}}
   keycloak:
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -40,3 +155,6 @@ services:
     ports: !override ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
   reverse-proxy:
     ports: !override ["127.0.0.1:18443:8443"]
+
+volumes:
+  local_bge_gpu_lock:

@@ -8,14 +8,15 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from ...application.ports.postmortem import PostmortemRepository
-from ...domain.errors import HarnessError, HarnessErrorCode
-from ...domain.postmortem import AdmissionStatus, Postmortem, PostmortemSourceEvent
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CodeHarnessAuditRow,
     CodeHarnessPostmortemRow,
     CodeHarnessPostmortemSourceEventRow,
 )
+
+from ...application.ports.postmortem import PostmortemRepository
+from ...domain.errors import HarnessError, HarnessErrorCode
+from ...domain.postmortem import AdmissionStatus, Postmortem, PostmortemSourceEvent
 
 
 class SQLAlchemyPostmortemRepository(PostmortemRepository):
@@ -33,9 +34,13 @@ class SQLAlchemyPostmortemRepository(PostmortemRepository):
                     event.event_id,
                 )
                 if existing_event is not None:
+                    if existing_event.tenant_id != event.tenant_id:
+                        raise HarnessError(HarnessErrorCode.TENANT_SCOPE_MISMATCH)
                     row = session.get(CodeHarnessPostmortemRow, existing_event.postmortem_id)
                     if row is None:
                         raise HarnessError(HarnessErrorCode.HARD_FAILURE)
+                    if row.tenant_id != event.tenant_id:
+                        raise HarnessError(HarnessErrorCode.TENANT_SCOPE_MISMATCH)
                     return _to_postmortem(row)
                 row = session.scalar(
                     select(CodeHarnessPostmortemRow)
@@ -46,7 +51,7 @@ class SQLAlchemyPostmortemRepository(PostmortemRepository):
                     )
                     .with_for_update()
                 )
-                now = event.created_at
+                now = event.created_at.astimezone(UTC)
                 if row is None:
                     row = CodeHarnessPostmortemRow(
                         postmortem_id=str(uuid4()),
@@ -91,7 +96,7 @@ class SQLAlchemyPostmortemRepository(PostmortemRepository):
                         source_task_id=event.source_task_id,
                         source_patch_id=event.source_patch_id,
                         source_execution_id=event.source_execution_id,
-                        created_at=event.created_at,
+                        created_at=now,
                     )
                 )
                 return _to_postmortem(row)
@@ -179,8 +184,12 @@ def _to_postmortem(row: CodeHarnessPostmortemRow) -> Postmortem:
         occurrence_count=row.occurrence_count,
         admission_status=AdmissionStatus(row.admission_status),
         source_event_ids=tuple(row.source_event_ids_json),
-        created_at=row.created_at,
-        updated_at=row.updated_at,
+        created_at=row.created_at.replace(tzinfo=UTC)
+        if row.created_at.tzinfo is None
+        else row.created_at,
+        updated_at=row.updated_at.replace(tzinfo=UTC)
+        if row.updated_at.tzinfo is None
+        else row.updated_at,
         error_signature=row.error_signature,
         root_cause=row.root_cause,
         solution_pattern=row.solution_pattern,

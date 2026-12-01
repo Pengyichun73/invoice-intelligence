@@ -15,8 +15,16 @@ import {
 import StatusBadge from '../components/StatusBadge.vue'
 import { governanceApi } from '../api/governance'
 import { invoiceApi } from '../api/invoice'
+import { isPlainNavigation, taskDefinitions, workspaceHref } from '../workspace.js'
 
 const emit = defineEmits(['navigate'])
+const props = defineProps({ goldAllowed: Boolean })
+const tasks = computed(() => Object.entries(taskDefinitions).filter(([key]) => key !== 'gold' || props.goldAllowed))
+function openTask(event, key, task) {
+  if (!isPlainNavigation(event)) return
+  event.preventDefault()
+  emit('navigate', { page: task.page, flow: key, step: task.steps[0].key, refs: {} })
+}
 const state = reactive({
   loading: false,
   error: '',
@@ -53,7 +61,7 @@ const governanceUnknown = computed(() => (
 ))
 
 const readiness = computed(() => {
-  if (!state.online) return { label: '服务未连接', tone: 'offline', detail: '上传和治理操作暂不可用' }
+  if (!state.online) return { label: '健康接口未连接', tone: 'offline', detail: '请重新读取；各业务接口独立返回状态' }
   if ([state.admissions.pending, state.admissions.quarantined, state.examples, state.conflicts, state.completed].some((item) => item === null)) {
     return { label: '部分数据未读取', tone: 'attention', detail: '不会以 0 代替缺失状态' }
   }
@@ -154,7 +162,7 @@ async function load() {
     state.conflictsMore = conflicts.status === 'fulfilled' && Boolean(conflicts.value?.next_cursor)
     state.completedMore = completed.status === 'fulfilled' && Boolean(completed.value?.next_cursor)
     state.ocr = ocr.status === 'fulfilled' ? ocr.value : null
-    if (!state.online) state.error = '后端暂时不可用，上传和治理操作需等待连接恢复。'
+    if (!state.online) state.error = '健康接口暂未读取，请重新刷新；业务操作状态以各自接口返回为准。'
     else if (results.slice(1).some((item) => item.status === 'rejected')) {
       state.error = '部分治理数据暂时未读取，页面不会用 0 代替真实状态。'
     }
@@ -185,8 +193,8 @@ onDeactivated(() => loadController?.abort())
     <section class="task-hero">
       <div class="task-hero-copy">
         <span class="hero-date">{{ today }} · 工作概览</span>
-        <h1>先处理需要人工判断的事项</h1>
-        <p>系统已按证据完整度和风险排序。当前图片证据始终优先，历史案例不会替你决定本次结果。</p>
+        <h1>发票处理与治理总览</h1>
+        <p>从原件提取到人工审核，集中跟进冲突、准入和案例。以下数量来自当前已读取的记录页，有后续记录时以“+”标记。</p>
         <div class="hero-actions">
           <button class="primary-btn hero-primary" @click="go('extraction')"><FileSearch :size="17" />上传并提取发票</button>
           <button class="text-btn" @click="go('admissions')">查看全部治理任务 <ArrowRight :size="15" /></button>
@@ -203,18 +211,18 @@ onDeactivated(() => loadController?.abort())
     <section class="task-metrics" aria-label="工作概览">
       <button class="task-metric attention" @click="go('admissions')">
         <span>待处理</span>
-        <strong>{{ shown(pendingTotal) }}</strong>
+        <strong>{{ shown(pendingTotal, state.admissions.pendingMore || state.admissions.quarantinedMore) }}</strong>
         <small>待准入与已隔离案例</small>
       </button>
       <button class="task-metric" @click="go('audits')">
-        <span>今日完成</span>
+        <span>今日治理动作</span>
         <strong>{{ shown(state.completed, state.completedMore) }}</strong>
         <small>今日已记录的治理动作</small>
       </button>
       <button class="task-metric" @click="go('examples')">
         <span>有效案例</span>
         <strong>{{ shown(state.examples, state.examplesMore) }}</strong>
-        <small>已审核、已批准且有效</small>
+        <small>有效案例记录；准入状态需查看详情</small>
       </button>
       <button class="task-metric attention" @click="go('conflicts')">
         <span>开放冲突</span>
@@ -247,8 +255,8 @@ onDeactivated(() => loadController?.abort())
       <aside class="surface system-panel">
         <header class="section-head"><div><span>真实运行状态</span><h2>处理链路</h2></div><ScanSearch :size="18" /></header>
         <div class="system-list">
-          <div><i :class="{ online: state.online }" /><span><strong>文件与处理流程</strong><small>{{ state.online ? '后端连接正常' : '服务未连接' }}</small></span></div>
-          <div><i :class="{ online: Boolean(state.ocr) }" /><span><strong>视觉与文字识别</strong><small>{{ ocrSummary.detail }}</small></span></div>
+          <div><i :class="{ online: state.online }" /><span><strong>应用进程</strong><small>{{ state.online ? '健康接口可访问；不代表业务就绪' : '健康接口未读取' }}</small></span></div>
+          <div><i :class="{ online: Boolean(state.ocr) }" /><span><strong>历史识别调用</strong><small>{{ ocrSummary.detail }}；不代表当前服务可用性</small></span></div>
           <div><i :class="{ online: state.examples !== null }" /><span><strong>可信记忆</strong><small>仅已批准案例可参与检索</small></span></div>
           <div><i :class="{ online: state.conflicts !== null }" /><span><strong>字段语义治理</strong><small>冲突不会被自动覆盖</small></span></div>
         </div>
@@ -259,5 +267,6 @@ onDeactivated(() => loadController?.abort())
         </footer>
       </aside>
     </section>
+    <section class="task-launcher" aria-label="开始一项任务"><a v-for="[key, task] in tasks" :key="key" :href="workspaceHref({ page: task.page, flow: key, step: task.steps[0].key })" @click="openTask($event, key, task)"><strong>{{ task.label }} <ArrowRight :size="16" aria-hidden="true" /></strong><span>{{ task.description }}</span></a></section>
   </div>
 </template>

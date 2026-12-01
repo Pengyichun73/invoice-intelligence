@@ -3,14 +3,14 @@
 import json
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from enum import StrEnum
 from hashlib import sha256
-from typing import Callable, Generic, Literal, TypeVar
+from typing import Literal, TypeVar
 
 from invoice_intelligence.application.ports.admission import (
     MemoryFieldSchemaInspection,
@@ -131,11 +131,14 @@ class MemoryQualityValidationPolicy:
     def __post_init__(self) -> None:
         _require_normalized("memory quality policy version", self.version)
         _require_normalized("active Schema version", self.active_schema_version)
-        if min(
-            self.min_distinct_documents,
-            self.min_distinct_templates,
-            self.min_distinct_reviewers,
-        ) <= 0:
+        if (
+            min(
+                self.min_distinct_documents,
+                self.min_distinct_templates,
+                self.min_distinct_reviewers,
+            )
+            <= 0
+        ):
             raise ValueError("Minimum support diversity thresholds must be positive")
         if self.max_text_length <= 0:
             raise ValueError("max_text_length must be positive")
@@ -174,7 +177,7 @@ class DeterministicMemoryQualityValidation:
         return self.assessment.signals
 
 
-class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
+class DeterministicMemoryQualityValidator[InvoiceT]:
     """Assess reviewed facts without model confidence or remote model calls."""
 
     _REJECTION_CODES = frozenset(
@@ -262,13 +265,11 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 f"{example.tenant_id}\0{example.example_id}\0"
                 f"{self._policy.version}\0{input_fingerprint}\0"
                 f"{created_at.isoformat()}"
-            ).encode("utf-8")
+            ).encode()
         ).hexdigest()
         reason_codes = tuple(
             dict.fromkeys(
-                signal.code
-                for signal in signals
-                if signal.verdict is not SignalVerdict.PASSED
+                signal.code for signal in signals if signal.verdict is not SignalVerdict.PASSED
             )
         ) or ("deterministic_quality_checks_passed",)
         assessment = MemoryQualityAssessment(
@@ -306,11 +307,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                     if example.schema_version == self._policy.active_schema_version
                     else SignalVerdict.FAILED
                 ),
-                (
-                    1.0
-                    if example.schema_version == self._policy.active_schema_version
-                    else 0.0
-                ),
+                (1.0 if example.schema_version == self._policy.active_schema_version else 0.0),
                 "Example Schema version is current"
                 if example.schema_version == self._policy.active_schema_version
                 else "Example Schema version is not the active version",
@@ -328,9 +325,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 references,
             ),
             _signal(
-                "source.review_fact_valid"
-                if example.is_valid
-                else "source.review_fact_invalid",
+                "source.review_fact_valid" if example.is_valid else "source.review_fact_invalid",
                 SignalVerdict.PASSED if example.is_valid else SignalVerdict.FAILED,
                 1.0 if example.is_valid else 0.0,
                 "The source review fact is valid"
@@ -377,9 +372,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 references,
             ),
             _signal(
-                "schema.field_path_exists"
-                if field_path_exists
-                else "schema.field_path_missing",
+                "schema.field_path_exists" if field_path_exists else "schema.field_path_missing",
                 SignalVerdict.PASSED if field_path_exists else SignalVerdict.FAILED,
                 1.0 if field_path_exists else 0.0,
                 "Field path exists in the active Entity Schema"
@@ -447,8 +440,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
             (
                 "ownership.evidence_document",
                 "ownership.evidence_document_mismatch",
-                example.evidence_reference.document_reference
-                == f"document:{example.document_id}",
+                example.evidence_reference.document_reference == f"document:{example.document_id}",
                 "Evidence reference belongs to the reviewed example document",
             ),
             (
@@ -494,9 +486,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
         )
         signals = [
             _signal(
-                "evidence.visual_present"
-                if visual_exists
-                else "evidence.visual_missing",
+                "evidence.visual_present" if visual_exists else "evidence.visual_missing",
                 SignalVerdict.PASSED if visual_exists else SignalVerdict.FAILED,
                 1.0 if visual_exists else 0.0,
                 "Original field-level visual evidence is present"
@@ -532,11 +522,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
         )
 
         page = next(
-            (
-                item
-                for item in context.page_quality
-                if item.page_number == evidence.page_number
-            ),
+            (item for item in context.page_quality if item.page_number == evidence.page_number),
             None,
         )
         if page is None:
@@ -571,22 +557,17 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 references,
             )
         )
-        resolution_score = min(
-            1.0,
-            page.width / thresholds.min_width,
-            page.height / thresholds.min_height,
-        )
         resolution_passed = (
             page.width >= thresholds.min_width and page.height >= thresholds.min_height
         )
         signals.append(
             _signal(
                 "evidence.image_resolution",
-                SignalVerdict.PASSED if resolution_passed else SignalVerdict.FAILED,
-                resolution_score,
-                "Referenced image resolution meets the configured threshold"
+                SignalVerdict.PASSED if resolution_passed else SignalVerdict.WARNING,
+                None,
+                "Referenced image resolution meets the reference size"
                 if resolution_passed
-                else "Referenced image resolution is below the configured threshold",
+                else "Resolution below reference size; eligibility depends on field evidence",
                 example.field_path,
                 references,
             )
@@ -701,10 +682,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
             signal
             for signal in context.field_validation_signals
             if signal.field_path == field_path
-            and (
-                signal.rule.startswith("business_rule.")
-                or signal.rule.startswith("format.")
-            )
+            and (signal.rule.startswith("business_rule.") or signal.rule.startswith("format."))
         )
         if not applicable:
             return (
@@ -751,9 +729,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
         )
         current_refs = set(references)
         same_evidence = tuple(
-            item
-            for item in open_conflicts
-            if current_refs.intersection(item.evidence_references)
+            item for item in open_conflicts if current_refs.intersection(item.evidence_references)
         )
         signals: list[MemoryQualitySignal] = []
         if invalid_scope:
@@ -770,9 +746,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
         if open_conflicts:
             signals.append(
                 _signal(
-                    "conflict.same_evidence_open"
-                    if same_evidence
-                    else "conflict.open_review",
+                    "conflict.same_evidence_open" if same_evidence else "conflict.open_review",
                     SignalVerdict.FAILED,
                     0.0,
                     "Conflicting reviews remain open for the same evidence"
@@ -967,15 +941,11 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 "reviewer_id": example.reviewer_id,
             },
             "evidence": {
-                "document_reference": (
-                    example.evidence_reference.document_reference
-                ),
+                "document_reference": (example.evidence_reference.document_reference),
                 "image_reference": example.evidence_reference.image_reference,
                 "page_number": example.evidence_reference.page_number,
                 "source": example.evidence_reference.evidence_source,
-                "candidate_values": list(
-                    example.evidence_reference.candidate_values
-                ),
+                "candidate_values": list(example.evidence_reference.candidate_values),
                 "readability": example.evidence_reference.readability,
                 "ambiguous": example.evidence_reference.ambiguous,
             },
@@ -1037,9 +1007,7 @@ class DeterministicMemoryQualityValidator(Generic[InvoiceT]):
                 "min_distinct_templates": self._policy.min_distinct_templates,
                 "min_distinct_reviewers": self._policy.min_distinct_reviewers,
                 "max_text_length": self._policy.max_text_length,
-                "max_control_character_ratio": (
-                    self._policy.max_control_character_ratio
-                ),
+                "max_control_character_ratio": (self._policy.max_control_character_ratio),
                 "max_repeated_character_run": self._policy.max_repeated_character_run,
             },
         }
@@ -1125,9 +1093,7 @@ def _decimal_value(value: str) -> Decimal | None:
 
 def _normalize(value: str) -> str:
     date_normalized = value.replace("年", "").replace("月", "").replace("日", "")
-    return "".join(
-        character.casefold() for character in date_normalized if character.isalnum()
-    )
+    return "".join(character.casefold() for character in date_normalized if character.isalnum())
 
 
 def _text(value: object) -> str:
@@ -1148,8 +1114,7 @@ def _control_character_ratio(value: str) -> float:
     controls = sum(
         1
         for character in value
-        if unicodedata.category(character).startswith("C")
-        and character not in {"\n", "\r", "\t"}
+        if unicodedata.category(character).startswith("C") and character not in {"\n", "\r", "\t"}
     )
     return controls / len(value)
 

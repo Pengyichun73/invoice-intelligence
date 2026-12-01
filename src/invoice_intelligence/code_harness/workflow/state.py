@@ -5,8 +5,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from ..domain.errors import HarnessErrorCode
-from ..domain.execution import ExecutionBudget
-from ..domain.execution import HarnessTaskStatus
+from ..domain.execution import ExecutionBudget, HarnessTaskStatus
 from ..domain.versions import ExecutionVersionBinding
 
 

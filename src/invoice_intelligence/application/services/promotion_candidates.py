@@ -66,6 +66,11 @@ class PromotionCandidateService:
         self._policy = policy
         self._clock = clock or (lambda: datetime.now(UTC))
 
+    async def get(
+        self, *, tenant_id: str, candidate_id: str
+    ) -> PromotionCandidateRecord:
+        return await self._required_candidate(tenant_id, candidate_id)
+
     async def create(
         self,
         *,

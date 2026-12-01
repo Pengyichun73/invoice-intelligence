@@ -1,16 +1,19 @@
 """FastAPI adapter for tenant-scoped reviewed-example memory governance."""
 
+from dataclasses import asdict
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Header, Path, Query, status
+from fastapi import APIRouter, Header, Path, Query, Response, status
 
 from invoice_intelligence.api.dependencies import (
+    MemoryAccuracyValidationDependency,
     MemoryGovernanceServiceDependency,
     TrustedTenantContextDependency,
 )
 from invoice_intelligence.api.presenters import (
     present_evaluation_run,
+    present_example_index_health,
     present_governance_audits,
     present_governance_operation,
     present_index_projection_execution,
@@ -27,15 +30,24 @@ from invoice_intelligence.api.presenters import (
 )
 from invoice_intelligence.api.schemas.common import STANDARD_ERROR_RESPONSES
 from invoice_intelligence.api.schemas.memory import (
+    AccuracyAcceptanceReference,
     AdmissionBatchDecisionRequest,
     AdmissionDecisionRequest,
+    CatalogAccuracyIssueRequest,
+    CatalogValidationPreviewRequest,
+    CatalogValidationResponse,
+    CatalogValidationRetryRequest,
+    CatalogValidationStartRequest,
     EvaluationRunResponse,
+    ExampleIndexHealthResponse,
+    FieldSemanticIndexActivationRequest,
     GovernanceAuditListResponse,
     GovernanceOperationResponse,
     GovernanceReasonRequest,
     IndexProjectionExecutionResponse,
     IndexProjectionRequest,
     IndexRebuildRequest,
+    IndexVersionListResponse,
     MemoryAdmissionBatchDecisionResponse,
     MemoryAdmissionDecisionResultResponse,
     MemoryAdmissionDetailResponse,
@@ -47,7 +59,12 @@ from invoice_intelligence.api.schemas.memory import (
     MemoryFeedbackResponse,
     MemoryIndexResponse,
     OCRMetricsSummaryResponse,
+    SourceEvidenceRevisionRequest,
+    SourceEvidenceSummaryResponse,
+    SourceRevalidationRequest,
+    ValueRevisionRequest,
 )
+from invoice_intelligence.application.errors import BadRequestError
 from invoice_intelligence.application.services.memory_governance import IndexRebuildSpec
 from invoice_intelligence.domain.admission import MemoryAdmissionStatus
 from invoice_intelligence.domain.examples import (
@@ -60,6 +77,84 @@ from invoice_intelligence.domain.examples import (
 from invoice_intelligence.domain.governance import GovernanceAction
 
 router = APIRouter(prefix="/memory", tags=["memory-governance"])
+
+
+@router.get(
+    "/examples/{example_id}/source-evidence",
+    response_model=SourceEvidenceSummaryResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_source_evidence(
+    example_id: Annotated[str, Path(min_length=1, max_length=128)],
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> SourceEvidenceSummaryResponse:
+    return SourceEvidenceSummaryResponse(
+        **asdict(await service.get_source_evidence(context, example_id))
+    )
+
+
+@router.post(
+    "/examples/{example_id}/source-revalidations",
+    response_model=SourceEvidenceSummaryResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def revalidate_source_evidence(
+    example_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: SourceRevalidationRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+) -> SourceEvidenceSummaryResponse:
+    return SourceEvidenceSummaryResponse(
+        **asdict(
+            await service.revalidate_source_evidence(
+                context, example_id, idempotency_key=idempotency_key, **request.model_dump()
+            )
+        )
+    )
+
+
+@router.post(
+    "/examples/{example_id}/source-evidence-revisions",
+    response_model=SourceEvidenceSummaryResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def revise_source_evidence(
+    example_id: Annotated[str, Path(min_length=1, max_length=128)],
+    request: SourceEvidenceRevisionRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+) -> SourceEvidenceSummaryResponse:
+    return SourceEvidenceSummaryResponse(
+        **asdict(
+            await service.revise_source_evidence(
+                context, example_id, idempotency_key=idempotency_key, **request.model_dump()
+            )
+        )
+    )
+
+
+@router.post(
+    "/examples/{example_id}/value-revisions",
+    response_model=SourceEvidenceSummaryResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def revise_reviewed_value(
+    example_id: Annotated[str, Path(min_length=1, max_length=128)],
+    request: ValueRevisionRequest,
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+) -> SourceEvidenceSummaryResponse:
+    return SourceEvidenceSummaryResponse(
+        **asdict(
+            await service.revise_reviewed_value(
+                context, example_id, idempotency_key=idempotency_key, **request.model_dump()
+            )
+        )
+    )
 
 
 @router.get(
@@ -122,6 +217,10 @@ async def list_admissions(
     cursor: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     run_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     field_path: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    source_evidence_status: Annotated[
+        Literal["eligible", "needs_source_revision", "blocked", "precheck_passed"] | None,
+        Query(),
+    ] = None,
 ) -> MemoryAdmissionListResponse:
     return present_memory_admission_page(
         await service.list_admissions(
@@ -131,6 +230,7 @@ async def list_admissions(
             cursor=cursor,
             run_id=run_id,
             field_path=field_path,
+            source_evidence_status=source_evidence_status,
         )
     )
 
@@ -146,9 +246,7 @@ async def _decide_admissions_batch(
         await service.decide_admissions_batch(
             context,
             target_status,
-            items=tuple(
-                (item.admission_id, item.expected_revision) for item in request.items
-            ),
+            items=tuple((item.admission_id, item.expected_revision) for item in request.items),
             reason=request.reason,
             idempotency_key=idempotency_key,
         )
@@ -245,9 +343,7 @@ async def get_admission(
     service: MemoryGovernanceServiceDependency,
     context: TrustedTenantContextDependency,
 ) -> MemoryAdmissionDetailResponse:
-    return present_memory_admission_detail(
-        await service.get_admission(context, admission_id)
-    )
+    return present_memory_admission_detail(await service.get_admission(context, admission_id))
 
 
 async def _decide_admission(
@@ -514,6 +610,14 @@ async def rebuild_index(
     )
 
 
+@router.get("/indexes", response_model=IndexVersionListResponse, responses=STANDARD_ERROR_RESPONSES)
+async def list_indexes(
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> IndexVersionListResponse:
+    return IndexVersionListResponse(versions=await service.list_indexes(context))
+
+
 @router.get(
     "/indexes/{index_version}",
     response_model=MemoryIndexResponse,
@@ -523,8 +627,30 @@ async def get_index(
     index_version: Annotated[str, Path(min_length=1, max_length=256)],
     service: MemoryGovernanceServiceDependency,
     context: TrustedTenantContextDependency,
+    summary_only: Annotated[bool, Query()] = False,
 ) -> MemoryIndexResponse:
+    if summary_only:
+        return present_memory_index(
+            await service.get_index(context, index_version, summary_only=True)
+        )
     return present_memory_index(await service.get_index(context, index_version))
+
+
+@router.get(
+    "/indexes/{index_version}/health",
+    response_model=ExampleIndexHealthResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_example_index_health(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    service: MemoryGovernanceServiceDependency,
+    context: TrustedTenantContextDependency,
+    response: Response,
+) -> ExampleIndexHealthResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return present_example_index_health(
+        await service.get_example_index_health(context, index_version)
+    )
 
 
 @router.post(
@@ -544,6 +670,137 @@ async def project_index(
 
 
 @router.post(
+    "/indexes/{index_version}/accuracy-validation-previews",
+    response_model=CatalogValidationResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def preview_memory_validation(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    request: CatalogValidationPreviewRequest,
+    service: MemoryAccuracyValidationDependency,
+    context: TrustedTenantContextDependency,
+) -> CatalogValidationResponse:
+    if request.previous_run_id is not None:
+        return CatalogValidationResponse.model_validate(
+            await service.new_attempt_preview(
+                context,
+                index_version,
+                request.gold_document_id,
+                request.targets,
+                request.previous_run_id,
+            )
+        )
+    return CatalogValidationResponse.model_validate(
+        await service.preview(
+            context,
+            index_version,
+            request.gold_document_id,
+            request.targets,
+        )
+    )
+
+
+@router.post(
+    "/indexes/{index_version}/accuracy-validations",
+    response_model=CatalogValidationResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def start_memory_validation(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    request: CatalogValidationStartRequest,
+    service: MemoryAccuracyValidationDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> CatalogValidationResponse:
+    return CatalogValidationResponse.model_validate(
+        await service.start(
+            context,
+            index_version,
+            request.preview_reference.model_dump(),
+            request.reason,
+            idempotency_key,
+        )
+    )
+
+
+@router.post(
+    "/indexes/{index_version}/accuracy-validation-retries",
+    response_model=CatalogValidationResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def retry_memory_validation(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    request: CatalogValidationRetryRequest,
+    service: MemoryAccuracyValidationDependency,
+    context: TrustedTenantContextDependency,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> CatalogValidationResponse:
+    return CatalogValidationResponse.model_validate(
+        await service.retry(
+            context,
+            index_version,
+            request.preview_reference.model_dump(),
+            request.run_id,
+            request.retry_token,
+            request.reason,
+            idempotency_key,
+        )
+    )
+
+
+@router.get(
+    "/indexes/{index_version}/accuracy-validation",
+    response_model=CatalogValidationResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_memory_validation(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    service: MemoryAccuracyValidationDependency,
+    context: TrustedTenantContextDependency,
+    response: Response,
+    preview_object_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    preview_checksum: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
+) -> CatalogValidationResponse:
+    response.headers["Cache-Control"] = "no-store"
+    if (preview_object_id is None) != (preview_checksum is None):
+        raise BadRequestError("Memory validation preview reference incomplete")
+    reference = (
+        {"object_id": preview_object_id, "checksum": preview_checksum}
+        if preview_object_id is not None
+        else None
+    )
+    return CatalogValidationResponse.model_validate(
+        await service.status(
+            context,
+            index_version,
+            reference,
+        )
+    )
+
+
+@router.post(
+    "/indexes/{index_version}/accuracy-acceptance",
+    response_model=AccuracyAcceptanceReference,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def issue_memory_accuracy(
+    index_version: Annotated[str, Path(min_length=1, max_length=256)],
+    request: CatalogAccuracyIssueRequest,
+    service: MemoryAccuracyValidationDependency,
+    context: TrustedTenantContextDependency,
+) -> AccuracyAcceptanceReference:
+    return AccuracyAcceptanceReference.model_validate(
+        await service.issue(
+            context,
+            index_version,
+            run_id=request.run_id,
+            gold_document_id=request.gold_document_id,
+            targets=request.targets,
+        )
+    )
+
+
+@router.post(
     "/indexes/{index_version}/activate",
     response_model=MemoryIndexResponse,
     responses=STANDARD_ERROR_RESPONSES,
@@ -552,11 +809,23 @@ async def activate_index(
     index_version: Annotated[str, Path(min_length=1, max_length=256)],
     service: MemoryGovernanceServiceDependency,
     context: TrustedTenantContextDependency,
+    request: FieldSemanticIndexActivationRequest | None = None,
 ) -> MemoryIndexResponse:
-    return present_memory_index(await service.activate_index(context, index_version))
+    reference = request.acceptance_reference if request else None
+    return present_memory_index(
+        await service.activate_index(
+            context,
+            index_version,
+            acceptance_reference=reference.model_dump() if reference else None,
+        )
+    )
 
 
-@router.post("/indexes/{index_version}/rollback", response_model=MemoryIndexResponse, responses=STANDARD_ERROR_RESPONSES)
+@router.post(
+    "/indexes/{index_version}/rollback",
+    response_model=MemoryIndexResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
 async def rollback_index(
     index_version: Annotated[str, Path(min_length=1, max_length=256)],
     service: MemoryGovernanceServiceDependency,
@@ -598,6 +867,4 @@ async def get_evaluation(
     service: MemoryGovernanceServiceDependency,
     context: TrustedTenantContextDependency,
 ) -> EvaluationRunResponse:
-    return present_evaluation_run(
-        await service.get_evaluation(context, evaluation_run_id)
-    )
+    return present_evaluation_run(await service.get_evaluation(context, evaluation_run_id))

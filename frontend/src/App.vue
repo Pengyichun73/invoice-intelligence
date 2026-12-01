@@ -1,48 +1,108 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
+const sourceExampleId = ref('')
+const sourceRunId = ref('')
+const sourceEvidenceId = ref('')
 import {
   Archive,
   BarChart3,
   BookOpenCheck,
-  ChevronDown,
   Database,
   FileSearch,
   FileText,
   GitCompareArrows,
   Home,
   Menu,
-  LogIn,
   LogOut,
   ScrollText,
   ShieldCheck,
   X,
+  Search,
+  Sun,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-vue-next'
-import AuditLog from './views/AuditLog.vue'
-import ConflictGovernance from './views/ConflictGovernance.vue'
-import Dashboard from './views/Dashboard.vue'
-import EvaluationResults from './views/EvaluationResults.vue'
-import MemoryEffectiveness from './views/MemoryEffectiveness.vue'
-import GovernanceOperations from './views/GovernanceOperations.vue'
-import ExampleGovernance from './views/ExampleGovernance.vue'
-import ExtractionWorkbench from './views/ExtractionWorkbench.vue'
-import FieldSemantics from './views/FieldSemantics.vue'
-import FieldAliasAnnotations from './views/FieldAliasAnnotations.vue'
-import FieldAliasList from './views/FieldAliasList.vue'
-import IndexGovernance from './views/IndexGovernance.vue'
-import MemoryAdmissions from './views/MemoryAdmissions.vue'
+import ResourceState from './components/ResourceState.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import RequestProgress from './components/RequestProgress.vue'
+import LoginLanding from './components/LoginLanding.vue'
 import { loginEnabled, restoreSession, signIn, signOut } from './auth/session.js'
+import { governanceApi } from './api/governance.js'
+import WorkflowContext from './components/WorkflowContext.vue'
+import { visiblePages, searchPages, parseWorkspaceRoute, workspaceHref, safeReferences, referencesForPage, taskDefinitions, isPlainNavigation } from './workspace.js'
+import { taskWorkspaceKey } from './composables/useTaskPage.js'
+import TaskGuide from './components/TaskGuide.vue'
+import LeaveDraftDialog from './components/LeaveDraftDialog.vue'
+import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
+import { applyTheme } from './theme.js'
+import { useModalFocus } from './composables/useModalFocus.js'
+import { useShellMetrics } from './composables/useShellMetrics.js'
+
+function pageComponent(loader) {
+  return defineAsyncComponent({ loader, delay: 150,
+    loadingComponent: { render: () => h(ResourceState, { loading: true }) },
+    errorComponent: { render: () => h('div', { class: 'alert error', role: 'alert' }, [
+      '页面资源未加载，请检查网络后重新加载。',
+      h('button', { class: 'secondary-btn', onClick: () => window.location.reload() }, '重新加载页面'),
+    ]) },
+  })
+}
+const AuditLog = pageComponent(() => import('./views/AuditLog.vue'))
+const ConflictGovernance = pageComponent(() => import('./views/ConflictGovernance.vue'))
+const Dashboard = pageComponent(() => import('./views/Dashboard.vue'))
+const EvaluationResults = pageComponent(() => import('./views/EvaluationResults.vue'))
+const MemoryEffectiveness = pageComponent(() => import('./views/MemoryEffectiveness.vue'))
+const ModelEffectiveness = pageComponent(() => import('./views/ModelEffectiveness.vue'))
+const GoldAdjudication = pageComponent(() => import('./views/GoldAdjudication.vue'))
+const FrozenGoldBrowser = pageComponent(() => import('./views/FrozenGoldBrowser.vue'))
+const GovernanceOperations = pageComponent(() => import('./views/GovernanceOperations.vue'))
+const ExampleGovernance = pageComponent(() => import('./views/ExampleGovernance.vue'))
+const ExtractionWorkbench = pageComponent(() => import('./views/ExtractionWorkbench.vue'))
+const FieldSemantics = pageComponent(() => import('./views/FieldSemantics.vue'))
+const FieldAliasAnnotations = pageComponent(() => import('./views/FieldAliasAnnotations.vue'))
+const FieldAliasList = pageComponent(() => import('./views/FieldAliasList.vue'))
+const IndexGovernance = pageComponent(() => import('./views/IndexGovernance.vue'))
+const MemoryAdmissions = pageComponent(() => import('./views/MemoryAdmissions.vue'))
 
 const authRequired = loginEnabled()
 const identity = ref(null)
 const authLoading = ref(authRequired)
 const authError = ref('')
+const goldAllowed = ref(false)
+const theme = ref(document.documentElement.dataset.theme || 'light')
+const featureQuery = ref('')
+const featureSearchRef = ref(null)
+const collapsed = ref(false)
+try { collapsed.value = localStorage.getItem('invoice-sidebar-collapsed') === 'true' } catch {}
+function toggleSidebar() {
+  collapsed.value = !collapsed.value
+  try { localStorage.setItem('invoice-sidebar-collapsed', String(collapsed.value)) } catch {}
+}
+
+function focusMain() { document.getElementById('main-content')?.focus() }
+function storedViewPreference() {
+  try { return window.localStorage.getItem('invoice-console-view') } catch { return null }
+}
+function toggleTheme() {
+  let storage
+  try { storage = window.localStorage } catch { /* 主题仍在当前会话生效。 */ }
+  theme.value = applyTheme(theme.value === 'dark' ? 'light' : 'dark', document.documentElement, storage)
+}
+async function loadGoldAccess() {
+  goldAllowed.value = false
+  try { await governanceApi.goldSources({ limit: 1 }); goldAllowed.value = true } catch { /* 未确认权限时不展示入口。 */ }
+  if (!goldAllowed.value && ['gold', 'frozen-gold'].includes(activeKey.value)) {
+    window.history.replaceState(null, '', '#dashboard')
+    setView('dashboard')
+  }
+}
 
 async function loadIdentity() {
   try {
     const user = await restoreSession()
     identity.value = user && !user.expired ? user : null
+    if (identity.value) await loadGoldAccess()
     if (window.location.search.includes('code=')) {
       window.history.replaceState(null, '', window.location.pathname + window.location.hash)
     }
@@ -70,7 +130,7 @@ const groups = [
     label: '工作台',
     items: [
       { key: 'dashboard', label: '总览', icon: Home, component: Dashboard },
-      { key: 'extraction', label: '发票提取', icon: FileSearch, component: ExtractionWorkbench },
+      { key: 'extraction', label: '发票处理', icon: FileSearch, component: ExtractionWorkbench },
     ],
   },
   {
@@ -83,21 +143,28 @@ const groups = [
   },
   {
     key: 'semantics',
-    label: '字段语义',
+    label: '字段治理',
     items: [
       { key: 'semantics', label: '字段目录', icon: BookOpenCheck, component: FieldSemantics },
-      { key: 'alias-annotations', label: '字段同义名', icon: BookOpenCheck, component: FieldAliasAnnotations },
+      { key: 'alias-annotations', label: '原件字段标注', icon: BookOpenCheck, component: FieldAliasAnnotations },
       { key: 'alias-list', label: '同义字段列表', icon: BookOpenCheck, component: FieldAliasList },
       { key: 'conflicts', label: '冲突处理', icon: GitCompareArrows, component: ConflictGovernance },
     ],
   },
   {
-    key: 'operations',
-    label: '运行治理',
+    key: 'evaluation',
+    label: '评估与标注',
     items: [
-      { key: 'indexes', label: '索引治理', icon: Database, component: IndexGovernance },
       { key: 'evaluations', label: '评估结果', icon: BarChart3, component: EvaluationResults },
       { key: 'effectiveness', label: '记忆效果', icon: BarChart3, component: MemoryEffectiveness },
+      { key: 'model-effectiveness', label: '模型效果', icon: BarChart3, component: ModelEffectiveness },
+      { key: 'gold', label: 'Gold 裁决', icon: ShieldCheck, component: GoldAdjudication },
+      { key: 'frozen-gold', label: '冻结数据', icon: Archive, component: FrozenGoldBrowser },
+    ],
+  },
+  {
+    key: 'operations', label: '运行管理', items: [
+      { key: 'indexes', label: '索引治理', icon: Database, component: IndexGovernance },
       { key: 'operations', label: '后台操作', icon: ShieldCheck, component: GovernanceOperations },
       { key: 'audits', label: '审计记录', icon: ScrollText, component: AuditLog },
     ],
@@ -105,77 +172,180 @@ const groups = [
 ]
 
 const views = groups.flatMap((group) => group.items.map((item) => ({ ...item, group: group.key })))
-const viewKeys = new Set(views.map((item) => item.key))
-const hashView = window.location.hash.slice(1)
-const storedView = window.localStorage.getItem('invoice-console-view')
-const initial = viewKeys.has(hashView) ? hashView : storedView
-const activeKey = ref(views.some((item) => item.key === initial) ? initial : 'dashboard')
+const route = ref(parseWorkspaceRoute(window.location.hash, storedViewPreference()))
+const activeKey = computed(() => route.value.page)
+const reports = reactive({})
+const drafts = reactive({})
+const scrollPositions = new Map()
+const pageRoutes = new Map()
+const pendingNavigation = ref(null)
+let pendingObjectChange = null
+const sessionEpoch = ref(0)
+let restoringHistory = false
+function publish(page, report) {
+  reports[page] = report
+  if (route.value.page !== page) return
+  if (Object.hasOwn(report, 'dirty')) {
+    if (report.dirty) drafts[page] = true
+    else delete drafts[page]
+  }
+  const refs = { ...route.value.refs, ...safeReferences(report.refs) }
+  for (const [key, value] of Object.entries(report.refs || {})) if (value === null) delete refs[key]
+  if (JSON.stringify(refs) !== JSON.stringify(route.value.refs)) {
+    route.value = { ...route.value, refs }
+    window.history.replaceState(window.history.state, '', workspaceHref(route.value))
+  }
+}
+function updateBatchTask(batchId) {
+  publish('extraction', { available: reports.extraction?.available || ['upload'], refs: { batchId: batchId || null }, blocked: reports.extraction?.blocked || '' })
+}
+function trackDraft(event) {
+  const input = event.target
+  if (input.closest('.toolbar, .lookup, .lookup-wide, .feature-search, .field-result-toolbar, .admission-run-filter, .segmented-control, .extraction-mode, .gold-toolbar, .batch-lookup') || input.readOnly) return
+  if (input.matches('input[type="file"]') && input.files?.length) { drafts[activeKey.value] = true; return }
+  if (input.closest('.upload-history, .batch-lookup, .recent-ids, .record-selector, .selection-toggle')) return
+  if (input.matches('textarea, input:not([type="search"]):not([type="file"]), select')) drafts[activeKey.value] = true
+}
+function beforeUnload(event) {
+  if (!Object.values(drafts).some(Boolean)) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+function clearTaskCache() {
+  for (const object of [drafts, reports]) for (const key of Object.keys(object)) delete object[key]
+  scrollPositions.clear()
+  pageRoutes.clear()
+  pendingNavigation.value = null
+  pendingObjectChange = null
+  sessionEpoch.value++
+  route.value = { ...route.value, refs: {} }
+  window.history.replaceState(null, '', workspaceHref(route.value))
+  for (const key of ['invoice-intelligence-alias-run-id', 'catalog-publication-selected', 'invoice-intelligence-current-batch-id', 'invoice-intelligence-pending-batch-key', 'invoice-intelligence-pending-extract', 'invoice-intelligence-recent-run-id', 'invoice-index-flow-type']) {
+    try { sessionStorage.removeItem(key) } catch {}
+  }
+}
+provide(taskWorkspaceKey, { route, publish, navigate, clearDraft: page => { delete drafts[page] },
+  changeObject(page, action) {
+    if (!drafts[page]) return action()
+    pendingObjectChange = action
+    pendingNavigation.value = { page }
+  },
+})
 const mobileOpen = ref(false)
 const drawerRef = ref(null)
 const menuTriggerRef = ref(null)
+useShellMetrics(() => !authRequired || Boolean(identity.value))
+useModalFocus({ element: drawerRef, isOpen: () => mobileOpen.value, initialFocus: () => featureSearchRef.value,
+  fallbackFocus: () => menuTriggerRef.value, onClose: () => { mobileOpen.value = false } })
 const reducedMotion = ref(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
-const active = computed(() => views.find((item) => item.key === activeKey.value) || views[0])
+const accessiblePages = computed(() => visiblePages(groups, goldAllowed.value))
+const filteredPages = computed(() => searchPages(accessiblePages.value, featureQuery.value))
+const active = computed(() => accessiblePages.value.find((item) => item.key === activeKey.value) || accessiblePages.value[0])
 const activeGroup = computed(() => groups.find((group) => group.key === active.value.group) || groups[0])
+function updateDocumentTitle() {
+  document.title = `${authRequired && !identity.value ? '登录' : active.value.label} · 发票智能中枢`
+}
+watch(identity, (user, old) => { if (old && user?.profile?.sub !== old.profile?.sub) clearTaskCache(); updateDocumentTitle() })
 let motionMediaQuery
 const handleMotionPreference = (event) => { reducedMotion.value = event.matches }
 
 watch(mobileOpen, (open) => {
   document.body.classList.toggle('drawer-open', open)
   if (open) {
-    nextTick(() => drawerRef.value?.focus())
-  } else {
-    nextTick(() => menuTriggerRef.value?.focus())
+    featureQuery.value = ''
   }
 })
 
 async function announceView() {
   await nextTick()
-  document.title = `${active.value.label} · 发票智能中枢`
+  updateDocumentTitle()
   const heading = document.querySelector('.page-container h1')
   if (heading) {
     heading.setAttribute('tabindex', '-1')
     heading.focus({ preventScroll: true })
   }
-  window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+  window.scrollTo({ top: restoringHistory ? scrollPositions.get(activeKey.value) || 0 : 0, behavior: 'instant' })
+  restoringHistory = false
 }
 
 function setView(key) {
-  const normalized = viewKeys.has(key) ? key : 'dashboard'
-  activeKey.value = normalized
+  commitRoute(parseWorkspaceRoute(`#${key}`))
+}
+function commitRoute(next, history = false) {
+  if (!accessiblePages.value.some(item => item.key === next.page)) next = parseWorkspaceRoute('#dashboard')
+  scrollPositions.set(activeKey.value, window.scrollY)
+  pageRoutes.set(activeKey.value, route.value)
+  restoringHistory = history
+  const changed = activeKey.value !== next.page
+  route.value = next
+  sourceExampleId.value = next.refs.exampleId || ''
+  sourceRunId.value = next.refs.runId || ''
+  sourceEvidenceId.value = next.refs.evidenceId || ''
   mobileOpen.value = false
-  window.localStorage.setItem('invoice-console-view', normalized)
-  document.title = `${active.value.label} · 发票智能中枢`
+  try { window.localStorage.setItem('invoice-console-view', next.page) } catch {}
+  updateDocumentTitle()
+  if (!changed) nextTick(() => {
+    const anchor = taskDefinitions[next.flow]?.steps.find(item => item.key === next.step)?.anchor
+    const element = anchor && document.querySelector(anchor)
+    if (element) { element.setAttribute('tabindex', '-1'); element.focus({ preventScroll: true }); element.scrollIntoView({ block: 'start', behavior: 'instant' }) }
+  })
 }
 
 function navigate(key) {
-  if (!viewKeys.has(key)) key = 'dashboard'
-  if (activeKey.value === key && window.location.hash === `#${key}`) {
-    mobileOpen.value = false
-    return
-  }
-  window.history.pushState(null, '', `#${key}`)
-  setView(key)
+  const value = typeof key === 'string' ? { page: key } : key
+  const page = value.page || value.key
+  const cached = pageRoutes.get(page)
+  const provided = value.refs === undefined ? { ...referencesForPage(page, route.value.refs), ...cached?.refs, ...safeReferences(value) } : safeReferences(value.refs)
+  const next = parseWorkspaceRoute(workspaceHref({ ...cached, ...value, page, refs: provided }))
+  if (value.mode && (value.mode === 'expert' || value.mode === 'guided')) next.mode = value.mode
+  const replacing = next.page === activeKey.value && Object.keys(next.refs).some(id => route.value.refs[id] && next.refs[id] !== route.value.refs[id])
+  if (replacing && drafts[activeKey.value]) { pendingNavigation.value = next; return }
+  finishNavigation(next)
+}
+function finishNavigation(next) {
+  const target = workspaceHref(next)
+  if (target !== window.location.hash) window.history.pushState(null, '', target)
+  commitRoute(next)
+}
+function follow(event, key) {
+  if (!isPlainNavigation(event)) return
+  event.preventDefault()
+  navigate(key)
+}
+function discardAndNavigate() {
+  const next = pendingNavigation.value
+  delete drafts[activeKey.value]
+  pendingNavigation.value = null
+  if (pendingObjectChange) { const action = pendingObjectChange; pendingObjectChange = null; action() }
+  else if (next) finishNavigation(next)
 }
 
-function navigateGroup(group) {
-  navigate(group.items[0].key)
+function handleGlobalKey(event) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    if (authRequired && !identity.value) return
+    if (!mobileOpen.value && document.querySelector('[aria-modal="true"], dialog[open]')) return
+    event.preventDefault()
+    mobileOpen.value = !mobileOpen.value
+  }
 }
+
 
 function restoreFromHistory() {
-  const key = window.location.hash.slice(1)
-  if (!viewKeys.has(key)) {
-    window.history.replaceState(null, '', '#dashboard')
-    setView('dashboard')
-    return
-  }
-  setView(key)
+  const next = parseWorkspaceRoute(window.location.hash)
+  const replacing = next.page === activeKey.value && Object.keys(next.refs).some(id => route.value.refs[id] && next.refs[id] !== route.value.refs[id])
+  if (replacing && drafts[activeKey.value]) { window.history.replaceState(null, '', workspaceHref(route.value)); pendingNavigation.value = next; return }
+  commitRoute(next, true)
 }
 
 onMounted(() => {
   if (authRequired) loadIdentity()
+  else void loadGoldAccess()
   window.addEventListener('invoice:auth-expired', handleAuthExpired)
-  if (!viewKeys.has(hashView)) window.history.replaceState(null, '', `#${activeKey.value}`)
+  window.history.replaceState(null, '', workspaceHref(route.value))
+  window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener('popstate', restoreFromHistory)
+  window.addEventListener('hashchange', restoreFromHistory)
+  window.addEventListener('keydown', handleGlobalKey)
   motionMediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
   motionMediaQuery.addEventListener?.('change', handleMotionPreference)
   announceView()
@@ -183,116 +353,78 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('invoice:auth-expired', handleAuthExpired)
   window.removeEventListener('popstate', restoreFromHistory)
+  window.removeEventListener('hashchange', restoreFromHistory)
+  window.removeEventListener('keydown', handleGlobalKey)
+  window.removeEventListener('beforeunload', beforeUnload)
   motionMediaQuery?.removeEventListener?.('change', handleMotionPreference)
   document.body.classList.remove('drawer-open')
 })
 
 function handleAuthExpired() {
+  clearTaskCache()
   identity.value = null
+  goldAllowed.value = false
   authError.value = '会话已过期，请重新登录。'
 }
 </script>
 
 <template>
-  <main v-if="authRequired && !identity" class="auth-screen">
-    <div class="auth-panel">
-      <span class="brand-symbol"><FileText :size="24" /></span>
-      <h1>发票智能中枢</h1>
-      <p v-if="authLoading">正在确认身份…</p>
-      <p v-else-if="authError" role="alert">{{ authError }}</p>
-      <p v-else>请使用本地项目账号登录</p>
-      <button v-if="!authLoading" type="button" class="auth-command" @click="beginSignIn"><LogIn :size="18" />登录</button>
-    </div>
-  </main>
-  <div v-else class="app-shell">
+  <LoginLanding v-if="authRequired && !identity" :loading="authLoading" :error="authError" :theme="theme" @sign-in="beginSignIn" @toggle-theme="toggleTheme" />
+  <div v-else class="app-shell workspace-shell" :class="{ 'sidebar-collapsed': collapsed }">
+    <a class="skip-link" href="#main-content" @click.prevent="focusMain">跳到页面内容</a>
     <RequestProgress />
-    <header class="global-header">
-      <button class="product-brand" aria-label="返回总览" @click="navigate('dashboard')">
+    <aside class="workspace-sidebar" aria-label="工作台侧栏">
+      <a class="product-brand" href="#dashboard" aria-label="返回总览" @click="follow($event, 'dashboard')">
         <span class="brand-symbol"><FileText :size="19" /></span>
-        <span><strong>发票智能中枢</strong><small>INVOICE INTELLIGENCE</small></span>
-      </button>
-
-      <nav class="primary-navigation" aria-label="产品主导航">
-        <button
-          v-for="group in groups"
-          :key="group.key"
-          :class="{ active: activeGroup.key === group.key }"
-          @click="navigateGroup(group)"
-        >
-          {{ group.label }}
-        </button>
-      </nav>
-
+        <span><strong>发票智能中枢</strong><small>Invoice Intelligence</small></span>
+      </a>
+      <WorkspaceNavigation :groups="groups" :pages="accessiblePages" :active-key="activeKey" :collapsed="collapsed" @follow="follow" />
+      <footer><button class="sidebar-toggle" type="button" :aria-expanded="!collapsed" :aria-label="collapsed ? '展开侧栏' : '收起侧栏'" @click="toggleSidebar"><PanelLeftOpen v-if="collapsed" :size="19" aria-hidden="true" /><PanelLeftClose v-else :size="19" aria-hidden="true" /><span v-if="!collapsed">收起导航</span></button></footer>
+    </aside>
+    <header class="global-header workspace-header">
+      <button class="icon-btn mobile-menu" type="button" aria-label="打开工作区导航" :aria-expanded="mobileOpen" aria-controls="feature-navigation" @click="mobileOpen = true"><Menu :size="20" aria-hidden="true" /></button>
+      <div class="workspace-breadcrumb"><span>{{ activeGroup.label }}</span><span aria-hidden="true">/</span><strong>{{ active.label }}</strong></div>
+      <a v-if="route.flow" class="top-task-switch" :href="workspaceHref({ ...route, mode: route.mode === 'expert' ? 'guided' : 'expert' })" @click="follow($event, { ...route, mode: route.mode === 'expert' ? 'guided' : 'expert' })">{{ route.mode === 'expert' ? '继续任务向导' : '切换专业视图' }}</a>
+      <a v-else class="top-task-switch" href="#dashboard" @click="follow($event, 'dashboard')">选择任务</a>
       <div class="workspace-state">
         <i />
-        <span><strong>{{ identity?.profile?.preferred_username || '受控工作区' }}</strong><small>身份由可信上下文确认</small></span>
+        <span><strong>{{ identity?.profile?.preferred_username || '项目工作区' }}</strong><small>{{ identity ? '已登录' : '访问权限由服务端校验' }}</small></span>
       </div>
-      <button v-if="authRequired" class="icon-btn" title="退出登录" aria-label="退出登录" @click="signOut"><LogOut :size="18" /></button>
-      <button ref="menuTriggerRef" class="icon-btn menu-trigger" title="打开全部功能" @click="mobileOpen = true">
-        <Menu :size="20" />
+      <button v-if="authRequired" class="icon-btn account-signout" title="退出登录" aria-label="退出登录" @click="clearTaskCache(); signOut()"><LogOut :size="18" /></button>
+      <button class="icon-btn theme-toggle" :title="theme === 'dark' ? '切换浅色主题' : '切换深色主题'" :aria-label="theme === 'dark' ? '切换浅色主题' : '切换深色主题'" @click="toggleTheme"><Sun v-if="theme === 'dark'" :size="19" /><Moon v-else :size="19" /></button>
+      <button ref="menuTriggerRef" class="icon-btn menu-trigger" title="检索全部功能（Ctrl+K）" aria-label="检索全部功能" aria-controls="feature-navigation" :aria-expanded="mobileOpen" @click="mobileOpen = true">
+        <Search :size="20" />
       </button>
     </header>
 
-    <nav class="section-navigation" :aria-label="`${activeGroup.label}导航`">
-      <div class="section-navigation-inner">
-        <span class="section-label">{{ activeGroup.label }}</span>
-        <button
-          v-for="item in activeGroup.items"
-          :key="item.key"
-          :class="{ active: activeKey === item.key }"
-          @click="navigate(item.key)"
-        >
-          <component :is="item.icon" :size="15" />{{ item.label }}
-        </button>
-      </div>
-    </nav>
-
     <main id="main-content" class="main-area" tabindex="-1">
-      <div class="page-container">
+      <div class="page-container" @input.capture="trackDraft" @change.capture="trackDraft">
+        <TaskGuide v-if="route.flow" :route="route" :report="reports[activeKey]" @navigate="navigate" />
         <Transition name="page-swap" mode="out-in" @after-enter="announceView">
-          <KeepAlive>
-            <component :is="active.component" :key="active.key" @navigate="navigate" />
+          <KeepAlive :key="sessionEpoch">
+            <component :is="active.component" :key="active.key" :data-workspace-page="active.key" v-bind="active.key === 'admissions' ? { sourceExampleId, sourceRunId, sourceEvidenceId } : active.key === 'dashboard' ? { goldAllowed } : {}" @navigate="navigate" @task-batch="updateBatchTask" />
           </KeepAlive>
         </Transition>
+        <WorkflowContext v-if="!route.flow" :page="active" :pages="accessiblePages" @navigate="navigate" />
       </div>
     </main>
 
     <NotificationCenter />
 
-    <nav class="mobile-dock" aria-label="移动端核心导航">
-      <button
-        v-for="group in groups"
-        :key="group.key"
-        :class="{ active: activeGroup.key === group.key }"
-        @click="navigateGroup(group)"
-      >
-        <component :is="group.items[0].icon" :size="18" />
-        <span>{{ group.label }}</span>
-      </button>
-      <button @click="mobileOpen = true"><Menu :size="18" /><span>全部</span></button>
-    </nav>
+    <LeaveDraftDialog :open="Boolean(pendingNavigation)" @cancel="pendingNavigation = null; pendingObjectChange = null" @discard="discardAndNavigate" />
 
     <Transition name="drawer-scrim">
       <div v-if="mobileOpen" class="nav-scrim" @click="mobileOpen = false" />
     </Transition>
     <Transition name="drawer-panel">
-      <aside ref="drawerRef" v-if="mobileOpen" class="function-drawer" aria-label="全部功能" aria-modal="true" role="dialog" tabindex="-1" @keydown.esc="mobileOpen = false">
+      <aside id="feature-navigation" ref="drawerRef" v-if="mobileOpen" class="function-drawer" aria-label="检索全部功能" aria-modal="true" role="dialog" tabindex="-1">
       <header>
         <div><small>功能导航</small><strong>全部工作区</strong></div>
-        <button class="icon-btn" title="关闭菜单" @click="mobileOpen = false"><X :size="19" /></button>
+        <button class="icon-btn" title="关闭菜单" aria-label="关闭功能检索" @click="mobileOpen = false"><X :size="19" /></button>
       </header>
-      <section v-for="group in groups" :key="group.key">
-        <h2>{{ group.label }}<ChevronDown :size="14" /></h2>
-        <button
-          v-for="item in group.items"
-          :key="item.key"
-          :class="{ active: activeKey === item.key }"
-          @click="navigate(item.key)"
-        >
-          <component :is="item.icon" :size="17" />
-          <span>{{ item.label }}</span>
-        </button>
-      </section>
+      <label class="feature-search"><Search :size="18" /><input ref="featureSearchRef" v-model="featureQuery" type="search" placeholder="检索功能、流程或页面" aria-label="检索功能" @keydown.enter="filteredPages[0] && navigate(filteredPages[0].key)" /><kbd>Esc</kbd></label>
+      <p class="feature-results" role="status">{{ filteredPages.length }} 个可用页面 · Enter 打开首个结果</p>
+      <WorkspaceNavigation :groups="groups" :pages="filteredPages" :active-key="activeKey" @follow="follow" />
       </aside>
     </Transition>
   </div>

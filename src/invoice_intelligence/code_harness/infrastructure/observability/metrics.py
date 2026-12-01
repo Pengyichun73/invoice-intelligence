@@ -4,13 +4,14 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from time import monotonic
 
-from ...application.ports.harness_observability import (
-    HarnessObservability,
-    validate_stage,
-)
 from invoice_intelligence.infrastructure.observability.metrics import (
     MetricsRegistry,
     get_metrics_registry,
+)
+
+from ...application.ports.harness_observability import (
+    HarnessObservability,
+    validate_stage,
 )
 
 

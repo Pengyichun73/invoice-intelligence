@@ -23,7 +23,10 @@ async def list_runs(
     service: ExtractionWorkflowServiceDependency,
     context: TrustedTenantContextDependency,
 ) -> list[ExtractionRunResponse]:
-    return [present_run(run) for run in await service.list_recent_runs(context.tenant_id, context.actor_id)]
+    return [
+        present_run(run)
+        for run in await service.list_recent_runs(context.tenant_id, context.actor_id)
+    ]
 
 
 @router.get(

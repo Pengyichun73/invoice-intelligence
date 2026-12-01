@@ -2,16 +2,17 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, cast
 
 from sqlalchemy import Engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from invoice_intelligence.application.errors import WorkflowPersistenceError
+from invoice_intelligence.application.errors import ResourceConflictError, WorkflowPersistenceError
 from invoice_intelligence.domain.training import (
     DeploymentStatus,
     MetricDirection,
@@ -153,10 +154,16 @@ class SQLAlchemyModelTrainingRepository:
             replacement_deployment,
         )
 
-    def _save_training_run_sync(self, run: TrainingRun) -> None:
+    def _save_training_run_sync(
+        self, run: TrainingRun, *, existing_session: Session | None = None
+    ) -> None:
         payload = _training_run_payload(run)
         try:
-            with self._sessions.begin() as session:
+            with (
+                nullcontext(existing_session)
+                if existing_session is not None
+                else self._sessions.begin()
+            ) as session:
                 dataset_key = _dataset_key(
                     run.training_dataset_tenant_scope,
                     run.training_dataset_id,
@@ -164,16 +171,16 @@ class SQLAlchemyModelTrainingRepository:
                 )
                 dataset_row = session.get(TrainingDatasetVersionRow, dataset_key)
                 if dataset_row is None:
-                    raise WorkflowPersistenceError(
-                        "Training run requires a persisted dataset version"
+                    raise ResourceConflictError(
+                        "Training dataset is not available for this tenant and Schema"
                     )
                 if (
                     dataset_row.status != "exported"
                     or dataset_row.schema_version != run.schema_version
                     or run.tenant_id not in dataset_row.source_tenant_ids_json
                 ):
-                    raise WorkflowPersistenceError(
-                        "Training run dataset is not exported for this tenant and Schema"
+                    raise ResourceConflictError(
+                        "Training dataset is not available for this tenant and Schema"
                     )
                 row = session.scalar(
                     select(TrainingRunRow)
@@ -184,6 +191,17 @@ class SQLAlchemyModelTrainingRepository:
                     .with_for_update()
                 )
                 if row is None:
+                    assigned = session.scalar(
+                        select(TrainingRunRow.training_run_id).where(
+                            TrainingRunRow.tenant_id == run.tenant_id,
+                            TrainingRunRow.candidate_model_version_id
+                            == run.candidate_model_version_id,
+                        )
+                    )
+                    if assigned is not None:
+                        raise ResourceConflictError(
+                            "Candidate model version already belongs to a training run"
+                        )
                     session.add(
                         TrainingRunRow(
                             training_run_key=_tenant_key(
@@ -216,6 +234,15 @@ class SQLAlchemyModelTrainingRepository:
                 row.submitted_at = run.submitted_at
                 row.started_at = run.started_at
                 row.completed_at = run.completed_at
+        except IntegrityError as exc:
+            if (
+                getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                == "uq_training_runs_tenant_candidate_model_version"
+            ):
+                raise ResourceConflictError(
+                    "Candidate model version already belongs to a training run"
+                ) from exc
+            raise WorkflowPersistenceError("Training run persistence failed") from exc
         except WorkflowPersistenceError:
             raise
         except (KeyError, TypeError, ValueError, SQLAlchemyError) as exc:
@@ -252,8 +279,7 @@ class SQLAlchemyModelTrainingRepository:
                 if (
                     run.candidate_model_version_id != artifact.model_version_id
                     or run.candidate_model_version != artifact.model_version
-                    or run.provider_artifact_reference
-                    != artifact.provider_artifact_reference
+                    or run.provider_artifact_reference != artifact.provider_artifact_reference
                     or run.target_type is not artifact.target_type
                     or run.provider != artifact.provider
                     or run.base_model != artifact.base_model
@@ -341,8 +367,7 @@ class SQLAlchemyModelTrainingRepository:
                 if (
                     artifact_row is None
                     or artifact_row.tenant_id != evaluation.tenant_id
-                    or artifact_row.model_version_id
-                    != evaluation.candidate_model_version_id
+                    or artifact_row.model_version_id != evaluation.candidate_model_version_id
                 ):
                     raise WorkflowPersistenceError(
                         "Model evaluation references an invalid artifact scope"
@@ -377,8 +402,7 @@ class SQLAlchemyModelTrainingRepository:
                     select(EvaluationDatasetRow).where(
                         EvaluationDatasetRow.tenant_id == evaluation.tenant_id,
                         EvaluationDatasetRow.dataset_id == evaluation.dataset_id,
-                        EvaluationDatasetRow.dataset_version
-                        == evaluation.dataset_version,
+                        EvaluationDatasetRow.dataset_version == evaluation.dataset_version,
                     )
                 )
                 if dataset is None or dataset.schema_version != evaluation.schema_version:
@@ -402,12 +426,8 @@ class SQLAlchemyModelTrainingRepository:
                             dataset_id=evaluation.dataset_id,
                             dataset_version=evaluation.dataset_version,
                             schema_version=evaluation.schema_version,
-                            baseline_model_version_id=(
-                                evaluation.baseline_model_version_id
-                            ),
-                            candidate_model_version_id=(
-                                evaluation.candidate_model_version_id
-                            ),
+                            baseline_model_version_id=(evaluation.baseline_model_version_id),
+                            candidate_model_version_id=(evaluation.candidate_model_version_id),
                             prompt_version=evaluation.prompt_version,
                             threshold_version=evaluation.threshold_version,
                             status=evaluation.status.value,
@@ -447,9 +467,7 @@ class SQLAlchemyModelTrainingRepository:
                         ModelEvaluationRow.model_evaluation_id,
                     )
                 ).all()
-                return tuple(
-                    _evaluation_from_payload(row.evaluation_json) for row in rows
-                )
+                return tuple(_evaluation_from_payload(row.evaluation_json) for row in rows)
         except (KeyError, TypeError, ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Model evaluation read failed") from exc
 
@@ -604,8 +622,7 @@ class SQLAlchemyModelTrainingRepository:
                     .where(
                         ModelDeploymentRow.tenant_id == decision.tenant_id,
                         ModelDeploymentRow.artifact_id == rolled_back_artifact.artifact_id,
-                        ModelDeploymentRow.stage
-                        == ModelLifecycleStage.PRODUCTION.value,
+                        ModelDeploymentRow.stage == ModelLifecycleStage.PRODUCTION.value,
                         ModelDeploymentRow.status == DeploymentStatus.ACTIVE.value,
                     )
                     .with_for_update()
@@ -620,16 +637,14 @@ class SQLAlchemyModelTrainingRepository:
                 target = session.scalar(
                     select(ModelDeploymentRow).where(
                         ModelDeploymentRow.tenant_id == decision.tenant_id,
-                        ModelDeploymentRow.deployment_id
-                        == current_domain.previous_deployment_id,
+                        ModelDeploymentRow.deployment_id == current_domain.previous_deployment_id,
                     )
                 )
                 if (
                     target is None
                     or target.artifact_id != restored_artifact.artifact_id
                     or replacement_deployment.artifact_id != restored_artifact.artifact_id
-                    or replacement_deployment.target_type
-                    is not current_domain.target_type
+                    or replacement_deployment.target_type is not current_domain.target_type
                 ):
                     raise WorkflowPersistenceError("Rollback target artifact is inconsistent")
                 now = replacement_deployment.activated_at or replacement_deployment.created_at
@@ -663,9 +678,7 @@ class SQLAlchemyModelTrainingRepository:
                     ModelEvaluationRow.model_evaluation_id.in_(decision.evaluation_ids),
                 )
             ).all()
-            if {item.model_evaluation_id for item in evaluations} != set(
-                decision.evaluation_ids
-            ):
+            if {item.model_evaluation_id for item in evaluations} != set(decision.evaluation_ids):
                 raise WorkflowPersistenceError(
                     "Promotion decision references evaluation evidence from another scope"
                 )
@@ -791,14 +804,12 @@ class SQLAlchemyModelTrainingRepository:
                 ModelDeploymentRow,
                 _tenant_key(deployment.tenant_id, deployment.deployment_id),
             )
-            if deployment_row is None or _canonical(
-                deployment_row.deployment_json
-            ) != _canonical(_deployment_payload(deployment)):
+            if deployment_row is None or _canonical(deployment_row.deployment_json) != _canonical(
+                _deployment_payload(deployment)
+            ):
                 raise WorkflowPersistenceError("Promotion replay changed deployment")
         row = session.get(ModelArtifactRow, artifact.artifact_id)
-        if row is None or _canonical(row.artifact_json) != _canonical(
-            _artifact_payload(artifact)
-        ):
+        if row is None or _canonical(row.artifact_json) != _canonical(_artifact_payload(artifact)):
             raise WorkflowPersistenceError("Promotion replay changed artifact")
 
 
@@ -944,10 +955,14 @@ def _validate_evaluation_update(
     }
     if updated.status not in transitions[existing.status]:
         raise WorkflowPersistenceError("Model evaluation status cannot move backwards")
-    if existing.status in {
-        ModelEvaluationStatus.PASSED,
-        ModelEvaluationStatus.FAILED,
-    } and existing != updated:
+    if (
+        existing.status
+        in {
+            ModelEvaluationStatus.PASSED,
+            ModelEvaluationStatus.FAILED,
+        }
+        and existing != updated
+    ):
         raise WorkflowPersistenceError("Terminal model evaluations are immutable")
 
 
@@ -1015,15 +1030,12 @@ def _training_run_from_payload(payload: dict[str, Any]) -> TrainingRun:
         ),
         code_version=str(payload["code_version"]),
         training_artifact_references=tuple(
-            str(item)
-            for item in cast(list[object], payload["training_artifact_references"])
+            str(item) for item in cast(list[object], payload["training_artifact_references"])
         ),
         status=TrainingRunStatus(str(payload["status"])),
         created_at=_datetime(payload["created_at"]),
         remote_job_id=_optional_string(payload.get("remote_job_id")),
-        provider_artifact_reference=_optional_string(
-            payload.get("provider_artifact_reference")
-        ),
+        provider_artifact_reference=_optional_string(payload.get("provider_artifact_reference")),
         submitted_at=_optional_datetime(payload.get("submitted_at")),
         started_at=_optional_datetime(payload.get("started_at")),
         completed_at=_optional_datetime(payload.get("completed_at")),
@@ -1132,8 +1144,7 @@ def _evaluation_from_payload(payload: dict[str, Any]) -> ModelEvaluation:
                 maximum_regression=float(item["maximum_regression"]),
             )
             for item in (
-                cast(dict[str, Any], value)
-                for value in cast(list[object], payload["comparisons"])
+                cast(dict[str, Any], value) for value in cast(list[object], payload["comparisons"])
             )
         ),
         status=ModelEvaluationStatus(str(payload["status"])),
@@ -1207,9 +1218,7 @@ def _decision_from_payload(payload: dict[str, Any]) -> PromotionDecision:
         from_stage=ModelLifecycleStage(str(payload["from_stage"])),
         to_stage=ModelLifecycleStage(str(payload["to_stage"])),
         decision=PromotionDecisionType(str(payload["decision"])),
-        evaluation_ids=tuple(
-            str(item) for item in cast(list[object], payload["evaluation_ids"])
-        ),
+        evaluation_ids=tuple(str(item) for item in cast(list[object], payload["evaluation_ids"])),
         reason=str(payload["reason"]),
         decided_at=_datetime(payload["decided_at"]),
         reviewer_id=_optional_string(payload.get("reviewer_id")),
@@ -1232,11 +1241,11 @@ _NEXT_ARTIFACT_STAGE = {
 
 
 def _dataset_key(tenant_scope: str, dataset_id: str, version: str) -> str:
-    return sha256(f"{tenant_scope}\0{dataset_id}\0{version}".encode("utf-8")).hexdigest()
+    return sha256(f"{tenant_scope}\0{dataset_id}\0{version}".encode()).hexdigest()
 
 
 def _tenant_key(tenant_id: str, value: str) -> str:
-    return sha256(f"{tenant_id}\0{value}".encode("utf-8")).hexdigest()
+    return sha256(f"{tenant_id}\0{value}".encode()).hexdigest()
 
 
 def _canonical(payload: object) -> str:

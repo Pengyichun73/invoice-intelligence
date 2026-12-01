@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import PurePosixPath
 
-from ...application.ports.parser import ParseDiagnostic, ParsedArtifact
+from ...application.ports.parser import ParsedArtifact, ParseDiagnostic
 from ...domain.code_model import ByteRange, CallEdge, CodeSymbol, LineRange
+from ...domain.errors import HarnessError, HarnessErrorCode
 from ...domain.repository import SnapshotFile
 from ...domain.versions import ExecutionVersionBinding
-from ...domain.errors import HarnessError, HarnessErrorCode
 from .grammar_registry import GrammarRegistry
 
 
@@ -88,9 +88,7 @@ class PythonAstParser:
                 path=file.path,
                 symbols=(),
                 call_edges=(),
-                diagnostics=(
-                    ParseDiagnostic("invalid_utf8", "error", 0, len(source)),
-                ),
+                diagnostics=(ParseDiagnostic("invalid_utf8", "error", 0, len(source)),),
                 ast_fingerprint=file.checksum_sha256,
                 versions=versions,
             )
@@ -356,9 +354,7 @@ def _line_column_to_byte(lines: list[str], line: int, column: int) -> int:
         return 0
     index = min(max(line - 1, 0), len(lines) - 1)
     prefix = lines[index][: max(column, 0)]
-    return sum(len(item.encode("utf-8")) for item in lines[:index]) + len(
-        prefix.encode("utf-8")
-    )
+    return sum(len(item.encode("utf-8")) for item in lines[:index]) + len(prefix.encode("utf-8"))
 
 
 def _call_name(node: ast.AST) -> str | None:
@@ -458,8 +454,7 @@ def _tolerant_entries(
             (
                 candidate
                 for candidate in reversed(entries)
-                if candidate.start_line < start_line
-                and candidate.indent_column < indent_column
+                if candidate.start_line < start_line and candidate.indent_column < indent_column
             ),
             None,
         )
@@ -515,8 +510,7 @@ def _tolerant_call_edges(
             (
                 entry
                 for entry in reversed(entries)
-                if entry.start_line <= token.start[0]
-                and entry.indent_column <= token.start[1]
+                if entry.start_line <= token.start[0] and entry.indent_column <= token.start[1]
             ),
             None,
         )

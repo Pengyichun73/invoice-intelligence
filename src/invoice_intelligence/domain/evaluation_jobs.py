@@ -93,8 +93,16 @@ class EvaluationJob:
     admission_policy_version: str | None = None
     field_binding_policy_version: str | None = None
     evaluation_run_id: str | None = None
+    index_content_digest: str | None = None
+    index_isolated: bool = False
 
     def __post_init__(self) -> None:
+        if self.index_isolated and (
+            self.evidence_class != "memory_benefit" or self.index_content_digest is None
+            or len(self.index_content_digest) != 64
+            or any(c not in "0123456789abcdef" for c in self.index_content_digest)
+        ):
+            raise ValueError("Isolated evaluation requires an immutable index digest")
         if self.evidence_class == "diagnostic_only":
             if (
                 self.snapshot_id is None or self.dataset_id is not None

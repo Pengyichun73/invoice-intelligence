@@ -4,13 +4,14 @@ import json
 import logging
 import re
 import unicodedata
+from asyncio import Semaphore, gather
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from functools import wraps
 from hashlib import sha256
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from uuid import uuid4
 
 from invoice_intelligence.application.errors import (
@@ -29,13 +30,23 @@ from invoice_intelligence.application.ports.admission import (
     MemoryConflictRepository,
 )
 from invoice_intelligence.application.ports.business_persistence import (
+    BusinessQueryRepository,
     IdempotencyRepository,
     IdempotencyStatus,
 )
-from invoice_intelligence.application.ports.evaluation import EvaluationRunRepository
-from invoice_intelligence.application.ports.field_alias_annotations import FieldAliasAnnotationRepository
+from invoice_intelligence.application.ports.catalog_publication import CatalogReleaseReader
+from invoice_intelligence.application.ports.document_repository import DocumentReferenceRepository
+from invoice_intelligence.application.ports.evaluation import (
+    EvaluationDatasetRepository,
+    EvaluationRunRepository,
+)
 from invoice_intelligence.application.ports.examples import IndexProjectionRepository
+from invoice_intelligence.application.ports.field_alias_annotations import (
+    FieldAliasAnnotationRepository,
+)
 from invoice_intelligence.application.ports.field_semantics import (
+    CatalogMergeRecord,
+    CatalogVersionSummary,
     FieldAliasCandidateRepository,
 )
 from invoice_intelligence.application.ports.governance import (
@@ -46,11 +57,16 @@ from invoice_intelligence.application.ports.observability import (
     OCRMetricsRepository,
     OCRMetricsSummary,
 )
+from invoice_intelligence.application.services.admission_alias_learning import (
+    AdmissionAliasLearningService,
+)
 from invoice_intelligence.application.services.example_index_projection import (
+    ExampleIndexHealth,
     ExampleIndexProjectionService,
     ProjectionBatchResult,
 )
 from invoice_intelligence.application.services.field_alias_learning import (
+    CatalogMergePreview,
     FieldAliasLearningService,
 )
 from invoice_intelligence.application.services.field_semantic_catalog import (
@@ -62,6 +78,11 @@ from invoice_intelligence.application.services.field_semantic_index_projection i
     FieldSemanticProjectionBatchResult,
 )
 from invoice_intelligence.application.services.idempotency import normalize_idempotency_key
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
+from invoice_intelligence.application.services.source_evidence_revision import (
+    SourceEvidenceRevisionService,
+    SourceEvidenceSummary,
+)
 from invoice_intelligence.domain.admission import (
     MemoryAdmissionDecision,
     MemoryAdmissionDecisionAuthority,
@@ -75,10 +96,16 @@ from invoice_intelligence.domain.admission import (
     MemoryConflictStatus,
     MemoryQualityAssessment,
 )
-from invoice_intelligence.domain.evaluation import EvaluationRun
+from invoice_intelligence.domain.evaluation import (
+    EvaluationRun,
+    EvaluationRunStatus,
+    EvaluationSuite,
+    EvaluationVariant,
+)
 from invoice_intelligence.domain.examples import (
     ExampleIndexProjectionState,
     ExampleLabelType,
+    ExampleProjectionContract,
     IndexProjectionStatus,
     IndexVersion,
     ModelVersion,
@@ -104,6 +131,7 @@ from invoice_intelligence.domain.governance import (
     RetrievalMetricSummary,
     TrustedTenantContext,
 )
+from invoice_intelligence.domain.json_types import JsonValue
 from invoice_intelligence.domain.workflow import SignalVerdict
 
 _LOGGER = logging.getLogger(__name__)
@@ -150,6 +178,7 @@ def _release_claim_on_exception(
             _ACTIVE_CLAIM.reset(token)
 
     return cast(Callable[..., Awaitable[Any]], wrapped)
+
 
 _DATA_IMAGE_RE = re.compile(r"data\s*:\s*image\s*/", re.IGNORECASE)
 _BASE64_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{256,}={0,2}")
@@ -219,6 +248,9 @@ class MemoryIndexView:
     index: IndexGovernanceRecord
     metrics: RetrievalMetricSummary
     audit_event: GovernanceAuditEvent | None = None
+    effective_memory_mode: Literal["off", "shadow", "apply"] | None = "shadow"
+    memory_release_status: str = "acceptance_missing"
+    source_preflight: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +269,7 @@ class FieldSemanticProjectionExecution:
 class MemoryAdmissionGovernanceItem:
     admission: MemoryAdmissionRecord
     example: ReviewedExample
+    source_evidence_status: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -258,6 +291,9 @@ class MemoryAdmissionDetail:
     assessments: tuple[MemoryQualityAssessment, ...]
     decisions: tuple[MemoryAdmissionDecision, ...]
     conflicts: tuple[MemoryConflictRecord, ...]
+    approval_policy_version: str | None = None
+    source_evidence_summary: SourceEvidenceSummary | None = None
+    alias_candidate_submission: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +302,7 @@ class MemoryAdmissionDecisionResult:
     decision: MemoryAdmissionDecision
     projection_reconciled: bool
     audit_event: GovernanceAuditEvent | None = None
+    alias_candidate_submission: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +349,51 @@ class FieldSemanticGovernancePage:
 class FieldSemanticConflictPage:
     items: tuple[MemoryConflictRecord, ...]
     next_cursor: str | None
+    evidence_summaries: tuple["MemoryConflictEvidenceSummary", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryConflictEvidenceSource:
+    candidate_id: str
+    canonical_field_path: str
+    run_id: str | None
+    document_id: str | None
+    example_id: str | None
+    evidence_id: str | None
+    binding_decision_id: str | None
+    source_snapshot_checksum: str | None
+    observed_label: str | None
+    semantic_path: str | None
+    page_number: int | None
+    label_box: tuple[int, int, int, int] | None
+    value_box: tuple[int, int, int, int] | None
+    value_summary: str | None
+    top1_score: float | None
+    top2_score: float | None
+    score_margin: float | None
+    candidate_field_paths: tuple[str, ...]
+    candidate_scores: tuple[tuple[str, float], ...]
+    role_support: tuple[str, ...]
+    role_conflicts: tuple[str, ...]
+    reason_codes: tuple[str, ...]
+    binding_status: str
+    document_checksum: str | None = None
+    source_scope: str | None = None
+    structure_verified: bool = False
+    qualification_status: str | None = None
+    observed_value_type: str | None = None
+    original_ocr_label: str | None = None
+    candidate_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryConflictEvidenceSummary:
+    conflict_id: str
+    sources: tuple[MemoryConflictEvidenceSource, ...]
+    evidence_available: bool
+    next_action: str
+    snapshot_checksum: str = ""
+    selectable_field_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,20 +438,49 @@ class MemoryGovernanceService:
         conflict_resolution_policy_version: str,
         schema_version: str,
         ocr_metrics_repository: OCRMetricsRepository | None = None,
-        field_semantic_projection_service: (
-            FieldSemanticIndexProjectionService[Any] | None
-        ) = None,
+        field_semantic_projection_service: (FieldSemanticIndexProjectionService[Any] | None) = None,
         alias_annotation_repository: FieldAliasAnnotationRepository | None = None,
+        evaluation_dataset_repository: EvaluationDatasetRepository | None = None,
+        evaluation_model_version: str | None = None,
+        evaluation_prompt_version: str | None = None,
+        field_binding_policy_version: str | None = None,
+        model_call_recorder: ModelCallRecorder | None = None,
+        accuracy_publication: Any = None,
+        accuracy_gold: Any = None,
+        accuracy_validator: Any = None,
+        accuracy_codec: Any = None,
+        accuracy_release_objects: dict[str, tuple[str, str]] | None = None,
+        release_reader: CatalogReleaseReader | None = None,
+        accuracy_pattern_mode: Literal["off", "shadow", "apply"] = "shadow",
+        source_evidence: SourceEvidenceRevisionService | None = None,
+        extraction_result_repository: BusinessQueryRepository | None = None,
+        document_repository: DocumentReferenceRepository | None = None,
+        admission_alias_learning: AdmissionAliasLearningService[Any] | None = None,
     ) -> None:
         self._examples = example_repository
+        self._source_evidence = source_evidence
+        self._accuracy_publication = accuracy_publication
+        self._accuracy_gold = accuracy_gold
+        self._accuracy_validator = accuracy_validator
+        self._accuracy_codec = accuracy_codec
+        self._accuracy_release_objects = accuracy_release_objects or {}
+        self._release_reader = release_reader
+        self._accuracy_pattern_mode = accuracy_pattern_mode
         self._governance = governance_repository
         self._telemetry = telemetry_repository
         self._evaluations = evaluation_repository
+        self._evaluation_datasets = evaluation_dataset_repository
+        self._evaluation_model_version = evaluation_model_version
+        self._evaluation_prompt_version = evaluation_prompt_version
+        self._field_binding_policy_version = field_binding_policy_version
         self._idempotency = idempotency_repository
         self._projection_service = projection_service
         self._admissions = admission_repository
         self._conflicts = conflict_repository
         self._field_alias_candidates = field_alias_candidate_repository
+        self._extraction_results = extraction_result_repository
+        self._documents = document_repository
+        self._admission_alias_learning = admission_alias_learning
         self._field_alias_learning = field_alias_learning_service
         self._field_semantics = field_semantic_catalog
         self._admission_policy_version = self._normalize_identifier(
@@ -387,6 +498,7 @@ class MemoryGovernanceService:
         self._ocr_metrics = ocr_metrics_repository
         self._field_semantic_projection = field_semantic_projection_service
         self._alias_annotations = alias_annotation_repository
+        self._model_calls = model_call_recorder
 
     async def get_ocr_metrics(
         self,
@@ -396,6 +508,35 @@ class MemoryGovernanceService:
         if self._ocr_metrics is None:
             raise ServiceUnavailableError("OCR metric persistence is not configured")
         return await self._ocr_metrics.summarize()
+
+    async def list_field_catalog_versions(
+        self,
+        context: TrustedTenantContext,
+    ) -> tuple[CatalogVersionSummary, ...]:
+        return await self._field_alias_learning.list_catalog_versions(context)
+
+    async def preview_field_catalog_merge(
+        self,
+        context: TrustedTenantContext,
+        source_versions: tuple[str, ...],
+    ) -> CatalogMergePreview:
+        return await self._field_alias_learning.preview_catalog_merge(context, source_versions)
+
+    async def merge_field_catalogs(
+        self,
+        context: TrustedTenantContext,
+        source_versions: tuple[str, ...],
+        expected_digest: str,
+        reason: str,
+        idempotency_key: str,
+    ) -> CatalogMergeRecord:
+        return await self._field_alias_learning.merge_approved_catalogs(
+            context,
+            source_versions,
+            expected_digest,
+            reason,
+            idempotency_key,
+        )
 
     async def project_field_semantic_index(
         self,
@@ -438,9 +579,7 @@ class MemoryGovernanceService:
         service = self._field_semantic_projection
         if service is None:
             raise ServiceUnavailableError("Field semantic projection is not configured")
-        normalized_schema_version = self._normalize_identifier(
-            "schema_version", schema_version
-        )
+        normalized_schema_version = self._normalize_identifier("schema_version", schema_version)
         if normalized_schema_version != self._schema_version:
             raise BadRequestError(
                 f"schema_version must match the current Schema: {self._schema_version}"
@@ -497,6 +636,18 @@ class MemoryGovernanceService:
             raise ResourceNotFoundError("Field semantic index version was not found")
         return index
 
+    async def list_field_semantic_indexes(
+        self,
+        context: TrustedTenantContext,
+    ) -> tuple[str, ...]:
+        self._require(context, MemoryPermission.READ)
+        service = self._field_semantic_projection
+        if service is None:
+            raise ServiceUnavailableError("Field semantic projection is not configured")
+        return tuple(
+            version.value for version in await service.list_index_versions(context.tenant_id)
+        )
+
     async def get_field_semantic_index_health(
         self,
         context: TrustedTenantContext,
@@ -511,10 +662,52 @@ class MemoryGovernanceService:
             raise ResourceNotFoundError("Field semantic index version was not found")
         return await service.check_index_health(context.tenant_id, version)
 
+    async def issue_catalog_accuracy(
+        self,
+        context: TrustedTenantContext,
+        index_version: str,
+        *,
+        run_id: str,
+        gold_document_id: str,
+        targets: tuple[str, ...],
+    ) -> dict[str, str]:
+        self._require(context, MemoryPermission.REBUILD_INDEX)
+        if any(
+            item is None
+            for item in (
+                self._accuracy_publication,
+                self._accuracy_gold,
+                self._accuracy_validator,
+                self._accuracy_codec,
+                self._field_semantic_projection,
+            )
+        ):
+            raise ServiceUnavailableError("Catalog accuracy issuance is not configured")
+        version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        index = await self._field_semantic_projection.get_index_version(context.tenant_id, version)
+        if index is None:
+            raise ResourceNotFoundError("Field semantic index version was not found")
+        return await self._accuracy_publication.issue(
+            context,
+            run_id=run_id,
+            gold_document_id=gold_document_id,
+            targets=targets,
+            kind="catalog",
+            gold_service=self._accuracy_gold,
+            validator=self._accuracy_validator,
+            codec=self._accuracy_codec,
+            expected_semantic_index_version=version.value,
+        )
+
     async def activate_field_semantic_index(
         self,
         context: TrustedTenantContext,
         index_version: str,
+        *,
+        evaluation_run_id: str | None = None,
+        acceptance_reference: dict[str, str] | None = None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
     ) -> FieldSemanticIndexVersionRecord:
         self._require(context, MemoryPermission.REBUILD_INDEX)
         service = self._field_semantic_projection
@@ -524,15 +717,42 @@ class MemoryGovernanceService:
         index = await service.get_index_version(context.tenant_id, version)
         if index is None:
             raise ResourceNotFoundError("Field semantic index version was not found")
-        contains_new_annotations = (
-            await self._alias_annotations.has_promoted_annotation(
-                context.tenant_id, index.catalog_version.value)
-            if self._alias_annotations is not None else False
+        if self._accuracy_publication is None or acceptance_reference is None:
+            raise ResourceConflictError("Catalog accuracy acceptance reference required")
+        await self._accuracy_publication.require_record(
+            context.tenant_id,
+            acceptance_reference,
+            "catalog",
+            index_version=index_version,
         )
-        if contains_new_annotations:
-            raise ResourceConflictError("Alias catalog holdout evaluation is not configured")
+        await self._require_published_pair_target(context, semantic_index=index_version)
+        merge = await self._field_alias_learning.get_catalog_merge(
+            context,
+            index.catalog_version.value,
+        )
+        publish_catalog = merge is not None
+        if merge is None:
+            definitions = await self._field_semantics.list_definitions(context.tenant_id)
+            if not definitions or definitions[0].catalog_version != index.catalog_version:
+                catalogs = await self._field_alias_learning.list_catalog_versions(context)
+                governed = next(
+                    (c for c in catalogs if c.catalog_version == index.catalog_version.value), None
+                )
+                if governed is None or not governed.is_valid or governed.approved_alias_count < 1:
+                    raise ResourceConflictError("Index catalog has no valid approved governance")
+                publish_catalog = True
+        if merge is not None and merge.status != "ready":
+            raise ResourceConflictError("Catalog merge is incomplete")
+        if publish_catalog and (not reason or not idempotency_key):
+            raise BadRequestError("Catalog publication requires reason and Idempotency-Key")
         try:
-            await service.activate_index_version(context.tenant_id, version)
+            await service.activate_index_version(
+                context.tenant_id,
+                version,
+                catalog_actor=context.actor_id if publish_catalog else None,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
         except ValueError as exc:
             raise ResourceConflictError(str(exc)) from exc
         index = await service.get_index_version(context.tenant_id, version)
@@ -540,16 +760,83 @@ class MemoryGovernanceService:
             raise ResourceNotFoundError("Field semantic index version was not found")
         return index
 
-    async def rollback_field_semantic_index(self, context: TrustedTenantContext, index_version: str) -> FieldSemanticIndexVersionRecord:
+    async def _require_alias_holdout_evidence(
+        self,
+        tenant_id: str,
+        index: FieldSemanticIndexVersionRecord,
+        evaluation_run_id: str | None,
+    ) -> None:
+        if evaluation_run_id is None or self._evaluation_datasets is None:
+            raise ResourceConflictError("Alias catalog holdout evaluation is required")
+        run = await self._evaluations.get_run(tenant_id, evaluation_run_id)
+        if run is None:
+            raise ResourceNotFoundError("Alias holdout evaluation was not found")
+        if (
+            run.status is not EvaluationRunStatus.COMPLETED
+            or run.suite is not EvaluationSuite.TRUSTED_MEMORY_FIELD_BINDING
+            or not run.leakage_check_passed
+            or run.schema_version != index.schema_version
+            or run.bindings.catalog_version != index.catalog_version.value
+            or run.bindings.index_version != index.index_version
+            or run.bindings.model_version.value != self._evaluation_model_version
+            or run.bindings.prompt_version.value != self._evaluation_prompt_version
+            or run.bindings.field_binding_policy_version != self._field_binding_policy_version
+        ):
+            raise ResourceConflictError("Alias holdout evaluation versions or status do not match")
+        dataset = await self._evaluation_datasets.get_dataset(
+            tenant_id,
+            run.dataset_id,
+            run.dataset_version,
+        )
+        if dataset is None or dataset.schema_version != index.schema_version:
+            raise ResourceConflictError("Alias holdout dataset is unavailable")
+        binding_cases = tuple(
+            case for case in dataset.cases if case.field_binding_ground_truth is not None
+        )
+        if (
+            len({case.document_id for case in binding_cases}) < 20
+            or len({case.template_fingerprint for case in binding_cases}) < 3
+        ):
+            raise ResourceConflictError("Alias holdout coverage is below minimum")
+        results = {item.variant: item for item in run.results}
+        baseline = results[EvaluationVariant.STATIC_FIELD_DESCRIPTIONS]
+        candidate = results[EvaluationVariant.FIELD_DESCRIPTIONS_ALIASES]
+        baseline_metrics = baseline.overall.trusted_memory_field_metrics
+        candidate_metrics = candidate.overall.trusted_memory_field_metrics
+        if not baseline_metrics or len(baseline_metrics) != len(candidate_metrics):
+            raise ResourceConflictError("Alias holdout binding metrics are incomplete")
+        for before, after in zip(baseline_metrics, candidate_metrics):
+            if (
+                before.k != after.k
+                or after.field_binding_case_count < 20
+                or after.wrong_field_auto_fill_count != 0
+                or after.correct_alias_binding_count < before.correct_alias_binding_count
+            ):
+                raise ResourceConflictError("Alias holdout binding gate did not pass")
+
+    async def rollback_field_semantic_index(
+        self, context: TrustedTenantContext, index_version: str
+    ) -> FieldSemanticIndexVersionRecord:
         self._require(context, MemoryPermission.REBUILD_INDEX)
         service = self._field_semantic_projection
         if service is None:
             raise ServiceUnavailableError("Field semantic projection is not configured")
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        await self._require_published_pair_target(context, semantic_index=index_version)
         target = await service.get_index_version(context.tenant_id, version)
-        if (target is None or not target.is_valid or not target.ready_for_activation
-                or target.activated_at is None):
+        if (
+            target is None
+            or not target.is_valid
+            or not target.ready_for_activation
+            or target.activated_at is None
+        ):
             raise ResourceConflictError("Rollback target is not a previously activated valid index")
+        active_definitions = await self._field_semantics.list_definitions(context.tenant_id)
+        if not active_definitions or any(
+            definition.catalog_version != target.catalog_version
+            for definition in active_definitions
+        ):
+            raise ResourceConflictError("Rollback target does not match the active catalog")
         await service.activate_index_version(context.tenant_id, version)
         return target
 
@@ -678,9 +965,7 @@ class MemoryGovernanceService:
             context.tenant_id,
             example_id,
             index_version=(
-                IndexVersion(normalized_version)
-                if normalized_version is not None
-                else None
+                IndexVersion(normalized_version) if normalized_version is not None else None
             ),
             status=status,
             limit=limit + 1,
@@ -697,9 +982,7 @@ class MemoryGovernanceService:
                 and example.is_valid
             ),
             items=page,
-            next_cursor=(
-                page[-1].projection_id if has_more and page else None
-            ),
+            next_cursor=(page[-1].projection_id if has_more and page else None),
         )
 
     async def _get_example(
@@ -724,6 +1007,7 @@ class MemoryGovernanceService:
         cursor: str | None,
         run_id: str | None = None,
         field_path: str | None = None,
+        source_evidence_status: str | None = None,
     ) -> MemoryAdmissionPage:
         self._require(context, MemoryPermission.GOVERN)
         if not 1 <= limit <= 100:
@@ -732,6 +1016,72 @@ class MemoryGovernanceService:
         cursor = self._normalize_optional_identifier("cursor", cursor)
         run_id = self._normalize_optional_identifier("run_id", run_id)
         field_path = self._normalize_optional_identifier("field_path", field_path)
+        if source_evidence_status is not None:
+            if source_evidence_status not in {
+                "eligible",
+                "needs_source_revision",
+                "blocked",
+                "precheck_passed",
+            }:
+                raise BadRequestError("Unknown source evidence status")
+            if self._source_evidence is None:
+                raise ServiceUnavailableError("Source evidence revision is not configured")
+            matches: list[MemoryAdmissionGovernanceItem] = []
+            scan_cursor = cursor
+            semaphore = Semaphore(4)
+            scanned = 0
+            continuation = None
+
+            async def inspect_source(
+                record: MemoryAdmissionRecord,
+            ) -> MemoryAdmissionGovernanceItem:
+                async with semaphore:
+                    item = await self._admission_item(context.tenant_id, record)
+                    summary = await self._source_evidence.summarize_status(context, item.example)
+                    current_status = (
+                        "precheck_passed"
+                        if summary.admission_gate
+                        and summary.admission_gate.get("stage") == "pre_admission"
+                        and summary.source_precheck
+                        and summary.source_precheck.get("passed")
+                        else summary.status
+                    )
+                    return replace(item, source_evidence_status=current_status)
+
+            while len(matches) <= limit:
+                records = await self._admissions.list_by_status(
+                    context.tenant_id,
+                    normalized_statuses,
+                    limit=20,
+                    after_example_id=scan_cursor,
+                    run_id=run_id,
+                    **({"field_path": field_path} if field_path is not None else {}),
+                )
+                if not records:
+                    break
+                scanned += len(records)
+                for item in await gather(*(inspect_source(record) for record in records)):
+                    if item.source_evidence_status == source_evidence_status:
+                        matches.append(item)
+                        if len(matches) > limit:
+                            break
+                if len(matches) > limit or len(records) < 20:
+                    break
+                next_scan_cursor = records[-1].example_id
+                if next_scan_cursor == scan_cursor:
+                    raise ResourceConflictError("Admission source pagination did not advance")
+                scan_cursor = next_scan_cursor
+                if scanned >= 60:
+                    continuation = scan_cursor
+                    break
+            return MemoryAdmissionPage(
+                items=tuple(matches[:limit]),
+                next_cursor=(
+                    matches[limit - 1].admission.example_id
+                    if len(matches) > limit
+                    else continuation
+                ),
+            )
         records = await self._admissions.list_by_status(
             context.tenant_id,
             normalized_statuses,
@@ -742,14 +1092,10 @@ class MemoryGovernanceService:
         )
         has_more = len(records) > limit
         page = records[:limit]
-        items = tuple(
-            [await self._admission_item(context.tenant_id, record) for record in page]
-        )
+        items = tuple([await self._admission_item(context.tenant_id, record) for record in page])
         return MemoryAdmissionPage(
             items=items,
-            next_cursor=(
-                items[-1].admission.example_id if has_more and items else None
-            ),
+            next_cursor=(items[-1].admission.example_id if has_more and items else None),
         )
 
     async def get_admission(
@@ -773,12 +1119,184 @@ class MemoryGovernanceService:
             context.tenant_id,
             admission.example_id,
         )
+        source_evidence = getattr(self, "_source_evidence", None)
         return MemoryAdmissionDetail(
             item=item,
             assessments=assessments,
             decisions=decisions,
             conflicts=conflicts,
+            approval_policy_version=self._admission_policy_version,
+            source_evidence_summary=(
+                await source_evidence.summarize(context, item.example)
+                if source_evidence is not None
+                else None
+            ),
+            alias_candidate_submission=(
+                await self._admission_alias_learning.read(
+                    item.example,
+                    admission,
+                )
+                if getattr(self, "_admission_alias_learning", None) is not None
+                else None
+            ),
         )
+
+    async def get_source_evidence(
+        self, context: TrustedTenantContext, example_id: str
+    ) -> SourceEvidenceSummary:
+        self._require(context, MemoryPermission.READ)
+        if self._source_evidence is None:
+            raise ServiceUnavailableError("Source evidence revision is not configured")
+        example = await self._get_example(context.tenant_id, example_id)
+        return await self._source_evidence.summarize(context, example)
+
+    async def revise_source_evidence(
+        self, context: TrustedTenantContext, example_id: str, **request: Any
+    ) -> SourceEvidenceSummary:
+        self._require(context, MemoryPermission.GOVERN)
+        if self._source_evidence is None:
+            raise ServiceUnavailableError("Source evidence revision is not configured")
+        example = await self._get_example(context.tenant_id, example_id)
+        key = normalize_idempotency_key(request.pop("idempotency_key"))
+        operation = f"source-evidence-revision:{context.tenant_id}:{context.actor_id}"
+        digest = sha256(
+            json.dumps({"example_id": example_id, **request}, sort_keys=True).encode()
+        ).hexdigest()
+        await self._idempotency.claim_idempotency(operation, key, digest, example_id)
+        claim = await self._idempotency.get_idempotency(operation, key)
+        if claim is not None and claim.status is IdempotencyStatus.COMPLETED:
+            return await self._source_evidence.summarize(context, example)
+        try:
+            result = await self._source_evidence.revise(context, example, **request)
+            await self._governance.save_audit(
+                self._audit_event(
+                    context,
+                    GovernanceAction.REVISE_SOURCE_EVIDENCE,
+                    "source_evidence_revision",
+                    example_id,
+                    "source_evidence_confirmed",
+                    key,
+                    datetime.now(UTC),
+                    resource_version=result.revision_checksum,
+                )
+            )
+            await self._idempotency.complete_idempotency(
+                operation, key, digest, {"example_id": example_id}
+            )
+            if getattr(self, "_admission_alias_learning", None) is not None:
+                admission = await self._admissions.get(context.tenant_id, example_id)
+                if admission is not None:
+                    await self._admission_alias_learning.reconcile(example, admission)
+            return result
+        except Exception:
+            await self._idempotency.release_idempotency(operation, key, digest, example_id)
+            raise
+
+    async def revise_reviewed_value(
+        self, context: TrustedTenantContext, example_id: str, **request: Any
+    ) -> SourceEvidenceSummary:
+        self._require(context, MemoryPermission.GOVERN)
+        if self._source_evidence is None:
+            raise ServiceUnavailableError("Source evidence revision is not configured")
+        example = await self._get_example(context.tenant_id, example_id)
+        key = normalize_idempotency_key(request.pop("idempotency_key"))
+        operation = f"reviewed-value-revision:{context.tenant_id}:{context.actor_id}"
+        digest = sha256(
+            json.dumps(
+                {"example_id": example_id, **request}, sort_keys=True, ensure_ascii=False
+            ).encode()
+        ).hexdigest()
+        await self._idempotency.claim_idempotency(operation, key, digest, example_id)
+        claim = await self._idempotency.get_idempotency(operation, key)
+        if claim is not None and claim.status is IdempotencyStatus.COMPLETED:
+            saved_summary = (claim.response_payload or {}).get("summary")
+            if not isinstance(saved_summary, dict):
+                raise ResourceConflictError("Value revision response is unavailable")
+            return SourceEvidenceSummary(**saved_summary)
+        try:
+            result = await self._source_evidence.revise_value(context, example, **request)
+            event = self._audit_event(
+                context,
+                GovernanceAction.REVISE_REVIEWED_VALUE,
+                "reviewed_value_revision",
+                example_id,
+                "reviewed_value_revision_saved",
+                key,
+                datetime.now(UTC),
+                resource_version=(result.value_revision_reference or {}).get("checksum"),
+            )
+            existing = await self._governance.get_audit_by_idempotency_hash(
+                context.tenant_id,
+                event.action,
+                event.idempotency_key_hash,
+            )
+            if existing is not None:
+                event = replace(event, trace_id=existing.trace_id, created_at=existing.created_at)
+            await self._governance.save_audit(event)
+            if (result.value_revision_reference or {}).get("status") != "pending_materialization":
+                await self._idempotency.complete_idempotency(
+                    operation,
+                    key,
+                    digest,
+                    {
+                        "example_id": example_id,
+                        "summary": json.loads(json.dumps(asdict(result), ensure_ascii=False)),
+                    },
+                )
+            else:
+                await self._idempotency.release_idempotency(operation, key, digest, example_id)
+            return result
+        except Exception:
+            await self._idempotency.release_idempotency(operation, key, digest, example_id)
+            raise
+
+    async def revalidate_source_evidence(
+        self, context: TrustedTenantContext, example_id: str, **request: Any
+    ) -> SourceEvidenceSummary:
+        self._require(context, MemoryPermission.GOVERN)
+        if self._source_evidence is None:
+            raise ServiceUnavailableError("Source revalidation is not configured")
+        example = await self._get_example(context.tenant_id, example_id)
+        key = normalize_idempotency_key(request.pop("idempotency_key"))
+        operation = f"source-revalidation:{context.tenant_id}:{context.actor_id}"
+        digest = sha256(
+            json.dumps({"example_id": example_id, **request}, sort_keys=True).encode()
+        ).hexdigest()
+        await self._idempotency.claim_idempotency(operation, key, digest, example_id)
+        try:
+            result = await self._source_evidence.revalidate(context, example, **request)
+            event = self._audit_event(
+                context,
+                GovernanceAction.REVISE_SOURCE_EVIDENCE,
+                "source_revalidation",
+                example_id,
+                "source_qualification_revalidated",
+                key,
+                datetime.now(UTC),
+                resource_version=(result.revalidation_reference or {}).get("checksum"),
+            )
+            existing_audit = await self._governance.get_audit_by_idempotency_hash(
+                context.tenant_id,
+                event.action,
+                event.idempotency_key_hash,
+            )
+            if existing_audit is not None:
+                # 重放沿用原Trace，Repository仍严格核验资源、操作者及版本。
+                event = replace(
+                    event, trace_id=existing_audit.trace_id, created_at=existing_audit.created_at
+                )
+            await self._governance.save_audit(event)
+            await self._idempotency.complete_idempotency(
+                operation, key, digest, {"example_id": example_id}
+            )
+            if getattr(self, "_admission_alias_learning", None) is not None:
+                admission = await self._admissions.get(context.tenant_id, example_id)
+                if admission is not None:
+                    await self._admission_alias_learning.reconcile(example, admission)
+            return result
+        except Exception:
+            await self._idempotency.release_idempotency(operation, key, digest, example_id)
+            raise
 
     async def decide_admission(
         self,
@@ -817,11 +1335,7 @@ class MemoryGovernanceService:
             current.example_id,
         )
         replay = next(
-            (
-                item
-                for item in decisions
-                if item.idempotency_key_hash == idempotency_hash
-            ),
+            (item for item in decisions if item.idempotency_key_hash == idempotency_hash),
             None,
         )
         if replay is not None:
@@ -832,6 +1346,13 @@ class MemoryGovernanceService:
             ):
                 raise ResourceConflictError(
                     "Idempotency-Key is already bound to another admission decision"
+                )
+            if self._model_calls is not None:
+                await self._link_admission_decision(
+                    context.tenant_id,
+                    current.example_id,
+                    replay,
+                    await self._admissions.list_assessments(context.tenant_id, current.example_id),
                 )
             return MemoryAdmissionDecisionResult(
                 item=MemoryAdmissionGovernanceItem(current, example),
@@ -844,6 +1365,14 @@ class MemoryGovernanceService:
                     context.tenant_id,
                     action,
                     idempotency_hash,
+                ),
+                alias_candidate_submission=(
+                    await self._admission_alias_learning.reconcile(
+                        example,
+                        current,
+                    )
+                    if getattr(self, "_admission_alias_learning", None) is not None
+                    else None
                 ),
             )
         if current.revision != expected_revision:
@@ -864,7 +1393,7 @@ class MemoryGovernanceService:
         now = datetime.now(UTC)
         decision = MemoryAdmissionDecision(
             decision_id=sha256(
-                f"memory-admission-human-decision\0{idempotency_hash}".encode("utf-8")
+                f"memory-admission-human-decision\0{idempotency_hash}".encode()
             ).hexdigest(),
             tenant_id=context.tenant_id,
             example_id=current.example_id,
@@ -901,6 +1430,13 @@ class MemoryGovernanceService:
             raise ResourceConflictError(
                 "Memory admission decision conflicts with current state"
             ) from exc
+        if self._model_calls is not None:
+            await self._link_admission_decision(
+                context.tenant_id,
+                current.example_id,
+                decision,
+                assessments,
+            )
         persisted_audit = await self._governance.get_audit_by_idempotency_hash(
             context.tenant_id,
             action,
@@ -914,7 +1450,45 @@ class MemoryGovernanceService:
                 updated,
             ),
             audit_event=persisted_audit,
+            alias_candidate_submission=(
+                await self._admission_alias_learning.reconcile(
+                    example,
+                    updated,
+                )
+                if getattr(self, "_admission_alias_learning", None) is not None
+                else None
+            ),
         )
+
+    async def _link_admission_decision(
+        self,
+        tenant_id: str,
+        example_id: str,
+        decision: MemoryAdmissionDecision,
+        assessments: Sequence[MemoryQualityAssessment],
+    ) -> None:
+        advisory = max(
+            (
+                item
+                for item in assessments
+                if item.source is MemoryAssessmentSource.MODEL_ADVISORY
+                and item.assessment_id in decision.assessment_ids
+            ),
+            key=lambda item: item.created_at,
+            default=None,
+        )
+        if advisory is not None and self._model_calls is not None:
+            await self._model_calls.link_human_decision(
+                tenant_id,
+                operation="memory_quality_advisory",
+                proposal_id=advisory.assessment_id,
+                source_id=example_id,
+                fact_type="memory_admission_decision",
+                fact_id=decision.decision_id,
+                outcome=decision.status.value,
+                revision=decision.revision,
+                decided_at=decision.decided_at,
+            )
 
     async def decide_admissions_batch(
         self,
@@ -947,7 +1521,7 @@ class MemoryGovernanceService:
             strict=True,
         ):
             item_key = sha256(
-                f"memory-admission-batch\0{root_key}\0{normalized_id}".encode("utf-8")
+                f"memory-admission-batch\0{root_key}\0{normalized_id}".encode()
             ).hexdigest()
             try:
                 result = await self.decide_admission(
@@ -1018,9 +1592,7 @@ class MemoryGovernanceService:
             raise BadRequestError("Field semantic catalog scope is invalid") from exc
         if canonical_field_path is not None:
             definitions = tuple(
-                item
-                for item in definitions
-                if item.canonical_field_path == canonical_field_path
+                item for item in definitions if item.canonical_field_path == canonical_field_path
             )
         statuses = self._unique_values("field alias status", alias_statuses)
         candidates = await self._field_alias_candidates.list_for_governance(
@@ -1034,9 +1606,7 @@ class MemoryGovernanceService:
         )
         has_more = len(candidates) > limit
         page = candidates[:limit]
-        items = tuple(
-            [await self._field_alias_item(context.tenant_id, item) for item in page]
-        )
+        items = tuple([await self._field_alias_item(context.tenant_id, item) for item in page])
         return FieldSemanticGovernancePage(
             definitions=definitions,
             alias_candidates=items,
@@ -1067,10 +1637,314 @@ class MemoryGovernanceService:
         )
         has_more = len(records) > limit
         page = records[:limit]
+        evidence_summaries = await self._conflict_evidence_summaries(
+            context.tenant_id,
+            page,
+        )
         return FieldSemanticConflictPage(
             items=page,
             next_cursor=(page[-1].conflict_id if has_more and page else None),
+            evidence_summaries=evidence_summaries,
         )
+
+    async def _conflict_evidence_summaries(
+        self,
+        tenant_id: str,
+        conflicts: Sequence[MemoryConflictRecord],
+    ) -> tuple[MemoryConflictEvidenceSummary, ...]:
+        """Hydrate bounded, tenant-scoped evidence for alias governance."""
+        if not conflicts or not hasattr(self._field_alias_candidates, "list_sources"):
+            return ()
+        candidate_ids = tuple(
+            dict.fromkeys(
+                candidate_id
+                for conflict in conflicts
+                for candidate_id in conflict.field_alias_candidate_ids
+            )
+        )
+        candidates = [
+            await self._field_alias_candidates.get(tenant_id, key) for key in candidate_ids
+        ]
+        by_candidate = {item.candidate_id: item for item in candidates if item is not None}
+        result: list[MemoryConflictEvidenceSummary] = []
+        for conflict in conflicts:
+            sources: list[MemoryConflictEvidenceSource] = []
+            all_candidates_traced = True
+            for candidate_id in conflict.field_alias_candidate_ids:
+                candidate = by_candidate.get(candidate_id)
+                if candidate is None or candidate.tenant_id != tenant_id:
+                    all_candidates_traced = False
+                    continue
+                supports = await self._field_alias_candidates.list_sources(
+                    tenant_id,
+                    candidate_id,
+                )
+                if len(supports) > 8:
+                    sources = []
+                    all_candidates_traced = False
+                    break
+                if not supports:
+                    all_candidates_traced = False
+                for support in supports:
+                    hydrated = await self._hydrate_conflict_source(
+                        tenant_id,
+                        candidate.canonical_field_path,
+                        support,
+                    )
+                    status = getattr(candidate, "status", None)
+                    sources.append(
+                        replace(hydrated, candidate_status=getattr(status, "value", status))
+                    )
+            complete = (
+                all_candidates_traced
+                and bool(sources)
+                and all(
+                    source.source_snapshot_checksum
+                    and source.document_checksum
+                    and source.label_box
+                    and source.value_box
+                    and source.structure_verified
+                    and not source.role_conflicts
+                    and source.qualification_status in {"eligible", "precheck_passed"}
+                    for source in sources
+                )
+            )
+            selectable = (
+                tuple(
+                    sorted(
+                        {
+                            source.canonical_field_path
+                            for source in sources
+                            if source.qualification_status in {"eligible", "precheck_passed"}
+                        }
+                    )
+                )
+                if complete
+                else ()
+            )
+            if len(selectable) != 1:
+                selectable = ()
+            checksum = sha256(
+                json.dumps(
+                    {
+                        "conflict": asdict(conflict),
+                        "candidates": [
+                            asdict(by_candidate[key])
+                            for key in conflict.field_alias_candidate_ids
+                            if key in by_candidate
+                        ],
+                        "sources": [asdict(source) for source in sources],
+                    },
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            ).hexdigest()
+            result.append(
+                MemoryConflictEvidenceSummary(
+                    conflict_id=conflict.conflict_id,
+                    sources=tuple(sources),
+                    evidence_available=complete,
+                    next_action=(
+                        "查看来源证据并确认唯一字段"
+                        if selectable
+                        else "不同上下文支持多个字段，需修订上下文标签，不能全局选择一个字段"
+                        if complete
+                        else "来源证据不完整或仍有阻断，请先复核或修订来源"
+                    ),
+                    snapshot_checksum=checksum,
+                    selectable_field_paths=selectable,
+                )
+            )
+        return tuple(result)
+
+    async def _hydrate_conflict_source(
+        self,
+        tenant_id: str,
+        canonical_field_path: str,
+        support: Any,
+    ) -> MemoryConflictEvidenceSource:
+        binding: dict[str, Any] | None = None
+        example_id: str | None = None
+        qualification_status: str | None = None
+        document = (
+            await self._documents.get_document(support.document_id, tenant_id)
+            if self._documents is not None
+            else None
+        )
+        if self._extraction_results is not None and hasattr(self._extraction_results, "get_result"):
+            record = await self._extraction_results.get_result(support.run_id, tenant_id)
+            if (
+                record is not None
+                and record.document_id == support.document_id
+                and isinstance(record.payload, dict)
+            ):
+                bindings = record.payload.get("field_binding_evidence", [])
+                binding = next(
+                    (
+                        item
+                        for item in bindings
+                        if isinstance(item, dict) and item.get("evidence_id") == support.evidence_id
+                    ),
+                    None,
+                )
+        examples = await self._examples.list_for_governance(
+            tenant_id,
+            schema_version=None,
+            field_path=canonical_field_path,
+            label_type=None,
+            is_valid=None,
+            limit=2,
+            run_id=support.run_id,
+        )
+        if len(examples) == 1 and examples[0].document_id == support.document_id:
+            example_id = examples[0].example_id
+            if self._source_evidence is not None:
+                try:
+                    summary = await self._source_evidence.summarize(
+                        TrustedTenantContext(tenant_id, "conflict-evidence-reader", frozenset()),
+                        examples[0],
+                    )
+                except (ResourceConflictError, ResourceNotFoundError):
+                    qualification_status = "source_unavailable_or_changed"
+                else:
+                    qualification_status = (
+                        summary.status
+                        if summary.evidence_id == support.evidence_id
+                        else "source_not_selected"
+                    )
+                    revised = summary.evidence
+                    if revised is not None and revised.get("evidence_id") == support.evidence_id:
+                        binding = revised
+        decision = binding.get("binding_decision") if binding else None
+        context = binding.get("semantic_context") if binding else None
+        components = context.get("components", []) if isinstance(context, dict) else []
+        semantic_path = (
+            (context.get("display_label") if isinstance(context, dict) else None)
+            or "／".join(
+                str(item.get("text"))
+                for item in components
+                if isinstance(item, dict) and item.get("verified") and item.get("text")
+            )
+            or None
+        )
+        associations = binding.get("association_candidates", []) if binding else []
+        candidate_scores = tuple(
+            (str(item["field_path"]), float(item["ranking_score"]))
+            for item in associations
+            if isinstance(item, dict)
+            and isinstance(item.get("field_path"), str)
+            and isinstance(item.get("ranking_score"), (int, float))
+        )
+        payload_digest = (
+            sha256(
+                json.dumps(
+                    binding or {},
+                    sort_keys=True,
+                    ensure_ascii=True,
+                ).encode()
+            ).hexdigest()
+            if binding
+            else None
+        )
+        value = binding.get("current_value_text") if binding else None
+        label_boxes = (
+            [
+                box
+                for box in binding.get("review_ocr_boxes", [])
+                if isinstance(box, dict) and box.get("bounding_box") == binding.get("bounding_box")
+            ]
+            if binding
+            else []
+        )
+        return MemoryConflictEvidenceSource(
+            candidate_id=support.candidate_id,
+            canonical_field_path=canonical_field_path,
+            run_id=support.run_id,
+            document_id=support.document_id,
+            example_id=example_id,
+            evidence_id=support.evidence_id,
+            binding_decision_id=support.binding_decision_id,
+            source_snapshot_checksum=payload_digest,
+            observed_label=binding.get("observed_label") if binding else None,
+            semantic_path=semantic_path,
+            page_number=binding.get("page_number") if binding else None,
+            label_box=tuple(binding["bounding_box"])
+            if binding
+            and isinstance(binding.get("bounding_box"), list)
+            and len(binding["bounding_box"]) == 4
+            else None,
+            value_box=tuple(binding["current_value_box"])
+            if binding
+            and isinstance(binding.get("current_value_box"), list)
+            and len(binding["current_value_box"]) == 4
+            else None,
+            value_summary=self._mask_conflict_value(value),
+            top1_score=decision.get("top1_score") if isinstance(decision, dict) else None,
+            top2_score=decision.get("top2_score") if isinstance(decision, dict) else None,
+            score_margin=decision.get("score_margin") if isinstance(decision, dict) else None,
+            candidate_field_paths=tuple(
+                str(item.get("field_path"))
+                for item in associations
+                if isinstance(item, dict) and item.get("field_path")
+            )
+            or tuple(binding.get("candidate_field_paths", ()))
+            if binding
+            else (),
+            candidate_scores=candidate_scores,
+            role_support=tuple(binding.get("role_support", ())) if binding else (),
+            role_conflicts=tuple(binding.get("role_conflicts", ())) if binding else (),
+            reason_codes=tuple(
+                decision.get("reason_codes", ())
+                if isinstance(decision, dict)
+                else binding.get("association_reason_codes", ())
+                if binding
+                else ()
+            ),
+            binding_status=str(decision.get("status", "missing"))
+            if isinstance(decision, dict)
+            else "missing",
+            document_checksum=document.checksum if document is not None else None,
+            source_scope=next(
+                (item.get("source_scope") for item in associations if isinstance(item, dict)), None
+            ),
+            structure_verified=bool(
+                binding
+                and binding.get("association_verified")
+                and binding.get("current_value_unique")
+            ),
+            qualification_status=qualification_status,
+            observed_value_type=binding.get("observed_value_type") if binding else None,
+            original_ocr_label=label_boxes[0].get("text") if len(label_boxes) == 1 else None,
+        )
+
+    @staticmethod
+    def _mask_conflict_value(value: Any) -> str | None:
+        if not isinstance(value, str) or not value:
+            return None
+        if len(value) <= 4:
+            return "*" * len(value)
+        return f"{value[:2]}***{value[-2:]}"
+
+    async def _require_conflict_evidence(
+        self,
+        tenant_id: str,
+        conflict: MemoryConflictRecord,
+        target_status: MemoryConflictStatus,
+        selected_path: str | None,
+        expected_checksum: str | None,
+    ) -> str:
+        summaries = await self._conflict_evidence_summaries(tenant_id, (conflict,))
+        summary = summaries[0] if summaries else None
+        if summary is None or not summary.evidence_available:
+            raise ResourceConflictError("Conflict source evidence is incomplete")
+        if expected_checksum is not None and expected_checksum != summary.snapshot_checksum:
+            raise ResourceConflictError("Conflict source evidence changed")
+        if (
+            target_status is MemoryConflictStatus.RESOLVED
+            and selected_path not in summary.selectable_field_paths
+        ):
+            raise UnprocessableEntityError("Selected field lacks verified conflict evidence")
+        return summary.snapshot_checksum
 
     async def resolve_field_semantic_conflict(
         self,
@@ -1082,6 +1956,7 @@ class MemoryGovernanceService:
         selected_canonical_field_path: str | None,
         resolution_note: str | None,
         idempotency_key: str | None,
+        source_snapshot_checksum: str | None = None,
     ) -> MemoryConflictResolutionResult:
         return await self._decide_field_semantic_conflict(
             context,
@@ -1092,6 +1967,7 @@ class MemoryGovernanceService:
             selected_canonical_field_path=selected_canonical_field_path,
             resolution_note=resolution_note,
             idempotency_key=idempotency_key,
+            source_snapshot_checksum=source_snapshot_checksum,
         )
 
     async def dismiss_field_semantic_conflict(
@@ -1104,6 +1980,7 @@ class MemoryGovernanceService:
         selected_canonical_field_path: str | None,
         resolution_note: str | None,
         idempotency_key: str | None,
+        source_snapshot_checksum: str | None = None,
     ) -> MemoryConflictResolutionResult:
         return await self._decide_field_semantic_conflict(
             context,
@@ -1114,6 +1991,7 @@ class MemoryGovernanceService:
             selected_canonical_field_path=selected_canonical_field_path,
             resolution_note=resolution_note,
             idempotency_key=idempotency_key,
+            source_snapshot_checksum=source_snapshot_checksum,
         )
 
     async def _decide_field_semantic_conflict(
@@ -1127,6 +2005,7 @@ class MemoryGovernanceService:
         selected_canonical_field_path: str | None,
         resolution_note: str | None,
         idempotency_key: str | None,
+        source_snapshot_checksum: str | None = None,
     ) -> MemoryConflictResolutionResult:
         if not (
             context.permits(MemoryPermission.GOVERN)
@@ -1202,6 +2081,15 @@ class MemoryGovernanceService:
             )
         if conflict.status is not expected_status:
             raise ResourceConflictError("Memory conflict status is stale")
+        evidence_checksum = None
+        if conflict.field_alias_candidate_ids:
+            evidence_checksum = await self._require_conflict_evidence(
+                context.tenant_id,
+                conflict,
+                target_status,
+                selected_path,
+                source_snapshot_checksum,
+            )
         is_field_mapping_conflict = bool(conflict.candidate_field_paths)
         if target_status is MemoryConflictStatus.RESOLVED:
             if is_field_mapping_conflict and selected_path is None:
@@ -1264,7 +2152,7 @@ class MemoryGovernanceService:
         now = datetime.now(UTC)
         decision = MemoryConflictResolutionDecision(
             resolution_decision_id=sha256(
-                f"memory-conflict-resolution\0{idempotency_hash}".encode("utf-8")
+                f"memory-conflict-resolution\0{idempotency_hash}".encode()
             ).hexdigest(),
             tenant_id=context.tenant_id,
             conflict_id=conflict.conflict_id,
@@ -1290,6 +2178,14 @@ class MemoryGovernanceService:
             now,
         )
         try:
+            if evidence_checksum is not None:
+                await self._require_conflict_evidence(
+                    context.tenant_id,
+                    conflict,
+                    target_status,
+                    selected_path,
+                    evidence_checksum,
+                )
             updated = await self._conflicts.resolve_with_decision(
                 decision,
                 audit_event,
@@ -1312,15 +2208,12 @@ class MemoryGovernanceService:
                 latest = await self._conflicts.get(context.tenant_id, conflict_id)
                 if (
                     latest is not None
-                    and latest.resolution_decision_id
-                    == concurrent.resolution_decision_id
+                    and latest.resolution_decision_id == concurrent.resolution_decision_id
                 ):
                     return MemoryConflictResolutionResult(
                         conflict=latest,
                         decision=concurrent,
-                        reevaluation_registered=bool(
-                            concurrent.reevaluation_targets
-                        ),
+                        reevaluation_registered=bool(concurrent.reevaluation_targets),
                         audit_event=(
                             await self._governance.get_audit_by_idempotency_hash(
                                 context.tenant_id,
@@ -1329,8 +2222,11 @@ class MemoryGovernanceService:
                             )
                         ),
                     )
-            raise ResourceConflictError(
-                "Memory conflict was resolved concurrently"
+            latest = await self._conflicts.get(context.tenant_id, conflict_id)
+            if latest is not None and latest.status is not MemoryConflictStatus.OPEN:
+                raise ResourceConflictError("Memory conflict was resolved concurrently") from exc
+            raise ServiceUnavailableError(
+                "Conflict decision persistence failed; verify current state before retrying"
             ) from exc
         persisted_audit = await self._governance.get_audit_by_idempotency_hash(
             context.tenant_id,
@@ -1415,20 +2311,35 @@ class MemoryGovernanceService:
         idempotency_hash = sha256(key.encode("utf-8")).hexdigest()
         action = GovernanceAction.REJECT_FIELD_ALIAS
         audit_event = self._audit_event_from_hash(
-            context, action, "field_alias_candidate", alias_id, reason,
-            idempotency_hash, str(expected_revision + 1), datetime.now(UTC),
+            context,
+            action,
+            "field_alias_candidate",
+            alias_id,
+            reason,
+            idempotency_hash,
+            str(expected_revision + 1),
+            datetime.now(UTC),
         )
         try:
             rejected = await self._field_alias_learning.reject_tenant_candidate(
-                context, alias_id, reason, key, expected_revision, audit_event,
+                context,
+                alias_id,
+                reason,
+                key,
+                expected_revision,
+                audit_event,
             )
         except WorkflowPersistenceError as exc:
-            raise ResourceConflictError("Field alias rejection conflicts with current state") from exc
+            raise ResourceConflictError(
+                "Field alias rejection conflicts with current state"
+            ) from exc
         return FieldAliasDecisionResult(
             item=await self._field_alias_item(context.tenant_id, rejected),
             promoted_catalog_version=None,
             audit_event=await self._governance.get_audit_by_idempotency_hash(
-                context.tenant_id, action, idempotency_hash,
+                context.tenant_id,
+                action,
+                idempotency_hash,
             ),
         )
 
@@ -1483,8 +2394,12 @@ class MemoryGovernanceService:
         )
 
     async def delete_field_alias(
-        self, context: TrustedTenantContext, alias_id: str, reason: str,
-        expected_revision: int, idempotency_key: str | None,
+        self,
+        context: TrustedTenantContext,
+        alias_id: str,
+        reason: str,
+        expected_revision: int,
+        idempotency_key: str | None,
     ) -> FieldAliasDecisionResult:
         self._require(context, MemoryPermission.GOVERN_FIELD_ALIAS)
         alias_id = self._normalize_identifier("alias_id", alias_id)
@@ -1496,12 +2411,23 @@ class MemoryGovernanceService:
         idempotency_hash = sha256(key.encode("utf-8")).hexdigest()
         action = GovernanceAction.DELETE_FIELD_ALIAS
         audit_event = self._audit_event_from_hash(
-            context, action, "field_alias_candidate", alias_id, reason,
-            idempotency_hash, str(expected_revision + 1), datetime.now(UTC),
+            context,
+            action,
+            "field_alias_candidate",
+            alias_id,
+            reason,
+            idempotency_hash,
+            str(expected_revision + 1),
+            datetime.now(UTC),
         )
         try:
             candidate = await self._field_alias_learning.delete_tenant_alias(
-                context, alias_id, reason, key, expected_revision, audit_event,
+                context,
+                alias_id,
+                reason,
+                key,
+                expected_revision,
+                audit_event,
             )
         except WorkflowPersistenceError as exc:
             raise ResourceConflictError(
@@ -1511,18 +2437,27 @@ class MemoryGovernanceService:
             item=await self._field_alias_item(context.tenant_id, candidate),
             promoted_catalog_version=None,
             audit_event=await self._governance.get_audit_by_idempotency_hash(
-                context.tenant_id, action, idempotency_hash,
+                context.tenant_id,
+                action,
+                idempotency_hash,
             ),
         )
 
     async def govern_catalog_alias(
-        self, context: TrustedTenantContext, alias_id: str, reason: str,
-        idempotency_key: str | None, *, delete: bool,
+        self,
+        context: TrustedTenantContext,
+        alias_id: str,
+        reason: str,
+        idempotency_key: str | None,
+        *,
+        delete: bool,
     ) -> FieldAlias:
         self._require(context, MemoryPermission.GOVERN_FIELD_ALIAS)
         return await self._field_alias_learning.govern_catalog_alias(
-            context, self._normalize_identifier("alias_id", alias_id),
-            self._normalize_reason(reason), normalize_idempotency_key(idempotency_key),
+            context,
+            self._normalize_identifier("alias_id", alias_id),
+            self._normalize_reason(reason),
+            normalize_idempotency_key(idempotency_key),
             FieldAliasStatus.INVALIDATED if delete else FieldAliasStatus.SUSPENDED,
         )
 
@@ -1712,6 +2647,12 @@ class MemoryGovernanceService:
             self._audit_idempotency_hash(context, action, key),
         )
         if recovered_audit is not None:
+            if self._projection_service is not None:
+                await self._projection_service.resume_source_preflight(
+                    context.tenant_id,
+                    spec.index_version,
+                    spec.schema_version,
+                )
             recovered = self._governance_operation_result(recovered_audit, 0)
             await self._complete(operation, key, fingerprint, recovered)
             return await self._get_index_view(
@@ -1759,10 +2700,34 @@ class MemoryGovernanceService:
         self,
         context: TrustedTenantContext,
         index_version: str,
+        *,
+        summary_only: bool = False,
     ) -> MemoryIndexView:
         self._require(context, MemoryPermission.READ)
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
-        return await self._get_index_view(context.tenant_id, version)
+        return await self._get_index_view(context.tenant_id, version, summary_only=summary_only)
+
+    async def get_example_index_health(
+        self,
+        context: TrustedTenantContext,
+        index_version: str,
+    ) -> ExampleIndexHealth:
+        self._require(context, MemoryPermission.READ)
+        if self._projection_service is None:
+            raise ServiceUnavailableError("Example index projection is not configured")
+        version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        if await self._projection_service.get_index_governance(context.tenant_id, version) is None:
+            raise ResourceNotFoundError("Index version was not found")
+        return await self._projection_service.check_index_health(context.tenant_id, version)
+
+    async def list_indexes(self, context: TrustedTenantContext) -> tuple[str, ...]:
+        self._require(context, MemoryPermission.READ)
+        if self._projection_service is None:
+            raise ServiceUnavailableError("Example index projection is not configured")
+        return tuple(
+            version.value
+            for version in await self._projection_service.list_index_versions(context.tenant_id)
+        )
 
     async def project_index(
         self,
@@ -1793,11 +2758,24 @@ class MemoryGovernanceService:
         self,
         context: TrustedTenantContext,
         index_version: str,
+        *,
+        acceptance_reference: dict[str, str] | None = None,
     ) -> MemoryIndexView:
         self._require(context, MemoryPermission.REBUILD_INDEX)
         if self._projection_service is None:
             raise ServiceUnavailableError("Example index projection is not configured")
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        await self._require_published_pair_target(context, case_index=index_version)
+        if self._accuracy_publication is not None:
+            if acceptance_reference is None:
+                raise ResourceConflictError("Memory accuracy acceptance reference required")
+            record = await self._accuracy_publication.require_record(
+                context.tenant_id,
+                acceptance_reference,
+                "memory",
+            )
+            if record["binding"]["index_version"] != index_version:
+                raise ResourceConflictError("Memory acceptance index mismatch")
         try:
             await self._projection_service.activate_index_version(
                 context.tenant_id,
@@ -1807,13 +2785,22 @@ class MemoryGovernanceService:
             raise ResourceConflictError(str(exc)) from exc
         return await self._get_index_view(context.tenant_id, version)
 
-    async def rollback_index(self, context: TrustedTenantContext, index_version: str) -> MemoryIndexView:
+    async def rollback_index(
+        self, context: TrustedTenantContext, index_version: str
+    ) -> MemoryIndexView:
         self._require(context, MemoryPermission.REBUILD_INDEX)
         if self._projection_service is None:
             raise ServiceUnavailableError("Example index projection is not configured")
         version = IndexVersion(self._normalize_identifier("index_version", index_version))
+        await self._require_published_pair_target(context, case_index=index_version)
         target = await self._projection_service.get_index_governance(context.tenant_id, version)
-        if target is None or not target.is_valid or target.projection_counts.pending or target.projection_counts.processing or target.projection_counts.failed:
+        if (
+            target is None
+            or not target.is_valid
+            or target.projection_counts.pending
+            or target.projection_counts.processing
+            or target.projection_counts.failed
+        ):
             raise ResourceConflictError("Rollback target is not a fully verified valid index")
         try:
             await self._projection_service.activate_index_version(context.tenant_id, version)
@@ -1821,18 +2808,103 @@ class MemoryGovernanceService:
             raise ResourceConflictError(str(exc)) from exc
         return await self._get_index_view(context.tenant_id, version)
 
+    async def _require_published_pair_target(
+        self,
+        context: TrustedTenantContext,
+        *,
+        semantic_index: str | None = None,
+        case_index: str | None = None,
+    ) -> None:
+        reader = getattr(self, "_release_reader", None)
+        reference = (
+            await reader.resolve_release(context.tenant_id)
+            if reader is not None
+            else getattr(self, "_accuracy_release_objects", {}).get(context.tenant_id)
+        )
+        if reference is None:
+            return
+        if self._accuracy_publication is None:
+            raise ResourceConflictError("Published pair verifier unavailable")
+        record = await self._accuracy_publication.require_record(
+            context.tenant_id,
+            {"object_id": reference[0], "checksum": reference[1]},
+            "memory",
+            require_active=True,
+            allow_released_model_migration=True,
+        )
+        binding = record["binding"]
+        if (
+            semantic_index is not None
+            and binding["semantic_index_version"] != semantic_index
+            or case_index is not None
+            and binding["index_version"] != case_index
+        ):
+            raise ResourceConflictError("Paired publication required for published index changes")
+
     async def _get_index_view(
         self,
         tenant_id: str,
         version: IndexVersion,
         *,
         audit_event: GovernanceAuditEvent | None = None,
+        summary_only: bool = False,
     ) -> MemoryIndexView:
         index = await self._examples.get_index_governance(tenant_id, version)
         if index is None:
             raise ResourceNotFoundError("Index version was not found")
         metrics = await self._telemetry.summarize(tenant_id, version.value)
-        return MemoryIndexView(index=index, metrics=metrics, audit_event=audit_event)
+        if summary_only:
+            return MemoryIndexView(
+                index=index,
+                metrics=metrics,
+                audit_event=audit_event,
+                effective_memory_mode=None,
+                memory_release_status="not_checked",
+            )
+        mode: Literal["off", "shadow", "apply"] = "shadow"
+        release_status = "acceptance_missing"
+        releases = getattr(self, "_accuracy_release_objects", {})
+        reader = getattr(self, "_release_reader", None)
+        reference = (
+            await reader.resolve_release(tenant_id)
+            if reader is not None
+            else releases.get(tenant_id)
+        )
+        if getattr(self, "_accuracy_pattern_mode", "shadow") == "off":
+            mode, release_status = "off", "disabled"
+        elif reference is not None and self._accuracy_publication is not None:
+            try:
+                object_id, checksum = reference
+                record = await self._accuracy_publication.require_record(
+                    tenant_id,
+                    {"object_id": object_id, "checksum": checksum},
+                    "memory",
+                    require_active=True,
+                    allow_released_model_migration=True,
+                )
+                if record["binding"]["index_version"] == version.value:
+                    release_status = "valid"
+                    mode = getattr(self, "_accuracy_pattern_mode", "shadow")
+                else:
+                    if record["binding"]["index_version"] is None:
+                        mode, release_status = "off", "field_only"
+                    else:
+                        release_status = "index_mismatch"
+            except Exception:
+                release_status = "acceptance_invalid"
+        report = (
+            await self._projection_service.source_report(tenant_id, version)
+            if self._projection_service
+            else None
+        )
+        return MemoryIndexView(
+            index=index,
+            metrics=metrics,
+            audit_event=audit_event,
+            effective_memory_mode=mode,
+            memory_release_status=release_status,
+            source_preflight=report,
+        )
 
     @_release_claim_on_exception
     async def submit_feedback(
@@ -1909,7 +2981,7 @@ class MemoryGovernanceService:
         await self._get_example(context.tenant_id, example_id)
         now = datetime.now(UTC)
         feedback_id = sha256(
-            f"memory-feedback\0{context.tenant_id}\0{fingerprint}".encode("utf-8")
+            f"memory-feedback\0{context.tenant_id}\0{fingerprint}".encode()
         ).hexdigest()
         feedback_record = RetrievalFeedback(
             feedback_id=feedback_id,
@@ -1998,9 +3070,7 @@ class MemoryGovernanceService:
                     MemoryAdmissionStatus.REJECTED,
                 }
             ),
-            MemoryAdmissionStatus.SUSPENDED: frozenset(
-                {MemoryAdmissionStatus.APPROVED}
-            ),
+            MemoryAdmissionStatus.SUSPENDED: frozenset({MemoryAdmissionStatus.APPROVED}),
             MemoryAdmissionStatus.APPROVED: frozenset(),
             MemoryAdmissionStatus.REJECTED: frozenset(),
             MemoryAdmissionStatus.INVALIDATED: frozenset(),
@@ -2017,9 +3087,7 @@ class MemoryGovernanceService:
         conflicts: Sequence[MemoryConflictRecord],
     ) -> None:
         if not example.is_reviewed or not example.is_valid:
-            raise ResourceConflictError(
-                "Only reviewed and valid examples may be approved"
-            )
+            raise ResourceConflictError("Only reviewed and valid examples may be approved")
         deterministic = tuple(
             item
             for item in assessments
@@ -2040,9 +3108,7 @@ class MemoryGovernanceService:
                 "Deterministic quality failures cannot be overridden by human approval"
             )
         if any(item.status is MemoryConflictStatus.OPEN for item in conflicts):
-            raise ResourceConflictError(
-                "Open memory conflicts must be resolved before approval"
-            )
+            raise ResourceConflictError("Open memory conflicts must be resolved before approval")
 
     async def _reconcile_admission_projection(
         self,
@@ -2110,7 +3176,8 @@ class MemoryGovernanceService:
             candidate=candidate,
             support=support,
             application_count=await self._field_alias_candidates.count_sources(
-                tenant_id, candidate.candidate_id,
+                tenant_id,
+                candidate.candidate_id,
             ),
             source_reviewer_count=len(reviewers),
             conflict_ids=tuple(item.conflict_id for item in conflicts),
@@ -2122,7 +3189,7 @@ class MemoryGovernanceService:
         namespace: str,
         key: str,
     ) -> str:
-        return sha256(f"{tenant_id}\0{namespace}\0{key}".encode("utf-8")).hexdigest()
+        return sha256(f"{tenant_id}\0{namespace}\0{key}".encode()).hexdigest()
 
     def _validate_conflict_resolution_replay(
         self,
@@ -2194,10 +3261,7 @@ class MemoryGovernanceService:
             fingerprint,
             resource_id,
         )
-        if (
-            claim.status is IdempotencyStatus.IN_PROGRESS
-            and claim.resource_id != resource_id
-        ):
+        if claim.status is IdempotencyStatus.IN_PROGRESS and claim.resource_id != resource_id:
             audit = await self._governance.get_audit_by_idempotency_hash(
                 context.tenant_id,
                 action,
@@ -2207,10 +3271,7 @@ class MemoryGovernanceService:
                 raise IdempotencyInProgressError(
                     "An equivalent memory governance operation is already in progress"
                 )
-        if (
-            claim.status is IdempotencyStatus.IN_PROGRESS
-            and claim.resource_id == resource_id
-        ):
+        if claim.status is IdempotencyStatus.IN_PROGRESS and claim.resource_id == resource_id:
             _ACTIVE_CLAIM.set((operation, key, fingerprint, resource_id))
         return key, fingerprint, operation
 
@@ -2263,9 +3324,7 @@ class MemoryGovernanceService:
                     else None
                 ),
                 trace_id=(
-                    str(payload["trace_id"])
-                    if payload.get("trace_id") is not None
-                    else None
+                    str(payload["trace_id"]) if payload.get("trace_id") is not None else None
                 ),
                 performed_at=datetime.fromisoformat(str(payload["performed_at"])),
             )
@@ -2349,9 +3408,7 @@ class MemoryGovernanceService:
         now: datetime,
     ) -> GovernanceAuditEvent:
         audit_id = sha256(
-            f"memory-audit\0{context.tenant_id}\0{action.value}\0{key_hash}".encode(
-                "utf-8"
-            )
+            f"memory-audit\0{context.tenant_id}\0{action.value}\0{key_hash}".encode()
         ).hexdigest()
         return GovernanceAuditEvent(
             audit_id=audit_id,
@@ -2375,9 +3432,7 @@ class MemoryGovernanceService:
         if len(normalized) > 2_000:
             raise BadRequestError("reason exceeds 2000 characters")
         if _DATA_IMAGE_RE.search(normalized) or _BASE64_BLOCK_RE.search(normalized):
-            raise UnprocessableEntityError(
-                "reason must not contain image or Base64 payloads"
-            )
+            raise UnprocessableEntityError("reason must not contain image or Base64 payloads")
         normalized = _EMAIL_RE.sub("[REDACTED_EMAIL]", normalized)
         normalized = _PHONE_RE.sub("[REDACTED_NUMBER]", normalized)
         return _LONG_NUMBER_RE.sub("[REDACTED_NUMBER]", normalized)
@@ -2388,9 +3443,7 @@ class MemoryGovernanceService:
         action: GovernanceAction,
         key: str,
     ) -> str:
-        return sha256(
-            f"{context.tenant_id}\0{action.value}\0{key}".encode("utf-8")
-        ).hexdigest()
+        return sha256(f"{context.tenant_id}\0{action.value}\0{key}".encode()).hexdigest()
 
     @staticmethod
     def _admission_action(status: MemoryAdmissionStatus) -> GovernanceAction:
@@ -2408,6 +3461,7 @@ class MemoryGovernanceService:
     ) -> bool:
         return (
             index.schema_version == spec.schema_version
+            and index.projection_contract is ExampleProjectionContract.FIELD_PATTERN_V1
             and index.dense_model_version == spec.dense_model_version
             and index.sparse_model_version == spec.sparse_model_version
             and index.rerank_model_version == spec.rerank_model_version

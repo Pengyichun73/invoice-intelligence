@@ -2,12 +2,14 @@
 
 import logging
 from dataclasses import dataclass, replace
-from typing import Generic, TypeVar
+from typing import TypeVar
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
+from pydantic import BaseModel
 
 from invoice_intelligence.application.errors import (
+    ExtractionLeaseLostError,
     HumanCorrectionError,
     VisionExtractionError,
     WorkflowIdentityError,
@@ -28,12 +30,23 @@ from invoice_intelligence.application.ports.workflow import (
     ReviewTaskRepository,
     WorkflowRunRepository,
 )
+from invoice_intelligence.application.services.document_artifacts import (
+    evaluation_extraction_payload,
+)
+from invoice_intelligence.application.services.extraction_binding_context import (
+    current_isolated_binding,
+)
 from invoice_intelligence.application.services.field_semantic_binding import (
     FieldSemanticBindingService,
+)
+from invoice_intelligence.application.services.isolated_extraction_binding import (
+    IsolatedExtractionBindingService,
 )
 from invoice_intelligence.application.services.memory_admission import (
     MemoryAdmissionService,
 )
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
+from invoice_intelligence.application.services.null_semantics import normalize_extraction_nulls
 from invoice_intelligence.application.services.vision_extraction import VisionExtractionService
 from invoice_intelligence.domain.extraction import (
     ExtractionAnomaly,
@@ -45,13 +58,13 @@ from invoice_intelligence.domain.field_semantics import (
     FieldBindingStatus,
 )
 from invoice_intelligence.domain.workflow import (
+    CorrectionEvent,
     FieldDecision,
     HumanCorrection,
     ReviewEvidenceSummary,
     ReviewField,
     ReviewRequest,
     SignalVerdict,
-    ValidationIssue,
     ValidationOutcome,
     ValidationRoute,
     WorkflowIdentity,
@@ -80,7 +93,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class WorkflowDependencies(Generic[InvoiceT]):
+class WorkflowDependencies[InvoiceT]:
     """Application boundaries injected into graph nodes."""
 
     output_schema: type[InvoiceT]
@@ -99,6 +112,8 @@ class WorkflowDependencies(Generic[InvoiceT]):
     correction_context_limit: int = 20
     memory_recovery_lease_seconds: float = 300.0
     privacy_telemetry: PrivacyTelemetry | None = None
+    model_call_recorder: ModelCallRecorder | None = None
+    isolated_bindings: IsolatedExtractionBindingService | None = None
 
     def __post_init__(self) -> None:
         if self.correction_context_limit <= 0:
@@ -107,7 +122,7 @@ class WorkflowDependencies(Generic[InvoiceT]):
             raise ValueError("memory_recovery_lease_seconds must be greater than zero")
 
 
-class InvoiceWorkflowNodes(Generic[InvoiceT]):
+class InvoiceWorkflowNodes[InvoiceT]:
     """Node implementation with deterministic routing inputs and idempotent writes."""
 
     def __init__(self, dependencies: WorkflowDependencies[InvoiceT]) -> None:
@@ -119,6 +134,9 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         config: RunnableConfig,
     ) -> StateUpdate:
         try:
+            bindings = getattr(self._dependencies, "isolated_bindings", None)
+            if bindings is not None:
+                await bindings.verify_current(state["tenant_id"])
             configurable = config.get("configurable", {})
             runtime_thread_id = configurable.get("thread_id")
             if runtime_thread_id != state["thread_id"]:
@@ -140,6 +158,15 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
 
     async def retrieve_correction_context(self, state: GraphState) -> StateUpdate:
         try:
+            if state.get("memory_evidence_unavailable"):
+                return {
+                    "correction_context_retrieved": True,
+                    "correction_context": [],
+                    "reviewed_example_context": None,
+                }
+            bindings = getattr(self._dependencies, "isolated_bindings", None)
+            if bindings is not None:
+                await bindings.verify_current(state["tenant_id"])
             extraction_payload = state["extraction"]
             if extraction_payload is None:
                 raise ValueError("Baseline extraction is missing")
@@ -147,7 +174,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 extraction_payload,
                 self._dependencies.output_schema,
             )
-            context = ()
+            context: tuple[CorrectionEvent, ...] = ()
             reviewed_context = None
             reviewed_provider = self._dependencies.reviewed_example_context_provider
             if reviewed_provider is None:
@@ -169,61 +196,225 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                         state["tenant_id"],
                         baseline.invoice,
                         baseline.field_evidence,
+                        binding_evidence=baseline.field_binding_evidence,
+                        document_id=state["document_id"],
+                        current_run_id=state["run_id"],
                     )
                 except Exception:
+                    fixed = current_isolated_binding(state["tenant_id"])
+                    if fixed is not None and fixed.get("purpose") != "released_memory":
+                        raise
                     logger.warning(
                         "Reviewed-example retrieval failed; continuing without case context"
                     )
             return {
                 "correction_context_retrieved": True,
                 "correction_context": correction_events_to_state(context),
-                "reviewed_example_context": reviewed_example_context_to_state(
-                    reviewed_context
-                ),
+                "reviewed_example_context": reviewed_example_context_to_state(reviewed_context),
             }
         except Exception as exc:
             return await self._failure_update(state, "retrieve_correction_context", exc)
 
     async def extract_invoice(self, state: GraphState) -> StateUpdate:
         try:
+            if state.get("memory_evidence_unavailable") and state["extraction"] is not None:
+                return {"extraction": state["extraction"]}
+            bindings = getattr(self._dependencies, "isolated_bindings", None)
+            if bindings is not None:
+                await bindings.verify_current(state["tenant_id"])
             correction_context = correction_events_from_state(state["correction_context"])
             reviewed_context = reviewed_example_context_from_state(
                 state["reviewed_example_context"]
             )
             focus_field_paths: tuple[str, ...] = ()
-            if reviewed_context is not None and state["extraction"] is not None:
+            baseline = None
+            if state["extraction"] is not None:
                 baseline = self._dependencies.extraction_codec.load(
                     state["extraction"], self._dependencies.output_schema
                 )
+                if bindings is not None and state["correction_context_retrieved"]:
+                    saved = await bindings.load_stage(
+                        state["tenant_id"],
+                        state["document_id"],
+                        state["run_id"],
+                        "baseline",
+                    )
+                    original = self._dependencies.extraction_codec.load(
+                        saved,
+                        self._dependencies.output_schema,
+                    )
+                    baseline = replace(
+                        baseline,
+                        raw_ocr_observations=original.raw_ocr_observations,
+                    )
+            if state["extraction"] is not None and (
+                reviewed_context is not None
+                or getattr(self._dependencies.extraction_service, "has_pattern_matching", False)
+            ):
+                assert baseline is not None
+                preliminary = self._dependencies.extraction_validator.validate(baseline)
+                decisions = preliminary.field_decisions
+                accepted_paths = {
+                    item.field_path
+                    for item in decisions
+                    if item.route is ValidationRoute.ACCEPTED and item.field_path is not None
+                }
                 review_paths = {
                     item.field_path
-                    for item in self._dependencies.extraction_validator.validate(
-                        baseline
-                    ).field_decisions
-                    if item.route is ValidationRoute.REVIEW_REQUIRED
-                    and item.field_path is not None
+                    for item in decisions
+                    if item.route is ValidationRoute.REVIEW_REQUIRED and item.field_path is not None
                 }
-                case_paths = {
-                    item.field_path
-                    for item in (
-                        *reviewed_context.verified_correct_examples,
-                        *reviewed_context.reviewed_correction_examples,
-                        *reviewed_context.reviewed_negative_examples,
+                review_paths.update(
+                    path
+                    for evidence in baseline.field_binding_evidence
+                    if evidence.binding_decision is not None
+                    and evidence.binding_decision.requires_review
+                    for path in evidence.candidate_field_paths
+                )
+                review_paths.difference_update(accepted_paths)
+                case_paths = (
+                    {
+                        item.field_path
+                        for item in (
+                            *reviewed_context.verified_correct_examples,
+                            *reviewed_context.reviewed_correction_examples,
+                            *reviewed_context.reviewed_negative_examples,
+                        )
+                    }
+                    if reviewed_context is not None
+                    else set()
+                )
+                focus_field_paths = tuple(sorted(review_paths))
+                if getattr(preliminary, "rejected", False):
+                    focus_field_paths = ()
+                fixed = current_isolated_binding(state["tenant_id"])
+                if fixed is not None and fixed.get("purpose") == "accuracy_validation":
+                    targets = fixed.get("validation_targets", "")
+                    focus_field_paths = tuple(
+                        sorted(
+                            set(focus_field_paths)
+                            | (
+                                set(targets.split(",")) & case_paths
+                                if isinstance(targets, str)
+                                else set()
+                            )
+                        )
                     )
-                }
-                focus_field_paths = tuple(sorted(review_paths & case_paths))
-            result = await self._dependencies.extraction_service.extract(
-                document=document_from_state(state),
-                output_schema=self._dependencies.output_schema,
-                tenant_id=state["tenant_id"],
-                prompt_context=VisionPromptContext(
+            try:
+                prompt_context = VisionPromptContext(
                     correction_events=correction_context,
                     reviewed_examples=reviewed_context,
                     focus_field_paths=focus_field_paths,
-                ),
-                trace_id=trace_id_from_state(state),
-            )
-            return {"extraction": self._dependencies.extraction_codec.dump(result)}
+                )
+                if state["extraction"] is not None and state["correction_context_retrieved"]:
+                    assert baseline is not None
+                    result = await self._dependencies.extraction_service.refine_baseline(
+                        document=document_from_state(state),
+                        baseline=baseline,
+                        output_schema=self._dependencies.output_schema,
+                        tenant_id=state["tenant_id"],
+                        context=prompt_context,
+                        current_run_id=state["run_id"],
+                    )
+                else:
+                    recovery_loader = getattr(bindings, "load_recovery_baseline", None)
+                    recovered = (
+                        await recovery_loader(state["tenant_id"], state["document_id"])
+                        if recovery_loader is not None and state["extraction"] is None
+                        else None
+                    )
+                    if recovered is not None:
+                        result = self._dependencies.extraction_codec.load(
+                            recovered,
+                            self._dependencies.output_schema,
+                        )
+                        logger.info(
+                            "validation_baseline_reused",
+                            extra={
+                                "run_id": state["run_id"],
+                                "stage": "baseline",
+                                "outcome": "reused",
+                            },
+                        )
+                    else:
+                        result = await self._dependencies.extraction_service.extract(
+                            document=document_from_state(state),
+                            output_schema=self._dependencies.output_schema,
+                            tenant_id=state["tenant_id"],
+                            prompt_context=prompt_context,
+                            trace_id=trace_id_from_state(state),
+                        )
+            except VisionExtractionError as exc:
+                if state["extraction"] is None or not state["correction_context_retrieved"]:
+                    raise
+                logger.warning(
+                    "reviewed_context_visual_reread_fallback",
+                    extra={
+                        "run_id": state["run_id"],
+                        "reason_code": exc.reason_code,
+                        "trace_id": exc.trace_id,
+                    },
+                )
+                return {"extraction": state["extraction"]}
+            if focus_field_paths and state["extraction"] is not None:
+                assert baseline is not None
+                baseline_values = (
+                    baseline.invoice.model_dump(mode="json")
+                    if isinstance(baseline.invoice, BaseModel)
+                    else {}
+                )
+                current_values = (
+                    result.invoice.model_dump(mode="json")
+                    if isinstance(result.invoice, BaseModel)
+                    else {}
+                )
+                logger.info(
+                    "reviewed_context_visual_reread_difference",
+                    extra={
+                        "run_id": identity_from_state(state).run_id,
+                        "focused_field_count": len(focus_field_paths),
+                        "changed_field_count": sum(
+                            baseline_values.get(path) != current_values.get(path)
+                            for path in focus_field_paths
+                        ),
+                    },
+                )
+            stage_refs = list(state.get("isolated_stage_references", []))
+            evidence_unavailable = False
+            if bindings is not None:
+                try:
+                    ref = await bindings.save_stage(
+                        state["tenant_id"],
+                        state["document_id"],
+                        state["run_id"],
+                        "memory" if state["correction_context_retrieved"] else "baseline",
+                        evaluation_extraction_payload(self._dependencies.extraction_codec, result),
+                    )
+                except Exception:
+                    fixed = current_isolated_binding(state["tenant_id"])
+                    if fixed is not None and fixed.get("purpose") != "released_memory":
+                        raise
+                    evidence_unavailable = True
+                    ref = None
+                    logger.warning(
+                        "business_evidence_storage_degraded", extra={"run_id": state["run_id"]}
+                    )
+                    if state["correction_context_retrieved"]:
+                        assert baseline is not None
+                        result = baseline
+                if ref is not None and ref not in stage_refs:
+                    stage_refs.append(ref)
+            update: StateUpdate = {"extraction": self._dependencies.extraction_codec.dump(result)}
+            if (
+                getattr(self._dependencies.extraction_service, "has_controlled_text_review", False)
+                is True
+            ):
+                update["controlled_text_review_requested"] = True
+            if evidence_unavailable:
+                update["memory_evidence_unavailable"] = True
+            if stage_refs:
+                update["isolated_stage_references"] = stage_refs
+            return update
         except Exception as exc:
             return await self._failure_update(state, "extract_invoice", exc)
 
@@ -236,6 +427,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 extraction_payload,
                 self._dependencies.output_schema,
             )
+            result = normalize_extraction_nulls(result)
             result = self._with_reviewed_example_conflicts(result, state)
             result = self._with_cross_page_field_conflicts(result)
             outcome = self._dependencies.extraction_validator.validate(result)
@@ -245,6 +437,20 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             decisions_state = field_decisions_to_state(outcome.field_decisions)
             issues_state = issues_to_state(outcome.issues)
             extraction_state = self._dependencies.extraction_codec.dump(result)
+            recorder = self._dependencies.model_call_recorder
+            if recorder is not None:
+                for decision in outcome.field_decisions:
+                    if decision.field_path is None:
+                        continue
+                    recorder.record_decision(
+                        operation="vision_field_proposal",
+                        identity_key=decision.field_path,
+                        proposal_id=f"{identity.run_id}:{decision.field_path}",
+                        field_path=decision.field_path,
+                        outcome=decision.route.value,
+                        candidate_count=min(len(decision.candidate_values), 100),
+                    )
+                await recorder.flush_decisions()
             if outcome.rejected:
                 failure_message = "validate_extraction rejected unusable document evidence"
                 await self._dependencies.run_repository.upsert_status(
@@ -365,16 +571,14 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             )
             document = document_from_state(state)
             prior_events = correction_events_from_state(state["correction_events"])
-            recorded = await (
-                self._dependencies.memory_admission_service.record_review_facts(
-                    identity=identity,
-                    tenant_id=state["tenant_id"],
-                    document=document,
-                    original_result=result,
-                    reviewed_result=corrected_result,
-                    review=correction,
-                    correction_events=events,
-                )
+            recorded = await self._dependencies.memory_admission_service.record_review_facts(
+                identity=identity,
+                tenant_id=state["tenant_id"],
+                document=document,
+                original_result=result,
+                reviewed_result=corrected_result,
+                review=correction,
+                correction_events=events,
             )
             await self._dependencies.review_repository.resolve_review(
                 identity,
@@ -486,29 +690,18 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
     ) -> ExtractionResult[InvoiceT]:
         required = {item.evidence_id for item in review_request.field_bindings}
         submitted = {item.evidence_id for item in correction.field_bindings}
-        missing = required.difference(submitted)
-        if missing:
-            raise HumanCorrectionError(
-                "Human review omitted required field bindings: "
-                + ", ".join(sorted(missing))
-            )
         unexpected = submitted.difference(required)
         if unexpected:
             raise HumanCorrectionError(
-                "Human review contains unexpected field bindings: "
-                + ", ".join(sorted(unexpected))
+                "Human review contains unexpected field bindings: " + ", ".join(sorted(unexpected))
             )
         if not correction.field_bindings:
             return result
         service = self._dependencies.field_semantic_binding_service
         if service is None:
             raise HumanCorrectionError("Field semantic binding is not configured")
-        current_by_id = {
-            item.evidence_id: item for item in result.field_binding_evidence
-        }
-        requested_by_id = {
-            item.evidence_id: item for item in review_request.field_bindings
-        }
+        current_by_id = {item.evidence_id: item for item in result.field_binding_evidence}
+        requested_by_id = {item.evidence_id: item for item in review_request.field_bindings}
         reviewed_by_id: dict[str, FieldBindingEvidence] = {}
         try:
             for review in correction.field_bindings:
@@ -518,15 +711,14 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                     raise HumanCorrectionError(
                         "Field binding review request is stale or outside this extraction"
                     )
-                reviewed_by_id[review.evidence_id] = (
-                    await service.confirm_reviewed_binding(
-                        tenant_id=state["tenant_id"],
-                        identity=identity,
-                        reviewer_id=correction.reviewer_id,
-                        invoice=result.invoice,
-                        evidence=current,
-                        review=review,
-                    )
+                reviewed_by_id[review.evidence_id] = await service.confirm_reviewed_binding(
+                    tenant_id=state["tenant_id"],
+                    identity=identity,
+                    reviewer_id=correction.reviewer_id,
+                    invoice=result.invoice,
+                    evidence=current,
+                    review=review,
+                    document_evidence=result.field_binding_evidence,
                 )
         except HumanCorrectionError:
             raise
@@ -545,8 +737,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         return replace(
             result,
             field_binding_evidence=tuple(
-                reviewed_by_id.get(item.evidence_id, item)
-                for item in result.field_binding_evidence
+                reviewed_by_id.get(item.evidence_id, item) for item in result.field_binding_evidence
             ),
         )
 
@@ -594,11 +785,9 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             memory_status = MemoryRecoveryStatus.PENDING.value
             memory_trace_id = state.get("memory_trace_id")
             try:
-                recovery = await (
-                    self._dependencies.memory_admission_service.get_review_recovery(
-                        state["tenant_id"],
-                        recovery_id,
-                    )
+                recovery = await self._dependencies.memory_admission_service.get_review_recovery(
+                    state["tenant_id"],
+                    recovery_id,
                 )
                 if recovery is not None:
                     memory_status = recovery.status.value
@@ -643,12 +832,14 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 continue
             if ("cross_page_field_conflict", field_path) in existing:
                 continue
-            additions.append(ExtractionAnomaly(
-                code="cross_page_field_conflict",
-                message="同一字段在不同页出现不同候选值；请按证据页码和位置逐项核对，防止跨页串值。",
-                field_path=field_path,
-                page_number=None,
-            ))
+            additions.append(
+                ExtractionAnomaly(
+                    code="cross_page_field_conflict",
+                    message="同一字段在不同页出现不同候选值；请按证据页码和位置逐项核对，防止跨页串值。",
+                    field_path=field_path,
+                    page_number=None,
+                )
+            )
         return replace(result, anomalies=(*result.anomalies, *additions)) if additions else result
 
     def _with_field_binding_validation(
@@ -656,32 +847,9 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         result: ExtractionResult[InvoiceT],
         outcome: ValidationOutcome,
     ) -> ValidationOutcome:
-        if self._dependencies.field_semantic_binding_service is None:
-            return outcome
-        pending = tuple(
-            item
-            for item in result.field_binding_evidence
-            if item.binding_decision is None
-            or item.binding_decision.status not in (FieldBindingStatus.ACCEPTED, FieldBindingStatus.IGNORED)
-        )
-        if not pending or outcome.rejected:
-            return outcome
-        additions = (
-            ()
-            if any(item.code == "field_binding_review_required" for item in outcome.issues)
-            else (
-                ValidationIssue(
-                    code="field_binding_review_required",
-                    message="图片字段标签未能确定性绑定到唯一 Schema 字段。",
-                    field_path=None,
-                ),
-            )
-        )
-        return ValidationOutcome(
-            route=ValidationRoute.REVIEW_REQUIRED,
-            field_decisions=outcome.field_decisions,
-            issues=(*outcome.issues, *additions),
-        )
+        # 字段Validator已核验当前关联；可选标签观察不能额外否决整单。
+        # 保留原字段级冲突与待审结果，不通过清除标签证据改变路由。
+        return outcome
 
     async def _failure_update(
         self,
@@ -690,6 +858,8 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         error: Exception,
     ) -> StateUpdate:
         message = f"{node_name} failed: {type(error).__name__}"
+        if isinstance(error, ExtractionLeaseLostError):
+            raise error
         error_code = None
         trace_id = None
         if isinstance(error, VisionExtractionError):
@@ -698,6 +868,9 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             message += f" [{error_code}]"
             if trace_id is not None:
                 message += f" trace_id={trace_id}"
+        frame = error.__traceback__
+        while frame is not None and frame.tb_next is not None:
+            frame = frame.tb_next
         logger.error(
             "workflow_node_failed",
             extra={
@@ -706,6 +879,9 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 "error_type": type(error).__name__,
                 "error_code": error_code,
                 "trace_id": trace_id,
+                "stage": node_name,
+                "error_source_function": frame.tb_frame.f_code.co_name if frame else None,
+                "error_source_line": frame.tb_lineno if frame else None,
             },
         )
         try:
@@ -715,6 +891,8 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                 state["tenant_id"],
                 failure_message=message,
             )
+        except ExtractionLeaseLostError:
+            raise
         except Exception:
             pass
         return {
@@ -745,15 +923,10 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         result: ExtractionResult[InvoiceT],
         state: GraphState,
     ) -> ExtractionResult[InvoiceT]:
-        context = reviewed_example_context_from_state(
-            state["reviewed_example_context"]
-        )
+        context = reviewed_example_context_from_state(state["reviewed_example_context"])
         if context is None or not context.conflicting_field_paths:
             return result
-        existing = {
-            (anomaly.code, anomaly.field_path)
-            for anomaly in result.anomalies
-        }
+        existing = {(anomaly.code, anomaly.field_path) for anomaly in result.anomalies}
         additions = tuple(
             ExtractionAnomaly(
                 code="reviewed_examples_conflict",
@@ -775,8 +948,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         review_paths = frozenset(
             decision.field_path
             for decision in decisions
-            if decision.route is ValidationRoute.REVIEW_REQUIRED
-            and decision.field_path is not None
+            if decision.route is ValidationRoute.REVIEW_REQUIRED and decision.field_path is not None
         )
         return ReviewRequest(
             fields=tuple(
@@ -788,14 +960,15 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                         signal.rule
                         for signal in decision.signals
                         if signal.verdict is not SignalVerdict.PASSED
+                        and signal.rule != "image_resolution"
                     ),
                     reasons=tuple(
                         signal.message
                         for signal in decision.signals
                         if signal.verdict is not SignalVerdict.PASSED
+                        and signal.rule != "image_resolution"
                     ),
-                    user_action=decision.user_action
-                    or "请核对原始文档并提交明确值。",
+                    user_action=decision.user_action or "请核对原始文档并提交明确值。",
                 )
                 for decision in decisions
                 if decision.route is ValidationRoute.REVIEW_REQUIRED
@@ -803,8 +976,18 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             field_bindings=tuple(
                 item
                 for item in result.field_binding_evidence
-                if item.binding_decision is None
-                or item.binding_decision.status not in (FieldBindingStatus.ACCEPTED, FieldBindingStatus.IGNORED)
+                if item.binding_decision is not None
+                and (
+                    item.binding_decision.status
+                    not in (
+                        FieldBindingStatus.ACCEPTED,
+                        FieldBindingStatus.IGNORED,
+                    )
+                    or (
+                        item.binding_decision.status is FieldBindingStatus.ACCEPTED
+                        and item.binding_decision.selected_canonical_field_path in review_paths
+                    )
+                )
             ),
             evidence_sources=cls._review_evidence_sources(result, review_paths),
         )
@@ -815,10 +998,8 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
         result: ExtractionResult[InvoiceT],
         review_paths: frozenset[str],
     ) -> tuple[ReviewEvidenceSummary, ...]:
-        comparisons = {
-            item.canonical_field_path: item for item in result.ocr_comparisons
-        }
-        accepted_bindings: dict[str, FieldBindingEvidence] = {}
+        comparisons = {item.canonical_field_path: item for item in result.ocr_comparisons}
+        accepted_bindings: dict[str, list[FieldBindingEvidence]] = {}
         for binding in sorted(
             result.field_binding_evidence,
             key=lambda item: item.evidence_id,
@@ -831,8 +1012,8 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             ):
                 accepted_bindings.setdefault(
                     decision.selected_canonical_field_path,
-                    binding,
-                )
+                    [],
+                ).append(binding)
 
         summaries: list[ReviewEvidenceSummary] = []
         for evidence in result.field_evidence:
@@ -840,21 +1021,23 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
             if field_path not in review_paths:
                 continue
             comparison = comparisons.get(field_path)
-            binding = accepted_bindings.get(field_path)
+            links = accepted_bindings.get(field_path, [])
+            linked_binding = links[0] if len(links) == 1 else None
             summaries.append(
                 ReviewEvidenceSummary(
                     field_path=field_path,
                     source_type=evidence.source.value,
-                    source_id=(
-                        f"vision:{field_path}:page:{evidence.page_number or 'unknown'}"
-                    ),
-                    candidate_values=cls._review_candidates(
-                        evidence.candidate_values
-                    ),
+                    source_id=(f"vision:{field_path}:page:{evidence.page_number or 'unknown'}"),
+                    candidate_values=cls._review_candidates(evidence.candidate_values),
                     page_number=evidence.page_number,
                     bounding_box=(
-                        tuple(float(item) for item in binding.bounding_box)
-                        if binding is not None and binding.bounding_box is not None
+                        (
+                            float(linked_binding.bounding_box[0]),
+                            float(linked_binding.bounding_box[1]),
+                            float(linked_binding.bounding_box[2]),
+                            float(linked_binding.bounding_box[3]),
+                        )
+                        if linked_binding is not None and linked_binding.bounding_box is not None
                         else None
                     ),
                     provider_name=None,
@@ -862,14 +1045,12 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                     model_version=None,
                     provider_score=None,
                     source_reference=(
-                        binding.image_reference if binding is not None else None
+                        linked_binding.image_reference if linked_binding is not None else None
                     ),
                     comparison_outcome=(
                         comparison.outcome.value if comparison is not None else None
                     ),
-                    reason_codes=(
-                        comparison.reason_codes if comparison is not None else ()
-                    ),
+                    reason_codes=(comparison.reason_codes if comparison is not None else ()),
                 )
             )
 
@@ -883,9 +1064,7 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                     field_path=field_path,
                     source_type="ocr",
                     source_id=observation.source_id,
-                    candidate_values=cls._review_candidates(
-                        observation.candidate_values
-                    ),
+                    candidate_values=cls._review_candidates(observation.candidate_values),
                     page_number=observation.page_number,
                     bounding_box=observation.bounding_box,
                     provider_name=observation.provider_name,
@@ -901,16 +1080,65 @@ class InvoiceWorkflowNodes(Generic[InvoiceT]):
                             {
                                 *observation.anomalies,
                                 *observation.binding_reason_codes,
-                                *(
-                                    comparison.reason_codes
-                                    if comparison is not None
-                                    else ()
-                                ),
+                                *(comparison.reason_codes if comparison is not None else ()),
                             }
                         )
                     ),
                 )
             )
+        for binding in result.field_binding_evidence:
+            for candidate in binding.association_candidates:
+                if candidate.field_path not in review_paths:
+                    continue
+                selected_candidate = (
+                    binding.association_verified
+                    and binding.binding_decision is not None
+                    and binding.binding_decision.status is FieldBindingStatus.ACCEPTED
+                    and binding.binding_decision.selected_canonical_field_path
+                    == candidate.field_path
+                    and binding.current_value_box == candidate.value_box
+                    and binding.current_value_text == candidate.value_text
+                )
+                reasons = {
+                    *candidate.reason_codes,
+                    *(
+                        code
+                        for code in binding.association_reason_codes
+                        if code != "current_association_verified"
+                        and (
+                            not code.startswith("current_catalog_label:")
+                            or code == f"current_catalog_label:{candidate.field_path}"
+                        )
+                    ),
+                    "current_association_candidate",
+                    (
+                        "current_association_verified"
+                        if selected_candidate
+                        else "current_association_unverified"
+                    ),
+                }
+                summaries.append(
+                    ReviewEvidenceSummary(
+                        field_path=candidate.field_path,
+                        source_type="ocr",
+                        source_id=f"association:{binding.evidence_id}:{candidate.value_box}",
+                        candidate_values=cls._review_candidates((candidate.value_text,)),
+                        page_number=binding.page_number,
+                        bounding_box=(
+                            float(candidate.value_box[0]),
+                            float(candidate.value_box[1]),
+                            float(candidate.value_box[2]),
+                            float(candidate.value_box[3]),
+                        ),
+                        provider_name=None,
+                        provider_version=None,
+                        model_version=None,
+                        provider_score=None,
+                        source_reference=binding.image_reference,
+                        comparison_outcome=None,
+                        reason_codes=tuple(sorted(reasons)),
+                    )
+                )
         unique = {
             (
                 item.field_path,

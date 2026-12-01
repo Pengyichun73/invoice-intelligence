@@ -69,8 +69,7 @@ def require_governance_audit(
         select(MemoryGovernanceAuditRow).where(
             MemoryGovernanceAuditRow.tenant_id == event.tenant_id,
             MemoryGovernanceAuditRow.action == event.action.value,
-            MemoryGovernanceAuditRow.idempotency_key_hash
-            == event.idempotency_key_hash,
+            MemoryGovernanceAuditRow.idempotency_key_hash == event.idempotency_key_hash,
         )
     )
     # Decisions created before the unified-audit migration have no matching row.
@@ -214,8 +213,7 @@ class SQLAlchemyMemoryGovernanceRepository:
                     select(MemoryGovernanceAuditRow).where(
                         MemoryGovernanceAuditRow.tenant_id == event.tenant_id,
                         MemoryGovernanceAuditRow.action == event.action.value,
-                        MemoryGovernanceAuditRow.idempotency_key_hash
-                        == event.idempotency_key_hash,
+                        MemoryGovernanceAuditRow.idempotency_key_hash == event.idempotency_key_hash,
                     )
                 )
                 if row is None:
@@ -262,29 +260,19 @@ class SQLAlchemyMemoryGovernanceRepository:
                     MemoryGovernanceAuditRow.tenant_id == tenant_id
                 )
                 if action is not None:
-                    statement = statement.where(
-                        MemoryGovernanceAuditRow.action == action.value
-                    )
+                    statement = statement.where(MemoryGovernanceAuditRow.action == action.value)
                 if resource_type is not None:
                     statement = statement.where(
                         MemoryGovernanceAuditRow.resource_type == resource_type
                     )
                 if resource_id is not None:
-                    statement = statement.where(
-                        MemoryGovernanceAuditRow.resource_id == resource_id
-                    )
+                    statement = statement.where(MemoryGovernanceAuditRow.resource_id == resource_id)
                 if trace_id is not None:
-                    statement = statement.where(
-                        MemoryGovernanceAuditRow.trace_id == trace_id
-                    )
+                    statement = statement.where(MemoryGovernanceAuditRow.trace_id == trace_id)
                 if started_at is not None:
-                    statement = statement.where(
-                        MemoryGovernanceAuditRow.created_at >= started_at
-                    )
+                    statement = statement.where(MemoryGovernanceAuditRow.created_at >= started_at)
                 if ended_at is not None:
-                    statement = statement.where(
-                        MemoryGovernanceAuditRow.created_at <= ended_at
-                    )
+                    statement = statement.where(MemoryGovernanceAuditRow.created_at <= ended_at)
                 if after_audit_id is not None:
                     cursor = session.scalar(
                         select(MemoryGovernanceAuditRow).where(
@@ -311,9 +299,7 @@ class SQLAlchemyMemoryGovernanceRepository:
                 ).all()
                 return tuple(self._audit_from_row(row) for row in rows)
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to list memory governance audits"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to list memory governance audits") from exc
 
     def _get_audit_by_idempotency_hash_sync(
         self,
@@ -329,15 +315,12 @@ class SQLAlchemyMemoryGovernanceRepository:
                     select(MemoryGovernanceAuditRow).where(
                         MemoryGovernanceAuditRow.tenant_id == tenant_id,
                         MemoryGovernanceAuditRow.action == action.value,
-                        MemoryGovernanceAuditRow.idempotency_key_hash
-                        == idempotency_key_hash,
+                        MemoryGovernanceAuditRow.idempotency_key_hash == idempotency_key_hash,
                     )
                 )
                 return self._audit_from_row(row) if row is not None else None
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to read memory governance audit"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to read memory governance audit") from exc
 
     def _save_feedback_sync(
         self,
@@ -502,9 +485,7 @@ class SQLAlchemyMemoryGovernanceRepository:
                         func.sum(
                             case((RetrievalTraceRow.review_required.is_not(None), 1), else_=0)
                         ),
-                        func.sum(
-                            case((RetrievalTraceRow.review_required.is_(True), 1), else_=0)
-                        ),
+                        func.sum(case((RetrievalTraceRow.review_required.is_(True), 1), else_=0)),
                         func.sum(
                             case((RetrievalTraceRow.remote_model_error_count > 0, 1), else_=0)
                         ),
@@ -603,7 +584,10 @@ class SQLAlchemyMemoryGovernanceRepository:
             retrieval_policy_version=RetrievalPolicyVersion(row.retrieval_policy_version),
             threshold_version=row.threshold_version,
             stage_metrics=RetrievalStageMetrics(
-                **{name: float(metrics[name]) for name in RetrievalStageMetrics.__dataclass_fields__}
+                **{
+                    name: float(metrics[name])
+                    for name in RetrievalStageMetrics.__dataclass_fields__
+                }
             ),
             dense_candidate_count=row.dense_candidate_count,
             sparse_candidate_count=row.sparse_candidate_count,

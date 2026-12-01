@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from invoice_intelligence.config.settings import Environment, Settings
+from invoice_intelligence.diagnostics.schema import safe_schema_diagnostics
 
 _COMPONENT_NAME = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 _SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
@@ -50,7 +51,17 @@ def _prune_stale_files(directory: Path, component: str, retention_days: int) -> 
             continue
 
 _SAFE_EXTRA_FIELDS = (
+    "evidence_misses", "evidence_hits", "evidence_waits", "evidence_bypasses",
+    "source_resolution_ms", "source_resolution_calls",
+    "source_database_ms", "source_database_calls",
+    "artifact_read_ms", "artifact_read_calls", "artifact_parse_ms", "artifact_parse_calls",
+    "source_structure_ms", "source_structure_calls",
+    "projection_verification_ms", "projection_verification_calls",
     "provider",
+    "protocol",
+    "source_type",
+    "source_id",
+    "call_number",
     "provider_name",
     "provider_version",
     "model_version",
@@ -64,10 +75,21 @@ _SAFE_EXTRA_FIELDS = (
     "model",
     "outcome",
     "latency_ms",
+    "queue_wait_ms",
     "duration_ms",
     "request_id",
     "error_type",
+    "error_source_function",
+    "error_source_line",
+    "reference_error_code",
     "cause_type",
+    "failure_kind",
+    "failure_stage",
+    "response_contract_valid",
+    "artifact_id",
+    "artifact_checksum",
+    "artifact_status",
+    "request_sent",
     "db_driver_error_type",
     "db_connection_invalidated",
     "db_sqlstate",
@@ -75,6 +97,8 @@ _SAFE_EXTRA_FIELDS = (
     "http_route",
     "validation_error_type",
     "validation_error_count",
+    "request_attempts",
+    "request_limit",
     "remote_status_code",
     "remote_error_code",
     "remote_error_type",
@@ -88,6 +112,17 @@ _SAFE_EXTRA_FIELDS = (
     "candidate_count",
     "document_id",
     "run_id",
+    "job_id",
+    "variant",
+    "case_count",
+    "case_index",
+    "focus_count",
+    "retrieval_count",
+    "checkpoint_hit",
+    "retry_scheduled",
+    "next_attempt_at",
+    "blocker_count",
+    "flow_acceptance_passed",
     "batch_id",
     "file_id",
     "recovery_id",
@@ -107,6 +142,20 @@ _SAFE_EXTRA_FIELDS = (
     "empty_ocr_rate_denominator",
     "raw_observation_count",
     "bound_field_count",
+    "field_path",
+    "comparison_phase",
+    "vision_candidate_count",
+    "ocr_candidate_count",
+    "ocr_observation_count",
+    "ocr_located_count",
+    "ocr_provider_available_count",
+    "ocr_provider_unavailable_count",
+    "reason_codes",
+    "summary_reason_code",
+    "marker_count",
+    "row_value_count",
+    "column_value_count",
+    "review_required",
     "corroborated_count",
     "conflicting_count",
     "ocr_only_count",
@@ -116,6 +165,7 @@ _SAFE_EXTRA_FIELDS = (
     "ocr_conflict_review_rate_numerator",
     "ocr_conflict_review_rate_denominator",
     "attempt",
+    "attempt_number",
     "max_attempts",
     "worker_id",
     "tenant_id",
@@ -173,8 +223,40 @@ class JsonFormatter(logging.Formatter):
         }
         for field_name in _SAFE_EXTRA_FIELDS:
             value = getattr(record, field_name, None)
+            if field_name == "failure_stage" and (not isinstance(value, str) or value not in {
+                "structured_response_validation", "response_artifact_retention",
+                "transport", "response_decode", "schema_validation", "response_validation",
+            }):
+                continue
+            if field_name in {"retry_exhausted", "response_contract_valid"} and (
+                not isinstance(value, bool)
+            ):
+                continue
             if value is not None:
                 payload[field_name] = value
+        diagnostics = safe_schema_diagnostics(getattr(record, "schema_diagnostics", None))
+        if diagnostics:
+            payload["schema_diagnostics"] = diagnostics
+        if getattr(record, "failure_stage", None) == "structured_response_validation":
+            payload["failure_stage"] = "structured_response_validation"
+            errors = getattr(record, "validation_errors", None)
+            if isinstance(errors, list):
+                allowed_path = {"matches", "candidate_id", "field_path", "relation",
+                                "support_pattern_ids", "conflict_pattern_ids",
+                                "candidate_field_paths", "unknown", "groups", "regions",
+                                "page_number", "left", "top", "right", "bottom", "uncertain"}
+                allowed_types = {"missing", "extra_forbidden", "literal_error", "string_type",
+                                 "string_too_short", "string_too_long", "list_type", "too_long",
+                                 "too_short", "int_type", "float_type", "bool_type", "dict_type",
+                                 "value_error", "json_invalid", "model_type"}
+                payload["validation_errors"] = [{
+                    "path": [part if (type(part) is int and 0 <= part <= 1000)
+                             or (isinstance(part, str) and part in allowed_path) else "unknown"
+                             for part in item["path"][:8]],
+                    "type": item.get("type") if item.get("type") in allowed_types else "unknown",
+                } for item in errors[:8] if isinstance(item, dict)
+                    and isinstance(item.get("path"), (list, tuple))
+                    and isinstance(item.get("type"), str)]
         if record.exc_info and record.exc_info[0] is not None:
             payload["exception_type"] = record.exc_info[0].__name__
         try:
@@ -199,14 +281,16 @@ class SafeTextFormatter(logging.Formatter):
                 current_trace_fields,
             )
 
-            context = current_trace_fields()
+            context.update(current_trace_fields())
         except ImportError:
             pass
         for name in (
             "http_method", "http_route", "status_code", "duration_ms", "error_type",
             "cause_type", "db_driver_error_type", "db_connection_invalidated",
             "db_sqlstate", "validation_error_type", "validation_error_count",
-            "trace_id", "tenant_id",
+            "trace_id", "tenant_id", "job_id", "document_id", "variant",
+            "stage", "outcome", "attempt_count", "retry_scheduled",
+            "next_attempt_at", "error_code",
         ):
             value = getattr(record, name, None)
             if value is not None:

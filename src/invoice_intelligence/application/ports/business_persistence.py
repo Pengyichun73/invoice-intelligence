@@ -75,7 +75,9 @@ class IdempotencyRecord:
 class BusinessQueryRepository(Protocol):
     """Read business state without consulting LangGraph checkpoints."""
 
-    async def list_recent_runs(self, tenant_id: str, actor_id: str, limit: int) -> list[ExtractionRunRecord]:
+    async def list_recent_runs(
+        self, tenant_id: str, actor_id: str, limit: int
+    ) -> list[ExtractionRunRecord]:
         """Return recent single-invoice runs owned by the trusted actor."""
 
         ...
@@ -118,6 +120,15 @@ class IdempotencyRepository(Protocol):
     ) -> IdempotencyRecord | None:
         """Read an existing idempotency binding."""
 
+        ...
+
+    async def list_idempotency(
+        self,
+        operation: str,
+        *,
+        limit: int,
+    ) -> tuple[IdempotencyRecord, ...]:
+        """读取可信调用方构造的操作命名空间，用于恢复已有操作。"""
         ...
 
     async def claim_idempotency(

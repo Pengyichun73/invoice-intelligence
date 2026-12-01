@@ -57,7 +57,7 @@ async function load() {
 
 <template>
   <div>
-    <PageHeader eyebrow="离线评估" title="评估结果" description="只读取离线评估产物；候选方案不能自动修改生产配置。" context="指标是评估结果，不等同于线上实时健康或校准概率。" />
+    <PageHeader eyebrow="评估与标注" title="评估结果" description="选择评估报告，查看字段指标、失败项和版本绑定，再判断候选方案是否满足要求。" context="离线指标不代表线上实时健康；查看报告不会修改生产配置。" />
     <section class="toolbar lookup-wide"><label>评估批次编号<input v-model="runId" placeholder="输入评估批次编号" @keyup.enter="load" /></label><button class="primary-btn" :disabled="state.loading" @click="load"><Search :size="16" />查询</button></section>
     <section class="surface">
       <ResourceState :loading="state.loading" :error="state.error" :empty="!state.run" empty-text="输入 evaluation_run_id 查看结果" @retry="load">

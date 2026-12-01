@@ -76,6 +76,16 @@ class MemoryRecoveryWorkLease:
     lease_expires_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ReviewFactSourceGuard:
+    """独立更正写入时必须在同一事务复核的来源快照。"""
+
+    example_id: str
+    admission_revision: int
+    document_checksum: str
+    source_snapshot_checksum: str
+
+
 class MemoryRecoveryRepository(Protocol[InvoiceT]):
     """Persist review facts and their recovery outbox in one PostgreSQL boundary."""
 
@@ -89,6 +99,7 @@ class MemoryRecoveryRepository(Protocol[InvoiceT]):
         reviewed_result: ExtractionResult[InvoiceT],
         review: HumanCorrection,
         correction_events: tuple[CorrectionEvent, ...],
+        source_guard: ReviewFactSourceGuard | None = None,
     ) -> MemoryRecoveryRecord:
         """Atomically persist immutable review facts and one replay-safe outbox row."""
 
@@ -99,6 +110,22 @@ class MemoryRecoveryRepository(Protocol[InvoiceT]):
         tenant_id: str,
         recovery_id: str,
     ) -> MemoryRecoveryRecord | None:
+        ...
+
+    async def get_source_review_recovery(
+        self, tenant_id: str, run_id: str, document_id: str, example_id: str,
+    ) -> MemoryRecoveryRecord | None:
+        """读取包含该案例的唯一审核快照，不跨租户或运行推断来源。"""
+        ...
+
+    async def list_run_review_recoveries(
+        self, tenant_id: str, run_id: str, document_id: str,
+    ) -> tuple[MemoryRecoveryRecord, ...]:
+        """读取有界审核历史，允许分阶段审核分别提供值和关联事实。"""
+        ...
+
+    async def wake_result_waiters(self, tenant_id: str, run_id: str, *, now: datetime) -> int:
+        """结果已登记后唤醒仅因等待该结果而休眠的恢复记录，不重置尝试次数。"""
         ...
 
     async def claim_memory_recovery(

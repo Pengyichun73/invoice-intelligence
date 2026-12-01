@@ -12,6 +12,7 @@ from invoice_intelligence.domain.examples import (
     ExampleCandidate,
     ExampleIndexProjectionState,
     ExampleLabelType,
+    ExampleProjectionContract,
     ExampleScope,
     ExampleVectorProjection,
     IndexProjectionStatus,
@@ -24,9 +25,17 @@ from invoice_intelligence.domain.examples import (
     SparseVector,
 )
 from invoice_intelligence.domain.extraction import FieldEvidence
+from invoice_intelligence.domain.field_semantics import FieldBindingEvidence
 from invoice_intelligence.domain.governance import GovernanceAuditEvent, IndexGovernanceRecord
 
 type SparseEmbedding = SparseVector
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionRecoveryAuthorization:
+    projection: ExampleIndexProjectionState
+    example_fingerprint: str
+    admission_revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +189,25 @@ class ReviewedExampleRepository(Protocol):
         ...
 
 
+class ExampleSchemaCopyRepository(Protocol):
+    """保留审核来源的Schema副本；准入必须独立决定。"""
+
+    async def stage_schema_copy(
+        self,
+        source: ReviewedExample,
+        target: ReviewedExample,
+        snapshot_checksum: str,
+    ) -> ReviewedExample: ...
+
+    async def schema_copy_source(
+        self,
+        tenant_id: str,
+        target_example_id: str,
+    ) -> ReviewedExample | None: ...
+
+    async def schema_copy_checksum(self, tenant_id: str, target_example_id: str) -> str: ...
+
+
 class DenseEmbeddingProvider(EmbeddingProvider, Protocol):
     """Semantic name for the existing SDK-neutral dense embedding boundary."""
 
@@ -254,6 +282,7 @@ class HybridSearchOptions:
     sparse_weight: float | None = None
     template_fingerprint: str | None = None
     not_before: datetime | None = None
+    excluded_example_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.fusion_strategy not in {None, "weighted", "rrf"}:
@@ -328,6 +357,11 @@ class ExampleIndexStore(Protocol):
 
         ...
 
+    async def clear_alias(self, tenant_id: str) -> None:
+        """恢复无案例记忆的发布，不删除构建。"""
+
+        ...
+
     async def hybrid_search(
         self,
         scope: ExampleScope,
@@ -369,6 +403,10 @@ class ReviewedExampleContextProvider(Protocol):
         tenant_id: str,
         invoice: object | None,
         field_evidence: Sequence[FieldEvidence],
+        *,
+        binding_evidence: Sequence[FieldBindingEvidence] = (),
+        document_id: str | None = None,
+        current_run_id: str | None = None,
     ) -> ReviewedExamplePromptContext | None:
         """Return no context when retrieval is unavailable or finds no approved cases."""
 
@@ -377,6 +415,49 @@ class ReviewedExampleContextProvider(Protocol):
 
 class IndexProjectionRepository(ReviewedExampleRepository, Protocol):
     """Persist rebuild and activation state in PostgreSQL, not in Milvus."""
+
+    async def list_failed_projections(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        *,
+        after_projection_id: str | None = None,
+        limit: int = 32,
+    ) -> tuple[tuple[ExampleIndexProjectionState, bool], ...]:
+        """读取失败快照及剩余重试资格，不领取任务。"""
+        ...
+
+    async def requeue_verified_failures(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        authorizations: tuple[ProjectionRecoveryAuthorization, ...],
+        audit: GovernanceAuditEvent,
+    ) -> int:
+        """事务内CAS核验失败状态与当前准入，保留attempt及失败审计。"""
+        ...
+
+    async def compensate_projection_membership(
+        self,
+        tenant_id: str,
+        index: IndexVersion,
+        retained: dict[str, str],
+        sealed_digest: str,
+        *,
+        snapshot: str | None = None,
+        audit: GovernanceAuditEvent | None = None,
+    ) -> tuple[tuple[str, ...], str]:
+        """核验原封存成员；带快照与审计时补偿误追加的派生记录，不改审核事实。"""
+        ...
+
+    async def excluded_source_example_ids(
+        self,
+        tenant_id: str,
+        document_ids: tuple[str, ...],
+        checksums: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """解析全部同源历史案例，在派生索引召回上限之前排除。"""
+        ...
 
     async def register_version(
         self,
@@ -388,6 +469,9 @@ class IndexProjectionRepository(ReviewedExampleRepository, Protocol):
         rerank_model_version: ModelVersion | None,
         prompt_version: PromptVersion,
         audit_event: GovernanceAuditEvent | None = None,
+        *,
+        projection_contract: ExampleProjectionContract = ExampleProjectionContract.FIELD_PATTERN_V1,
+        schedule_existing: bool = True,
     ) -> None:
         """Register a build; scheduling still requires explicit admission approval."""
 
@@ -436,8 +520,13 @@ class IndexProjectionRepository(ReviewedExampleRepository, Protocol):
         ...
 
     async def renew_lease(
-        self, tenant_id: str, example_id: str, index_version: IndexVersion,
-        worker_id: str, lease_token: str, lease_seconds: float,
+        self,
+        tenant_id: str,
+        example_id: str,
+        index_version: IndexVersion,
+        worker_id: str,
+        lease_token: str,
+        lease_seconds: float,
     ) -> None:
         """Extend only the currently owned, unexpired processing lease."""
 
@@ -471,6 +560,16 @@ class IndexProjectionRepository(ReviewedExampleRepository, Protocol):
 
     async def get_active_version(self, tenant_id: str) -> IndexVersion | None:
         """Read the tenant's currently active, rollback-capable index version."""
+
+        ...
+
+    async def indexed_catalog_versions(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        schema_version: str,
+    ) -> tuple[str, ...]:
+        """Return the source catalog scopes actually projected into this index."""
 
         ...
 
@@ -513,5 +612,10 @@ class IndexProjectionRepository(ReviewedExampleRepository, Protocol):
         index_version: IndexVersion,
     ) -> None:
         """Atomically make a fully built index version active for the tenant."""
+
+        ...
+
+    async def clear_active_version(self, tenant_id: str) -> None:
+        """仅撤销该租户的活动案例索引。"""
 
         ...

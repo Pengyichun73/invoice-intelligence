@@ -2,8 +2,7 @@
 
 import base64
 import json
-from datetime import datetime
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Annotated, cast
 
 from fastapi import APIRouter, Header, Path, Query
@@ -35,6 +34,7 @@ from invoice_intelligence.api.schemas.workflows import (
     ReviewRequestResponse,
 )
 from invoice_intelligence.application.errors import BadRequestError
+from invoice_intelligence.application.services.review_presentation import present_review_request
 from invoice_intelligence.domain.field_semantics import FieldBindingReviewDecision
 from invoice_intelligence.domain.json_types import JsonValue
 from invoice_intelligence.domain.review_tasks import (
@@ -164,7 +164,8 @@ async def resume_review(
 ) -> ReviewTaskMutationResponse:
     task = await service.resume(context, identifier, expected_revision=request.expected_revision)
     return ReviewTaskMutationResponse(
-        task=await _detail(service, context, task), lease_token=task.lease_token,
+        task=await _detail(service, context, task),
+        lease_token=task.lease_token,
     )
 
 
@@ -232,9 +233,7 @@ async def submit_claimed_review(
     return ReviewTaskSubmissionResponse(
         task=await _detail(service, context, result.task),
         run=present_run(result.run),
-        execution_status=(
-            "queued" if result.run.status.value == "processing" else "finished"
-        ),
+        execution_status=("queued" if result.run.status.value == "processing" else "finished"),
     )
 
 
@@ -266,13 +265,15 @@ async def _detail(
     task: ReviewTask,
 ) -> ReviewTaskDetailResponse:
     payload = await service.get_current_extraction(context, task)
-    current_invoice = (
-        ExtractionResultResponse.model_validate(payload).invoice if payload is not None else None
-    )
+    extraction = ExtractionResultResponse.model_validate(payload) if payload is not None else None
     return ReviewTaskDetailResponse(
         **_summary(task).model_dump(),
-        request=ReviewRequestResponse.model_validate(task.request_payload),
-        current_invoice=current_invoice,
+        request=ReviewRequestResponse.model_validate(present_review_request(task.request_payload)),
+        current_invoice=extraction.invoice if extraction is not None else None,
+        page_quality=extraction.page_quality if extraction is not None else (),
+        current_evidence_reviews=extraction.current_evidence_reviews
+        if extraction is not None
+        else (),
         can_resume=(
             task.status is ReviewTaskStatus.CLAIMED
             and task.assigned_reviewer_id == context.actor_id
@@ -327,6 +328,8 @@ def _correction_from_request(
                 selected_canonical_field_path=item.selected_canonical_field_path,
                 reason=item.reason,
                 action=item.action,
+                selected_association_index=item.selected_association_index,
+                selected_ocr_reference=item.selected_ocr_reference,
             )
             for item in request.field_bindings
         ),

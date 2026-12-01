@@ -8,8 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from invoice_intelligence.api.schemas.workflows import (
     ExtractionRunResponse,
     HumanCorrectionRequest,
+    PageQualityResponse,
     ReviewRequestResponse,
 )
+from invoice_intelligence.domain.extraction import CurrentEvidenceReview
 from invoice_intelligence.domain.invoice import InvoiceExtraction
 from invoice_intelligence.domain.review_tasks import ReviewTaskStatus
 
@@ -36,6 +38,8 @@ class ReviewTaskDetailResponse(ReviewTaskSummaryResponse):
     request: ReviewRequestResponse
     current_invoice: InvoiceExtraction | None = None
     can_resume: bool = False
+    page_quality: tuple[PageQualityResponse, ...] = ()
+    current_evidence_reviews: tuple[CurrentEvidenceReview, ...] = ()
 
 
 class ReviewTaskListResponse(BaseModel):

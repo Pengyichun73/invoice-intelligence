@@ -281,8 +281,7 @@ class Settings(BaseSettings):
     image_preprocessing_contrast: float = Field(default=1.12, gt=0, le=2.0)
     image_preprocessing_sharpness: float = Field(default=1.18, gt=0, le=2.0)
     business_database_url: SecretStr = SecretStr(
-        "postgresql+psycopg://invoice_intelligence:change-me@localhost:5432/"
-        "invoice_intelligence"
+        "postgresql+psycopg://invoice_intelligence:change-me@localhost:5432/invoice_intelligence"
     )
     business_database_password_file: Path | None = None
     business_database_connect_timeout_seconds: float = Field(default=5.0, gt=0)
@@ -293,8 +292,8 @@ class Settings(BaseSettings):
     sqlite_checkpoint_path: Path = Path(".data/checkpoints.sqlite")
     postgres_checkpoint_dsn: SecretStr | None = None
     postgres_checkpoint_password_file: Path | None = None
-    invoice_schema_version: str = "4.0.0"
-    field_semantic_base_catalog_version: str = "field-semantics-base-v4"
+    invoice_schema_version: str = "5.0.0"
+    field_semantic_base_catalog_version: str = "field-semantics-base-v5"
     field_semantic_index_enabled: bool = False
     field_semantic_index_collection_prefix: str = "invoice_field_semantics"
     field_semantic_index_alias: str = "invoice_field_semantics_current"
@@ -317,21 +316,16 @@ class Settings(BaseSettings):
         if value == "":
             return None
         return value
+
     field_semantic_binding_enabled: bool = False
     field_semantic_binding_candidate_k: int = Field(default=24, ge=2, le=500)
     field_semantic_binding_result_limit: int = Field(default=5, ge=2, le=100)
     field_semantic_binding_fusion_strategy: Literal["weighted", "rrf"] = "weighted"
     field_semantic_binding_dense_weight: float = Field(default=0.7, ge=0.0)
     field_semantic_binding_sparse_weight: float = Field(default=0.3, ge=0.0)
-    field_semantic_binding_min_candidate_score: float = Field(
-        default=0.45, ge=0.0, le=1.0
-    )
-    field_semantic_binding_acceptance_score: float = Field(
-        default=0.78, ge=0.0, le=1.0
-    )
-    field_semantic_binding_min_score_margin: float = Field(
-        default=0.12, ge=0.0, le=1.0
-    )
+    field_semantic_binding_min_candidate_score: float = Field(default=0.45, ge=0.0, le=1.0)
+    field_semantic_binding_acceptance_score: float = Field(default=0.78, ge=0.0, le=1.0)
+    field_semantic_binding_min_score_margin: float = Field(default=0.12, ge=0.0, le=1.0)
     field_semantic_binding_min_rerank_score: float = 0.0
     field_semantic_binding_exact_weight: float = Field(default=0.30, ge=0.0)
     field_semantic_binding_retrieval_weight: float = Field(default=0.20, ge=0.0)
@@ -340,13 +334,14 @@ class Settings(BaseSettings):
     field_semantic_binding_position_weight: float = Field(default=0.05, ge=0.0)
     field_semantic_binding_value_type_weight: float = Field(default=0.05, ge=0.0)
     field_semantic_binding_require_value_type_for_acceptance: bool = True
-    field_semantic_binding_policy_version: str = "field-semantic-binding-v1"
+    field_semantic_binding_policy_version: str = "field-semantic-binding-v5-approved-exact-labels"
     field_label_matching_mode: Literal["off", "shadow", "apply"] = "off"
-    field_label_matching_model: str = "qwen3.8-flash"
-    field_label_matching_prompt_version: str = "field-label-matching-v2"
+    field_label_matching_model: str = "qwen3.7-flash-2026-07-15"
+    field_label_matching_prompt_version: str = "field-label-matching-v6-generic-semantics"
+    field_label_matching_max_calls_per_run: int = Field(default=8, ge=0, le=50)
     field_label_matching_min_score: float = Field(default=0.85, ge=0.0, le=1.0)
     field_label_matching_min_margin: float = Field(default=0.15, ge=0.0, le=1.0)
-    field_alias_learning_policy_version: str = "field-alias-learning-v1"
+    field_alias_learning_policy_version: str = "field-alias-learning-v2-structural-anchors"
     field_alias_support_window_days: int = Field(default=90, gt=0)
     field_alias_min_distinct_documents: int = Field(default=2, ge=0)
     field_alias_min_distinct_templates: int = Field(default=1, ge=0)
@@ -354,7 +349,7 @@ class Settings(BaseSettings):
     field_alias_global_min_distinct_tenants: int = Field(default=3, ge=2)
     field_alias_global_hash_salt: SecretStr | None = None
     field_alias_global_hash_salt_version: str = "field-alias-global-salt-v1"
-    vision_prompt_version: str = "invoice-vision-extraction-v4-field-notes"
+    vision_prompt_version: str = "invoice-vision-extraction-v4-date-only"
     vision_prompt_max_examples_total: int = Field(default=12, gt=0, le=100)
     vision_prompt_max_examples_per_region: int = Field(default=6, gt=0, le=50)
     vision_prompt_max_correction_events: int = Field(default=6, gt=0, le=50)
@@ -362,6 +357,15 @@ class Settings(BaseSettings):
     vision_prompt_max_section_chars: int = Field(default=12_000, gt=0)
     vision_prompt_max_total_chars: int = Field(default=32_000, gt=0)
     memory_targeted_reread_mode: Literal["off", "shadow", "apply"] = "off"
+    memory_pattern_mode: Literal["off", "shadow", "apply"] = "shadow"
+    controlled_text_review_mode: Literal["off", "shadow", "enabled"] = "off"
+    semantic_text_review_enabled: bool = False
+    execution_optimization_enabled: bool = False
+    catalog_publication_total_request_limit: int = Field(default=24, ge=1, le=64)
+    memory_pattern_validation_tenants: tuple[str, ...] = ()
+    memory_pattern_isolated_bindings: dict[str, dict[str, str]] = Field(default_factory=dict)
+    memory_pattern_release_objects: dict[str, tuple[str, str]] = Field(default_factory=dict)
+    memory_accuracy_validation_bindings: dict[str, dict[str, str]] = Field(default_factory=dict)
     memory_admission_policy_version: str = "memory-admission-v1"
     memory_conflict_resolution_policy_version: str = "memory-conflict-resolution-v1"
     memory_admission_reviewer_profile_version: str = "reviewer-reliability-v1"
@@ -396,7 +400,7 @@ class Settings(BaseSettings):
     evaluation_runner_max_retries: int = Field(default=2, ge=0, le=10)
     evaluation_runner_max_concurrency: int = Field(default=4, gt=0, le=64)
     evaluation_suite_timeout_seconds: float = Field(default=3600.0, gt=0)
-    review_task_default_lease_seconds: int = Field(default=900, gt=0, le=86_400)
+    review_task_default_lease_seconds: int = Field(default=3600, gt=0, le=86_400)
     review_task_maximum_lease_seconds: int = Field(default=3600, gt=0, le=86_400)
     memory_admission_auto_approval_risk_levels: tuple[
         Literal["low", "standard", "high", "critical"], ...
@@ -414,9 +418,7 @@ class Settings(BaseSettings):
         "Insufficient or conflicting evidence requires an attributable second review.",
         "A model recommendation cannot establish or change the invoice business truth.",
     )
-    memory_admission_field_business_rules: dict[str, tuple[str, ...]] = Field(
-        default_factory=dict
-    )
+    memory_admission_field_business_rules: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     memory_quality_min_distinct_documents: int = Field(default=2, gt=0)
     memory_quality_min_distinct_templates: int = Field(default=1, gt=0)
     memory_quality_min_distinct_reviewers: int = Field(default=2, gt=0)
@@ -431,18 +433,14 @@ class Settings(BaseSettings):
         str,
         Literal["low", "standard", "high", "critical"],
     ] = Field(default_factory=dict)
-    reviewed_example_fingerprint_salt: SecretStr = SecretStr(
-        "development-reviewed-example-salt"
-    )
+    reviewed_example_fingerprint_salt: SecretStr = SecretStr("development-reviewed-example-salt")
     reviewed_example_retention_days: int | None = Field(default=None, gt=0)
-    correction_memory_backend: Literal["postgres_pgvector", "disabled"] = (
-        "postgres_pgvector"
-    )
+    correction_memory_backend: Literal["postgres_pgvector", "disabled"] = "postgres_pgvector"
     correction_context_limit: int = Field(default=6, gt=0, le=20)
     correction_memory_min_similarity: float = Field(default=0.72, ge=0.0, le=1.0)
     correction_memory_per_scope_limit: int = Field(default=2, gt=0, le=10)
     correction_memory_max_scopes: int = Field(default=32, gt=0, le=200)
-    correction_memory_vector_dimensions: Literal[1536] = 1536
+    correction_memory_vector_dimensions: int = Field(default=1024, ge=1024, le=1024)
     correction_embedding_model: str = "text-embedding-3-small"
     correction_embedding_timeout_seconds: float = Field(default=30.0, gt=0)
     correction_embedding_max_retries: int = Field(default=2, ge=0, le=10)
@@ -450,9 +448,7 @@ class Settings(BaseSettings):
         "seller_name",
         "attribute_1",
     )
-    correction_template_feature_fields: tuple[str, ...] = (
-        "invoice_collection_type_desc",
-    )
+    correction_template_feature_fields: tuple[str, ...] = ("invoice_collection_type_desc",)
     correction_memory_redaction_policy: Literal["mask", "hash", "none"] = "mask"
     correction_memory_sensitive_field_patterns: tuple[str, ...] = (
         "tax_number$",
@@ -492,6 +488,7 @@ class Settings(BaseSettings):
     example_retrieval_threshold_version: str = "hybrid-thresholds-v1"
     example_retrieval_feature_fingerprint_salt: SecretStr | None = None
     example_retrieval_max_fields: int = Field(default=18, gt=0, le=200)
+    example_retrieval_max_concurrent_fields: int = Field(default=3, ge=1, le=8)
     milvus_enabled: bool = False
     milvus_uri: str | None = None
     milvus_token: SecretStr | None = None
@@ -505,7 +502,7 @@ class Settings(BaseSettings):
         "Strong", "Session", "Bounded", "Eventually", "Customized"
     ] = "Bounded"
     milvus_batch_size: int = Field(default=64, gt=0, le=1000)
-    milvus_dense_dimension: int = Field(default=1536, gt=0)
+    milvus_dense_dimension: int = Field(default=1024, gt=0)
     milvus_hnsw_m: int = Field(default=64, gt=0)
     milvus_hnsw_ef_construction: int = Field(default=100, gt=0)
     milvus_search_ef: int = Field(default=128, gt=0)
@@ -527,6 +524,7 @@ class Settings(BaseSettings):
         default_factory=dict
     )
     ocr_enabled: bool = False
+    ocr_reuse_saved_artifacts: bool = False
     ocr_base_url: str = "http://127.0.0.1:8188"
     ocr_endpoint_path: str = "/ocr"
     ocr_provider_version: str = "paddlex-3.7.2"
@@ -555,9 +553,9 @@ class Settings(BaseSettings):
         le=1.0,
     )
     ocr_comparison_covered_field_paths: tuple[str, ...] = ()
-    ocr_comparison_default_field_risk_level: Literal[
-        "low", "standard", "high", "critical"
-    ] = "standard"
+    ocr_comparison_default_field_risk_level: Literal["low", "standard", "high", "critical"] = (
+        "standard"
+    )
     ocr_comparison_field_risk_levels: dict[
         str,
         Literal["low", "standard", "high", "critical"],
@@ -578,27 +576,36 @@ class Settings(BaseSettings):
     openai_circuit_recovery_seconds: float = Field(default=30.0, gt=0)
     openai_image_detail: Literal["auto", "high", "low", "original"] = "original"
     vision_provider: Literal["openai", "qwen", "disabled"] = "openai"
-    embedding_provider: Literal["openai", "qwen", "disabled"] = "openai"
-    reranking_provider: Literal["qwen", "disabled"] = "disabled"
+    embedding_provider: Literal["openai", "qwen", "local", "disabled"] = "openai"
+    reranking_provider: Literal["qwen", "local", "disabled"] = "disabled"
+    local_embedding_model_version: str = "BAAI/bge-large-zh-v1.5"
+    local_rerank_model_version: str = "BAAI/bge-reranker-base"
+    local_embedding_base_url: str = "http://local-bge-embedding:8078"
+    local_rerank_base_url: str = "http://local-bge-rerank:8078"
+    local_rerank_max_documents: int = Field(default=64, gt=0, le=128)
     query_rewrite_provider: Literal["qwen", "disabled"] = "disabled"
     memory_quality_assessment_provider: Literal["qwen", "disabled"] = "disabled"
     qwen_api_key: SecretStr | None = None
+    qwen_chat_protocol: Literal["qwen", "openai_chat", "openai_responses"] = "qwen"
+    local_model_api_key: SecretStr | None = Field(default=None, repr=False)
+    qwen_reasoning_effort: Literal["none", "low", "medium", "high"] = "medium"
+    local_codex_queue_capacity: int = Field(default=32, ge=0, le=1000)
+    local_codex_queue_wait_seconds: float = Field(default=120, gt=0, le=3600)
+    local_codex_min_interval_seconds: float = Field(default=2, ge=0, le=120)
     qwen_compatible_base_url: str | None = None
     qwen_rerank_base_url: str | None = None
-    qwen_vision_model: str = "qwen3.8-max"
+    qwen_vision_model: str = "qwen3.7-flash-2026-07-15"
     qwen_embedding_model: str = "qwen3.7-text-embedding"
-    qwen_embedding_dimensions: int = Field(default=1536, gt=0)
+    qwen_embedding_dimensions: int = Field(default=1024, ge=1024, le=1024)
     qwen_embedding_batch_size: int = Field(default=10, gt=0, le=10)
     qwen_rerank_model: str = "qwen3-rerank"
     qwen_rerank_instruct: str = "Retrieve semantically similar text."
     qwen_rerank_max_documents: int = Field(default=500, gt=0, le=500)
-    qwen_query_rewrite_model: str = "qwen3.8-flash"
+    qwen_query_rewrite_model: str = "qwen3.7-flash-2026-07-15"
     qwen_query_rewrite_prompt_version: str = "qwen-query-rewrite-v1"
     qwen_query_rewrite_max_expansion_terms: int = Field(default=8, gt=0, le=32)
-    qwen_memory_quality_assessment_model: str = "qwen3.8-max"
-    qwen_memory_quality_assessment_prompt_version: str = (
-        "qwen-memory-quality-assessment-v1"
-    )
+    qwen_memory_quality_assessment_model: str = "qwen3.7-flash-2026-07-15"
+    qwen_memory_quality_assessment_prompt_version: str = "qwen-memory-quality-assessment-v1"
     qwen_timeout_seconds: float = Field(default=60.0, gt=0)
     qwen_max_retries: int = Field(default=2, ge=0, le=10)
     qwen_vision_schema_max_retries: int = Field(default=2, ge=0, le=3)
@@ -610,9 +617,7 @@ class Settings(BaseSettings):
     qwen_circuit_recovery_seconds: float = Field(default=30.0, gt=0)
     qwen_allow_unredacted_vision_images: bool = False
     qwen_audit_enabled: bool = True
-    qwen_model_costs_per_million: dict[str, QwenModelCostSettings] = Field(
-        default_factory=dict
-    )
+    qwen_model_costs_per_million: dict[str, QwenModelCostSettings] = Field(default_factory=dict)
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -643,9 +648,7 @@ class Settings(BaseSettings):
         if self.ocr_backoff_max_seconds < self.ocr_backoff_base_seconds:
             raise ValueError("ocr_backoff_max_seconds must not be lower than base backoff")
         names = tuple(
-            provider.provider_name
-            for provider in self.ocr_remote_providers
-            if provider.enabled
+            provider.provider_name for provider in self.ocr_remote_providers if provider.enabled
         )
         if len(names) != len(set(names)) or "paddlex_ocr_http" in names:
             raise ValueError(
@@ -736,6 +739,8 @@ class Settings(BaseSettings):
         "qwen_vision_model",
         "qwen_embedding_model",
         "qwen_rerank_model",
+        "local_embedding_model_version",
+        "local_rerank_model_version",
         "qwen_rerank_instruct",
         "qwen_query_rewrite_model",
         "qwen_query_rewrite_prompt_version",
@@ -846,9 +851,21 @@ class Settings(BaseSettings):
         if not normalized:
             return None
         parsed = urlsplit(normalized)
-        if parsed.scheme != "https" or not parsed.netloc:
+        local_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+        local_http = parsed.scheme == "http" and parsed.hostname in local_hosts
+        if (parsed.scheme != "https" and not local_http) or not parsed.netloc:
             raise ValueError("Qwen endpoints must use an absolute HTTPS URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("Model endpoints must not contain credentials, query or fragment")
         return normalized
+
+    @property
+    def resolved_chat_api_key(self) -> SecretStr | None:
+        if self.qwen_chat_protocol in {"openai_chat", "openai_responses"}:
+            from invoice_intelligence.config.local_credentials import local_codex_api_key
+
+            return self.local_model_api_key or local_codex_api_key()
+        return self.qwen_api_key
 
     @field_validator("business_database_url", mode="before")
     @classmethod
@@ -857,12 +874,8 @@ class Settings(BaseSettings):
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("business_database_url must not be empty")
         normalized = raw.strip()
-        if not normalized.startswith(
-            ("sqlite+pysqlite:///", "postgresql+psycopg://")
-        ):
-            raise ValueError(
-                "business_database_url must use sqlite+pysqlite or postgresql+psycopg"
-            )
+        if not normalized.startswith(("sqlite+pysqlite:///", "postgresql+psycopg://")):
+            raise ValueError("business_database_url must use sqlite+pysqlite or postgresql+psycopg")
         if normalized.endswith(":memory:"):
             raise ValueError("business_database_url must use durable storage")
         return normalized
@@ -959,10 +972,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_memory_admission_worker_settings(self) -> "Settings":
-        if (
-            self.memory_admission_worker_max_concurrency
-            > self.memory_admission_worker_batch_size
-        ):
+        if self.memory_admission_worker_max_concurrency > self.memory_admission_worker_batch_size:
             raise ValueError("Memory admission Worker concurrency exceeds batch size")
         if (
             self.memory_admission_worker_backoff_max_seconds
@@ -992,28 +1002,13 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_review_task_settings(self) -> "Settings":
         if self.review_task_maximum_lease_seconds < self.review_task_default_lease_seconds:
-            raise ValueError(
-                "review_task_maximum_lease_seconds cannot be lower than the default"
-            )
+            raise ValueError("review_task_maximum_lease_seconds cannot be lower than the default")
         return self
 
     @model_validator(mode="after")
     def validate_vision_prompt_budget(self) -> "Settings":
         if self.vision_prompt_max_total_chars < self.vision_prompt_max_section_chars:
-            raise ValueError(
-                "vision_prompt_max_total_chars must cover one Prompt section"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_memory_reread_rollout(self) -> "Settings":
-        if (
-            self.environment is Environment.PRODUCTION
-            and self.memory_targeted_reread_mode == "apply"
-        ):
-            raise ValueError(
-                "Production targeted reread apply mode requires a verified benefit gate"
-            )
+            raise ValueError("vision_prompt_max_total_chars must cover one Prompt section")
         return self
 
     @field_validator("memory_admission_min_quality_scores")
@@ -1053,9 +1048,9 @@ class Settings(BaseSettings):
                     raise ValueError(
                         "Field business rules require normalized paths and non-empty rules"
                     )
-                if any(not rule for rule in normalized_rules) or len(
-                    normalized_rules
-                ) != len(set(normalized_rules)):
+                if any(not rule for rule in normalized_rules) or len(normalized_rules) != len(
+                    set(normalized_rules)
+                ):
                     raise ValueError("Field business rules must be non-empty and unique")
                 normalized_mapping[path] = normalized_rules
             return normalized_mapping
@@ -1134,9 +1129,9 @@ class Settings(BaseSettings):
             raise ValueError("Set object storage access key or access key file, not both")
         if self.object_storage_secret_key is not None and self.object_storage_secret_key_file:
             raise ValueError("Set object storage secret key or secret key file, not both")
-        if self.file_storage_backend == "s3":
+        if self.file_storage_backend == "s3" or self.memory_gold_bucket is not None:
             if self.object_storage_endpoint_url is None:
-                raise ValueError("S3 storage requires object_storage_endpoint_url")
+                raise ValueError("S3 or Gold storage requires object_storage_endpoint_url")
             parsed_storage_endpoint = urlsplit(self.object_storage_endpoint_url)
             if parsed_storage_endpoint.scheme not in {"http", "https"}:
                 raise ValueError("Object storage endpoint must use HTTP(S)")
@@ -1162,13 +1157,10 @@ class Settings(BaseSettings):
             and self.reviewed_example_fingerprint_salt.get_secret_value()
             == "development-reviewed-example-salt"
         ):
-            raise ValueError(
-                "Production requires a non-default reviewed_example_fingerprint_salt"
-            )
+            raise ValueError("Production requires a non-default reviewed_example_fingerprint_salt")
         business_url = self.business_database_url.get_secret_value()
-        if (
-            self.correction_memory_backend == "postgres_pgvector"
-            and not business_url.startswith("postgresql+psycopg://")
+        if self.correction_memory_backend == "postgres_pgvector" and not business_url.startswith(
+            "postgresql+psycopg://"
         ):
             raise ValueError(
                 "postgres_pgvector correction memory requires a PostgreSQL business database"
@@ -1178,10 +1170,7 @@ class Settings(BaseSettings):
             and self.correction_memory_hash_salt is None
         ):
             raise ValueError("correction_memory_hash_salt is required for hash redaction")
-        if (
-            self.example_index_redaction_policy == "hash"
-            and self.example_index_hash_salt is None
-        ):
+        if self.example_index_redaction_policy == "hash" and self.example_index_hash_salt is None:
             raise ValueError("example_index_hash_salt is required for hash redaction")
         for tenant_id, policy in self.example_index_tenant_policies.items():
             if not tenant_id.strip():
@@ -1189,8 +1178,7 @@ class Settings(BaseSettings):
         if self.milvus_enabled and (
             self.example_index_redaction_policy == "none"
             or any(
-                policy.strategy == "none"
-                for policy in self.example_index_tenant_policies.values()
+                policy.strategy == "none" for policy in self.example_index_tenant_policies.values()
             )
         ):
             raise ValueError("Milvus reviewed-example projections require redaction")
@@ -1205,44 +1193,45 @@ class Settings(BaseSettings):
             raise ValueError("field_semantic_index_enabled requires milvus_enabled")
         if self.field_semantic_index_enabled and not self.milvus_sparse_enabled:
             raise ValueError("Field semantic indexing requires Milvus sparse retrieval")
-        if (
-            self.field_semantic_index_enabled
-            and self.embedding_provider == "disabled"
-        ):
+        if self.field_semantic_index_enabled and self.embedding_provider == "disabled":
             raise ValueError("Field semantic indexing requires dense embeddings")
         if self.field_semantic_index_collection_prefix == self.milvus_collection_prefix:
-            raise ValueError(
-                "Field semantic and reviewed-example collection prefixes must differ"
-            )
+            raise ValueError("Field semantic and reviewed-example collection prefixes must differ")
         if self.field_semantic_index_alias == self.milvus_alias:
-            raise ValueError(
-                "Field semantic and reviewed-example Milvus aliases must differ"
-            )
+            raise ValueError("Field semantic and reviewed-example Milvus aliases must differ")
         if self.field_semantic_binding_enabled and not self.field_semantic_index_enabled:
-            raise ValueError(
-                "field_semantic_binding_enabled requires field_semantic_index_enabled"
-            )
+            raise ValueError("field_semantic_binding_enabled requires field_semantic_index_enabled")
         if self.field_semantic_binding_enabled and self.reranking_provider == "disabled":
             raise ValueError("Field semantic binding requires a reranking provider")
+        if self.milvus_dense_dimension != 1024:
+            raise ValueError("Milvus dense dimension must be 1024")
+        if self.reranking_provider == "local":
+            if self.field_semantic_binding_candidate_k > self.local_rerank_max_documents:
+                raise ValueError("Field semantic candidates exceed local rerank limit")
+            defaults = (
+                self.example_retrieval_confirmed_correct,
+                self.example_retrieval_corrected,
+                self.example_retrieval_confirmed_incorrect,
+            )
+            if any(item.candidate_k > self.local_rerank_max_documents for item in defaults):
+                raise ValueError("Example retrieval candidates exceed local rerank limit")
         if self.field_label_matching_mode != "off" and not self.field_semantic_binding_enabled:
             raise ValueError("Field label matching requires field semantic binding")
-        if self.field_label_matching_mode != "off" and self.qwen_api_key is None:
-            raise ValueError("Field label matching requires a Qwen API key")
-        if (
-            self.field_semantic_binding_result_limit
-            > self.field_semantic_binding_candidate_k
-        ):
+        if self.field_label_matching_mode != "off" and self.resolved_chat_api_key is None:
+            raise ValueError("Field label matching requires a configured model credential")
+        if self.field_label_matching_mode == "apply":
+            raise ValueError(
+                "Field label matching apply requires a dedicated paired evaluation gate"
+            )
+        if self.field_semantic_binding_result_limit > self.field_semantic_binding_candidate_k:
             raise ValueError("Field semantic binding result limit exceeds candidate_k")
         if (
             self.field_semantic_binding_min_candidate_score
             > self.field_semantic_binding_acceptance_score
         ):
-            raise ValueError(
-                "Field semantic binding candidate score exceeds acceptance score"
-            )
+            raise ValueError("Field semantic binding candidate score exceeds acceptance score")
         if (
-            self.field_semantic_binding_dense_weight
-            + self.field_semantic_binding_sparse_weight
+            self.field_semantic_binding_dense_weight + self.field_semantic_binding_sparse_weight
             <= 0
         ):
             raise ValueError("Field semantic binding requires a retrieval weight")
@@ -1259,8 +1248,7 @@ class Settings(BaseSettings):
         if (
             self.field_semantic_binding_enabled
             and self.reranking_provider == "qwen"
-            and self.field_semantic_binding_candidate_k
-            > self.qwen_rerank_max_documents
+            and self.field_semantic_binding_candidate_k > self.qwen_rerank_max_documents
         ):
             raise ValueError("Field semantic binding candidate_k exceeds Qwen rerank limit")
         if (
@@ -1281,6 +1269,13 @@ class Settings(BaseSettings):
                 default = category_defaults[label]
                 candidate_k = override.candidate_k or default.candidate_k
                 top_k = override.top_k or default.top_k
+                if (
+                    self.reranking_provider == "local"
+                    and candidate_k > self.local_rerank_max_documents
+                ):
+                    raise ValueError(
+                        f"Local rerank candidate limit exceeded for {field_path}:{label}"
+                    )
                 if top_k > candidate_k:
                     raise ValueError(
                         f"example retrieval top_k exceeds candidate_k for {field_path}:{label}"
@@ -1305,8 +1300,7 @@ class Settings(BaseSettings):
                 )
                 if dense_weight + sparse_weight <= 0:
                     raise ValueError(
-                        "At least one retrieval weight is required for "
-                        f"{field_path}:{label}"
+                        f"At least one retrieval weight is required for {field_path}:{label}"
                     )
         for category_label, category in category_defaults.items():
             dense_weight = (
@@ -1320,9 +1314,7 @@ class Settings(BaseSettings):
                 else self.milvus_sparse_weight
             )
             if dense_weight + sparse_weight <= 0:
-                raise ValueError(
-                    f"At least one retrieval weight is required for {category_label}"
-                )
+                raise ValueError(f"At least one retrieval weight is required for {category_label}")
         qwen_selected = (
             self.vision_provider == "qwen"
             or self.embedding_provider == "qwen"
@@ -1330,7 +1322,20 @@ class Settings(BaseSettings):
             or self.query_rewrite_provider == "qwen"
             or self.memory_quality_assessment_provider == "qwen"
         )
-        if qwen_selected and self.qwen_api_key is not None:
+        if self.qwen_chat_protocol in {"openai_chat", "openai_responses"}:
+            endpoint = urlsplit(self.qwen_compatible_base_url or "")
+            if qwen_selected and endpoint.hostname not in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "host.docker.internal",
+            }:
+                raise ValueError("Local Responses credentials require a local model endpoint")
+            if qwen_selected and self.resolved_chat_api_key is None:
+                raise ValueError("Local model service requires a configured local model API key")
+            if self.embedding_provider == "qwen" or self.reranking_provider == "qwen":
+                raise ValueError("Local Responses protocol cannot serve Qwen embedding or rerank")
+        if qwen_selected and self.resolved_chat_api_key is not None:
             compatible_selected = (
                 self.vision_provider == "qwen"
                 or self.embedding_provider == "qwen"
@@ -1345,9 +1350,7 @@ class Settings(BaseSettings):
             if self.reranking_provider == "qwen" and self.qwen_rerank_base_url is None:
                 raise ValueError("Qwen rerank endpoint is required for reranking")
         if self.qwen_backoff_max_seconds < self.qwen_backoff_base_seconds:
-            raise ValueError(
-                "qwen_backoff_max_seconds must be greater than or equal to the base"
-            )
+            raise ValueError("qwen_backoff_max_seconds must be greater than or equal to the base")
         if self.embedding_provider == "qwen":
             if self.qwen_embedding_dimensions != self.correction_memory_vector_dimensions:
                 raise ValueError(
@@ -1388,17 +1391,11 @@ class Settings(BaseSettings):
             checkpoint_path = self.sqlite_checkpoint_path.expanduser().resolve()
             file_storage_root = self.file_storage_root.expanduser().resolve()
             if business_path is not None and business_path == checkpoint_path:
-                raise ValueError(
-                    "sqlite_checkpoint_path must differ from business_database_url"
-                )
+                raise ValueError("sqlite_checkpoint_path must differ from business_database_url")
             if checkpoint_path.is_relative_to(file_storage_root):
-                raise ValueError(
-                    "SQLite checkpoint storage must be outside file_storage_root"
-                )
+                raise ValueError("SQLite checkpoint storage must be outside file_storage_root")
             if business_path is not None and business_path.is_relative_to(file_storage_root):
-                raise ValueError(
-                    "SQLite business storage must be outside file_storage_root"
-                )
+                raise ValueError("SQLite business storage must be outside file_storage_root")
         if self.checkpoint_backend == "postgres" and self.postgres_checkpoint_dsn is not None:
             business_dsn = self.business_database_url.get_secret_value()
             checkpoint_dsn = self.postgres_checkpoint_dsn.get_secret_value()

@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Header, status
+from typing import Annotated
+
+from fastapi import APIRouter, Header, Path, status
 
 from invoice_intelligence.api.dependencies import (
     TransactionAnalysisDependency,
     TrustedTenantContextDependency,
 )
+from invoice_intelligence.api.schemas.common import STANDARD_ERROR_RESPONSES
 from invoice_intelligence.api.schemas.transactions import (
     TransactionAssessmentResponse,
     TransactionCandidateRequest,
@@ -11,6 +14,20 @@ from invoice_intelligence.api.schemas.transactions import (
 )
 
 router = APIRouter(prefix="/transactions", tags=["transaction-analysis"])
+
+
+@router.get(
+    "/candidates/{candidate_id}",
+    response_model=TransactionAssessmentResponse,
+    responses=STANDARD_ERROR_RESPONSES,
+)
+async def get_candidate(
+    candidate_id: Annotated[str, Path(min_length=1, max_length=64)],
+    context: TrustedTenantContextDependency,
+    service: TransactionAnalysisDependency,
+) -> TransactionAssessmentResponse:
+    result = await service.get(context, candidate_id=candidate_id)
+    return TransactionAssessmentResponse.from_domain(result)
 
 
 @router.post(

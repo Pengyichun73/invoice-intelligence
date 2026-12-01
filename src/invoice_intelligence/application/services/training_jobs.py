@@ -1,6 +1,6 @@
 """Tenant-scoped Training Job commands used by FastAPI."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 
@@ -85,6 +85,17 @@ class TrainingJobService:
             created_by=context.actor_id,
             created_at=now,
         )
+        existing_export = await self._registry.get_dataset_export(command.dataset_export_id)
+        if existing_export is not None:
+
+            def identity(value: TrainingDatasetExport) -> dict[str, object]:
+                return {
+                    k: v for k, v in asdict(value).items() if k not in {"created_at", "created_by"}
+                }
+
+            if identity(existing_export) != identity(export):
+                raise ResourceConflictError("Dataset export identity is immutable")
+            export = existing_export
         run = TrainingRun(
             training_run_id=training_run_id,
             tenant_id=context.tenant_id,
@@ -110,7 +121,6 @@ class TrainingJobService:
             status=TrainingRunStatus.EXPORT_READY,
             created_at=now,
         )
-        await self._runs.save_training_run(run)
         job = TrainingJob(
             job_id=job_id,
             tenant_id=context.tenant_id,
@@ -138,6 +148,7 @@ class TrainingJobService:
             job,
             idempotency_digest=_idempotency_digest("create", idempotency_key),
             dataset_export=export,
+            training_run=run,
         )
 
     async def get(self, context: TrustedTenantContext, job_id: str) -> TrainingJob:
@@ -160,9 +171,7 @@ class TrainingJobService:
             job_id,
             actor_id=context.actor_id,
             reason=reason,
-            idempotency_digest=_idempotency_digest(
-                f"cancel:{job_id}", idempotency_key
-            ),
+            idempotency_digest=_idempotency_digest(f"cancel:{job_id}", idempotency_key),
         )
 
     async def retry(
@@ -181,22 +190,20 @@ class TrainingJobService:
         old_run = await self._runs.get_training_run(context.tenant_id, source.training_run_id)
         if old_run is None:
             raise ResourceConflictError("Source training run is unavailable")
-        await self._runs.save_training_run(
-            replace(
-                old_run,
-                training_run_id=run_id,
-                candidate_model_version_id=_stable_id(
-                    "model-version", context.tenant_id, f"{source.model_version}:{retry_id}"
-                ),
-                status=TrainingRunStatus.EXPORT_READY,
-                created_at=now,
-                remote_job_id=None,
-                provider_artifact_reference=None,
-                submitted_at=None,
-                started_at=None,
-                completed_at=None,
-                failure_code=None,
-            )
+        retry_run = replace(
+            old_run,
+            training_run_id=run_id,
+            candidate_model_version_id=_stable_id(
+                "model-version", context.tenant_id, f"{source.model_version}:{retry_id}"
+            ),
+            status=TrainingRunStatus.EXPORT_READY,
+            created_at=now,
+            remote_job_id=None,
+            provider_artifact_reference=None,
+            submitted_at=None,
+            started_at=None,
+            completed_at=None,
+            failure_code=None,
         )
         retry = replace(
             source,
@@ -227,9 +234,8 @@ class TrainingJobService:
         return await self._registry.create_retry(
             source,
             retry,
-            idempotency_digest=_idempotency_digest(
-                f"retry:{job_id}", idempotency_key
-            ),
+            idempotency_digest=_idempotency_digest(f"retry:{job_id}", idempotency_key),
+            training_run=retry_run,
         )
 
 

@@ -1,6 +1,8 @@
 """从 PostgreSQL 事实与 Milvus 派生数据比对完整投影清单。"""
 
 import asyncio
+import json
+from hashlib import sha256
 from typing import cast
 
 from sqlalchemy import Engine, select
@@ -42,6 +44,32 @@ class SQLAlchemyMilvusIndexIntegrityVerifier:
         actual = await self._examples.projection_manifest(tenant_id, index_version)
         return actual == expected
 
+    async def verified_example_digest(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+    ) -> str | None:
+        if self._examples is None:
+            return None
+        expected = await asyncio.to_thread(
+            self._example_manifest,
+            tenant_id,
+            index_version,
+            False,
+        )
+        if not expected:
+            return None
+        actual = await self._examples.projection_manifest(tenant_id, index_version)
+        if actual != expected:
+            return None
+        return sha256(
+            json.dumps(
+                [tenant_id, index_version.value, expected],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
     async def verify_field_semantics(
         self,
         tenant_id: str,
@@ -58,8 +86,38 @@ class SQLAlchemyMilvusIndexIntegrityVerifier:
         actual = await self._fields.projection_manifest(tenant_id, index_version)
         return actual == expected
 
+    async def verified_field_digest(
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        expected_sources: dict[str, str],
+    ) -> str | None:
+        if self._fields is None or not expected_sources:
+            return None
+        expected = await asyncio.to_thread(
+            self._field_manifest,
+            tenant_id,
+            index_version,
+            expected_sources,
+        )
+        if (
+            not expected
+            or await self._fields.projection_manifest(tenant_id, index_version) != expected
+        ):
+            return None
+        return sha256(
+            json.dumps(
+                [tenant_id, index_version.value, expected],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
     def _example_manifest(
-        self, tenant_id: str, index_version: IndexVersion
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
+        require_all: bool = True,
     ) -> dict[str, str] | None:
         with self._sessions() as session:
             version = session.scalar(
@@ -71,21 +129,23 @@ class SQLAlchemyMilvusIndexIntegrityVerifier:
             )
             if version is None:
                 return None
-            eligible = set(session.scalars(
-                select(ReviewedExampleRow.example_id)
-                .join(
-                    MemoryAdmissionRecordRow,
-                    MemoryAdmissionRecordRow.example_id == ReviewedExampleRow.example_id,
-                )
-                .where(
-                    ReviewedExampleRow.tenant_id == tenant_id,
-                    ReviewedExampleRow.schema_version == version.schema_version,
-                    ReviewedExampleRow.is_reviewed.is_(True),
-                    ReviewedExampleRow.is_valid.is_(True),
-                    MemoryAdmissionRecordRow.tenant_id == tenant_id,
-                    MemoryAdmissionRecordRow.status == "approved",
-                )
-            ).all())
+            eligible = set(
+                session.scalars(
+                    select(ReviewedExampleRow.example_id)
+                    .join(
+                        MemoryAdmissionRecordRow,
+                        MemoryAdmissionRecordRow.example_id == ReviewedExampleRow.example_id,
+                    )
+                    .where(
+                        ReviewedExampleRow.tenant_id == tenant_id,
+                        ReviewedExampleRow.schema_version == version.schema_version,
+                        ReviewedExampleRow.is_reviewed.is_(True),
+                        ReviewedExampleRow.is_valid.is_(True),
+                        MemoryAdmissionRecordRow.tenant_id == tenant_id,
+                        MemoryAdmissionRecordRow.status == "approved",
+                    )
+                ).all()
+            )
             projections = session.scalars(
                 select(ExampleIndexProjectionRow).where(
                     ExampleIndexProjectionRow.tenant_id == tenant_id,
@@ -93,7 +153,8 @@ class SQLAlchemyMilvusIndexIntegrityVerifier:
                 )
             ).all()
             if (
-                {row.example_id for row in projections} != eligible
+                (require_all and {row.example_id for row in projections} != eligible)
+                or not {row.example_id for row in projections} <= eligible
                 or any(
                     row.status != "indexed"
                     or not row.projection_checksum
@@ -131,12 +192,12 @@ class SQLAlchemyMilvusIndexIntegrityVerifier:
                 or {row.semantic_id: row.source_fingerprint for row in projections}
                 != expected_sources
                 or any(
-                row.status != "indexed"
-                or not row.projection_checksum
-                or row.tenant_id != tenant_id
-                or row.schema_version != version.schema_version
-                or row.catalog_version != version.catalog_version
-                for row in projections
+                    row.status != "indexed"
+                    or not row.projection_checksum
+                    or row.tenant_id != tenant_id
+                    or row.schema_version != version.schema_version
+                    or row.catalog_version != version.catalog_version
+                    for row in projections
                 )
             ):
                 return None

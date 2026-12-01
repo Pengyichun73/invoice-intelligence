@@ -6,6 +6,12 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from invoice_intelligence.application.errors import WorkflowIdentityError
+from invoice_intelligence.application.services.extraction_binding_context import (
+    current_isolated_binding,
+)
+from invoice_intelligence.application.services.reviewed_revalidation_contract import (
+    reviewed_revalidation_allowed,
+)
 from invoice_intelligence.domain.document import DocumentReference
 from invoice_intelligence.domain.workflow import (
     HumanCorrection,
@@ -57,6 +63,7 @@ class InvoiceWorkflowRunner:
         snapshot = await self._graph.aget_state(config)
         values = cast(GraphState, snapshot.values)
         self._ensure_identity(values, identity)
+        self._ensure_binding(values)
         if values.get("status") != WorkflowStatus.PENDING_REVIEW.value or not snapshot.interrupts:
             raise WorkflowIdentityError("Workflow is not waiting for human review")
         return cast(
@@ -86,6 +93,7 @@ class InvoiceWorkflowRunner:
             WorkflowStatus.FAILED.value,
         }:
             return cast(dict[str, Any], values)
+        self._ensure_binding(values)
         return cast(dict[str, Any], await self._graph.ainvoke(None, config=config))
 
     async def resume_or_continue(
@@ -98,6 +106,7 @@ class InvoiceWorkflowRunner:
         snapshot = await self._graph.aget_state(config)
         values = cast(GraphState, snapshot.values)
         self._ensure_identity(values, identity)
+        self._ensure_binding(values)
         if values.get("status") in {WorkflowStatus.COMPLETED.value, WorkflowStatus.FAILED.value}:
             return cast(dict[str, Any], values)
         if snapshot.interrupts:
@@ -116,6 +125,35 @@ class InvoiceWorkflowRunner:
         if checkpoint_id is None:
             raise WorkflowIdentityError("Pending review checkpoint has no identity")
         return checkpoint_id
+
+    async def revalidate_reviewed(
+        self, identity: WorkflowIdentity, checkpoint_id: str,
+        reviewed_payload: dict[str, Any], recovery_id: str,
+    ) -> dict[str, Any]:
+        config = self._config(identity.thread_id)
+        snapshot = await self._graph.aget_state(config)
+        values = cast(GraphState, snapshot.values)
+        self._ensure_identity(values, identity)
+        self._ensure_binding(values)
+        request = values.get("review_request") or {}
+        fields = request.get("fields", [])
+        if (self._checkpoint_id(snapshot.config) != checkpoint_id or not snapshot.interrupts
+                or values.get("status") != WorkflowStatus.PENDING_REVIEW.value
+                or values.get("extraction") != reviewed_payload
+                or values.get("memory_recovery_id") != recovery_id
+                or values.get("human_correction") is not None
+                or not fields
+                or not reviewed_revalidation_allowed(request, reviewed_payload)):
+            raise WorkflowIdentityError(
+                "Reviewed revalidation snapshot changed or has unresolved fields",
+            )
+        # 复用已持久化审核后的状态，路由到现有Validator；不重放审核或识别节点。
+        await self._graph.aupdate_state(snapshot.config, {
+            "status": WorkflowStatus.PROCESSING.value, "review_request": None,
+            "human_correction": None, "review_fact_persistence_failed": False,
+            "failure_message": None,
+        }, as_node="apply_human_correction")
+        return cast(dict[str, Any], await self._graph.ainvoke(None, config=config))
 
     @staticmethod
     def _checkpoint_id(config: RunnableConfig) -> str | None:
@@ -142,3 +180,7 @@ class InvoiceWorkflowRunner:
             or state.get("document_id") != identity.document_id
         ):
             raise WorkflowIdentityError("Workflow identity does not match checkpoint state")
+    @staticmethod
+    def _ensure_binding(state: GraphState) -> None:
+        if state.get("isolated_binding") != current_isolated_binding(str(state["tenant_id"])):
+            raise WorkflowIdentityError("Workflow isolated binding does not match checkpoint state")

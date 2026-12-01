@@ -2,11 +2,11 @@
 
 import hmac
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Callable, Generic, TypeVar, cast
+from typing import TypeVar, cast
 
 from invoice_intelligence.application.errors import HumanCorrectionError
 from invoice_intelligence.application.ports.admission import MemoryAdmissionRepository
@@ -52,7 +52,7 @@ class ReviewedExampleGenerationResult:
     examples: tuple[ReviewedExample, ...]
 
 
-class ReviewedExampleGenerationService(Generic[InvoiceT]):
+class ReviewedExampleGenerationService[InvoiceT]:
     """Turn review actions into pending candidates without granting retrieval access."""
 
     def __init__(
@@ -120,9 +120,7 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
         )
         event_by_path = {item.event.field_path: item for item in stored_events}
         corrected_paths = {
-            item.field_path
-            for item in review.fields
-            if item.action is HumanReviewAction.CORRECT
+            item.field_path for item in review.fields if item.action is HumanReviewAction.CORRECT
         }
         if corrected_paths != set(event_by_path):
             raise HumanCorrectionError(
@@ -172,9 +170,7 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
             "template",
             facts.template_features if facts is not None else {},
         )
-        evidence_by_path = {
-            item.field_path: item for item in original_result.field_evidence
-        }
+        evidence_by_path = {item.field_path: item for item in original_result.field_evidence}
         generated: list[ReviewedExample] = []
         now = self._clock()
         if now.tzinfo is None:
@@ -209,7 +205,20 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
                 document,
                 evidence_by_path.get(decision.field_path),
             )
+            if review.review_revision_id is not None:
+                evidence = replace(
+                    evidence,
+                    validation_signals=(
+                        *evidence.validation_signals,
+                        "review_revision_requires_human_admission",
+                    ),
+                )
             semantic_payload: dict[str, JsonValue] = {
+                **(
+                    {"review_revision_id": review.review_revision_id}
+                    if review.review_revision_id is not None
+                    else {}
+                ),
                 "tenant_id": normalized_tenant,
                 "document_type": document_type,
                 "field_path": decision.field_path,
@@ -234,10 +243,10 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
                 "evidence_reference": self._evidence_payload(evidence),
             }
             source_feedback_id = sha256(
-                f"review-feedback\0{self._canonical(source_payload)}".encode("utf-8")
+                f"review-feedback\0{self._canonical(source_payload)}".encode()
             ).hexdigest()
             candidate = ReviewedExample(
-                example_id=sha256(f"reviewed-example\0{fingerprint}".encode("utf-8")).hexdigest(),
+                example_id=sha256(f"reviewed-example\0{fingerprint}".encode()).hexdigest(),
                 tenant_id=normalized_tenant,
                 source_feedback_id=source_feedback_id,
                 source_event_id=source_event_id,
@@ -267,7 +276,10 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
             persisted = await self._examples.upsert(candidate)
             if await self._admissions.get(persisted.tenant_id, persisted.example_id) is None:
                 await self._admissions.create_pending(
-                    self._pending_admission_decision(persisted)
+                    self._pending_admission_decision(
+                        persisted,
+                        require_human=review.review_revision_id is not None,
+                    )
                 )
             generated.append(persisted)
         return ReviewedExampleGenerationResult(
@@ -278,15 +290,12 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
     def _pending_admission_decision(
         self,
         example: ReviewedExample,
+        *,
+        require_human: bool = False,
     ) -> MemoryAdmissionDecision:
-        identity = (
-            f"{example.tenant_id}\0{example.example_id}"
-            f"\0{self._admission_policy_version}"
-        )
+        identity = f"{example.tenant_id}\0{example.example_id}\0{self._admission_policy_version}"
         return MemoryAdmissionDecision(
-            decision_id=sha256(
-                f"memory-admission-pending\0{identity}".encode("utf-8")
-            ).hexdigest(),
+            decision_id=sha256(f"memory-admission-pending\0{identity}".encode()).hexdigest(),
             tenant_id=example.tenant_id,
             example_id=example.example_id,
             previous_status=None,
@@ -294,12 +303,18 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
             authority=MemoryAdmissionDecisionAuthority.DETERMINISTIC_POLICY,
             decided_by="service:reviewed-example-generation",
             reason="Explicit review fact requires trusted-memory admission",
-            reason_codes=("review_fact_pending_quality_admission",),
+            reason_codes=(
+                ("review_revision_pending_human_admission",)
+                if require_human
+                else ("review_fact_pending_quality_admission",)
+            ),
             assessment_ids=(),
             conflict_ids=(),
-            policy_version=self._admission_policy_version,
+            policy_version=(
+                "review-revision-pending-v1" if require_human else self._admission_policy_version
+            ),
             idempotency_key_hash=sha256(
-                f"memory-admission-initialize\0{identity}".encode("utf-8")
+                f"memory-admission-initialize\0{identity}".encode()
             ).hexdigest(),
             revision=1,
             decided_at=example.created_at,
@@ -403,7 +418,7 @@ class ReviewedExampleGenerationService(Generic[InvoiceT]):
             (
                 f"{self._feature_fingerprint_salt}\0tenant:{tenant_id}"
                 f"\0{feature_kind}\0{self._canonical(features)}"
-            ).encode("utf-8")
+            ).encode()
         ).hexdigest()
         return f"sha256:{digest}"
 

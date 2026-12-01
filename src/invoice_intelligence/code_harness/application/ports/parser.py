@@ -1,7 +1,7 @@
 """Parser boundary; no parser SDK types may cross this port."""
 
-from dataclasses import dataclass
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Protocol
 
 from ...domain.code_model import CallEdge, CodeSymbol
@@ -40,5 +40,4 @@ class CodeParser(Protocol):
         files: tuple[SnapshotFile, ...],
         contents: Mapping[str, bytes],
         versions: ExecutionVersionBinding,
-    ) -> tuple[ParsedArtifact, ...]:
-        ...
+    ) -> tuple[ParsedArtifact, ...]: ...

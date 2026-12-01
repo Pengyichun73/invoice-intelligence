@@ -217,9 +217,7 @@ class QwenMemoryQualityAssessmentProvider:
         ]
         return {
             "CURRENT_FIELD_VISUAL_EVIDENCE": (
-                self._payload_guard.prepare_memory_quality_evidence(
-                    request.current_field_evidence
-                )
+                self._payload_guard.prepare_memory_quality_evidence(request.current_field_evidence)
             ),
             "ORIGINAL_MODEL_VALUE": self._payload_guard.prepare_memory_quality_value(
                 request.field_path,
@@ -340,8 +338,7 @@ class QwenMemoryQualityAssessmentProvider:
         input_fingerprint: str,
     ) -> MemoryQualityAssessment:
         deterministic_failure = any(
-            signal.verdict is SignalVerdict.FAILED
-            for signal in request.deterministic_signals
+            signal.verdict is SignalVerdict.FAILED for signal in request.deterministic_signals
         )
         current_evidence_requires_review = (
             not request.temporary_images
@@ -369,9 +366,7 @@ class QwenMemoryQualityAssessmentProvider:
         if current_evidence_requires_review:
             enforcement_codes.append("current_visual_evidence.requires_second_review")
 
-        references = tuple(
-            item.evidence_reference for item in request.temporary_images
-        )
+        references = tuple(item.evidence_reference for item in request.temporary_images)
         signals = self._signals(
             request.field_path,
             references,
@@ -401,7 +396,7 @@ class QwenMemoryQualityAssessmentProvider:
                 f"{request.tenant_id}\0{request.example_id}\0"
                 f"{request.policy_version}\0{self._model_version.value}\0"
                 f"{self._prompt_version.value}\0{input_fingerprint}"
-            ).encode("utf-8")
+            ).encode()
         ).hexdigest()
         return MemoryQualityAssessment(
             assessment_id=assessment_id,
@@ -475,10 +470,7 @@ class QwenMemoryQualityAssessmentProvider:
                 evidence_references=references,
             ),
             MemoryQualitySignal(
-                code=(
-                    "model.semantic_binding."
-                    f"{output.semantic_binding_assessment.value}"
-                ),
+                code=(f"model.semantic_binding.{output.semantic_binding_assessment.value}"),
                 source=MemoryAssessmentSource.MODEL_ADVISORY,
                 verdict=semantic_verdicts[output.semantic_binding_assessment],
                 score=semantic_scores[output.semantic_binding_assessment],
@@ -494,9 +486,7 @@ class QwenMemoryQualityAssessmentProvider:
                 ),
                 source=MemoryAssessmentSource.MODEL_ADVISORY,
                 verdict=(
-                    SignalVerdict.WARNING
-                    if output.detected_conflicts
-                    else SignalVerdict.PASSED
+                    SignalVerdict.WARNING if output.detected_conflicts else SignalVerdict.PASSED
                 ),
                 score=0.0 if output.detected_conflicts else 1.0,
                 message="Qwen reported structured conflict codes only",
@@ -510,11 +500,7 @@ class QwenMemoryQualityAssessmentProvider:
                     else "model.second_review_not_required"
                 ),
                 source=MemoryAssessmentSource.MODEL_ADVISORY,
-                verdict=(
-                    SignalVerdict.WARNING
-                    if requires_second_review
-                    else SignalVerdict.PASSED
-                ),
+                verdict=(SignalVerdict.WARNING if requires_second_review else SignalVerdict.PASSED),
                 score=0.0 if requires_second_review else 1.0,
                 message="Second-review requirement after deterministic safeguards",
                 field_path=field_path,

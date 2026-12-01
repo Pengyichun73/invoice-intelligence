@@ -19,6 +19,7 @@ from hashlib import sha256
 from threading import Lock
 from typing import Any, Protocol, cast
 
+from invoice_intelligence.application.errors import ResourceConflictError
 from invoice_intelligence.application.ports.examples import (
     ExampleIndexStore,
     HybridSearchOptions,
@@ -107,7 +108,7 @@ class MilvusExampleIndexStore(ExampleIndexStore):
         collection_resolver: CollectionResolver | None = None,
         collection_prefix: str = "invoice_examples",
         alias: str | None = None,
-        dense_dimension: int = 1536,
+        dense_dimension: int = 1024,
         hnsw_m: int = 64,
         hnsw_ef_construction: int = 100,
         search_ef: int = 128,
@@ -204,14 +205,9 @@ class MilvusExampleIndexStore(ExampleIndexStore):
 
         if not projections:
             return
-        if any(
-            projection.candidate.index_version != index_version for projection in projections
-        ):
+        if any(projection.candidate.index_version != index_version for projection in projections):
             raise ValueError("Rebuild projections must all match the requested index version")
-        tenants = {
-            projection.candidate.scope.tenant_id
-            for projection in projections
-        }
+        tenants = {projection.candidate.scope.tenant_id for projection in projections}
         if len(tenants) == 0:
             raise ValueError("Rebuild projections must match the requested index version")
         for tenant_id in tenants:
@@ -239,6 +235,18 @@ class MilvusExampleIndexStore(ExampleIndexStore):
         collection = self._resolver.resolve(scope.tenant_id, index_version)
         await self._ensure_collection(collection)
         expr = self._scope_filter(scope, index_version, options)
+        dense_hits = await self._call_channel_search(
+            collection,
+            "dense_vector",
+            [list(dense_embedding)],
+            expr,
+            limit,
+            metric_type="COSINE",
+            params={"ef": self._search_ef},
+        )
+        # 相同过滤下无 dense 命中表示没有合格行，避免空集融合的服务端异常。
+        if not _score_map(dense_hits):
+            return ()
         sdk = self._load_sdk()
         dense_request = sdk["AnnSearchRequest"](
             data=[list(dense_embedding)],
@@ -286,15 +294,6 @@ class MilvusExampleIndexStore(ExampleIndexStore):
                 output_fields=self._output_fields(),
                 timeout=self._operation_timeout,
             ),
-        )
-        dense_hits = await self._call_channel_search(
-            collection,
-            "dense_vector",
-            [list(dense_embedding)],
-            expr,
-            limit,
-            metric_type="COSINE",
-            params={"ef": self._search_ef},
         )
         sparse_hits: Any = []
         if len(requests) > 1:
@@ -395,7 +394,9 @@ class MilvusExampleIndexStore(ExampleIndexStore):
         )
 
     async def ensure_collection(
-        self, tenant_id: str, index_version: IndexVersion,
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
     ) -> str:
         """Create/load a versioned collection and return its name."""
 
@@ -404,20 +405,22 @@ class MilvusExampleIndexStore(ExampleIndexStore):
         return collection
 
     async def projection_manifest(
-        self, tenant_id: str, index_version: IndexVersion,
+        self,
+        tenant_id: str,
+        index_version: IndexVersion,
     ) -> dict[str, str]:
         """强一致读取目标 Collection 的全部脱敏投影标识和 checksum。"""
 
-        collection = await self.ensure_collection(tenant_id, index_version)
+        collection = self._resolver.resolve(tenant_id, index_version)
+        if not await self._collection_exists(collection):
+            return {}
 
         def read() -> dict[str, str]:
             iterator = self._client_required().query_iterator(
                 collection_name=collection,
                 batch_size=self._batch_size,
                 filter="",
-                output_fields=[
-                    "example_id", "tenant_id", "index_version", "projection_checksum"
-                ],
+                output_fields=["example_id", "tenant_id", "index_version", "projection_checksum"],
                 consistency_level="Strong",
                 timeout=self._operation_timeout,
             )
@@ -484,6 +487,22 @@ class MilvusExampleIndexStore(ExampleIndexStore):
                     timeout=self._operation_timeout,
                 ),
             )
+
+    async def clear_alias(self, tenant_id: str) -> None:
+        if not self._alias:
+            raise ValueError("An alias is required for alias switching")
+        alias_name = (
+            f"{_collection_component(self._alias, 'alias')[:200]}_"
+            f"{sha256(tenant_id.encode()).hexdigest()[:12]}"
+        )
+        client = self._client_required()
+        await self._call(
+            "drop_alias",
+            lambda: client.drop_alias(
+                alias=alias_name,
+                timeout=self._operation_timeout,
+            ),
+        )
 
     async def close(self) -> None:
         """Close the SDK client when the application lifespan ends."""
@@ -648,14 +667,10 @@ class MilvusExampleIndexStore(ExampleIndexStore):
     ) -> Any:
         strategy = options.fusion_strategy or self._ranker
         dense_weight = (
-            options.dense_weight
-            if options.dense_weight is not None
-            else self._dense_weight
+            options.dense_weight if options.dense_weight is not None else self._dense_weight
         )
         sparse_weight = (
-            options.sparse_weight
-            if options.sparse_weight is not None
-            else self._sparse_weight
+            options.sparse_weight if options.sparse_weight is not None else self._sparse_weight
         )
         if request_count == 1:
             params: dict[str, Any] = {
@@ -864,9 +879,10 @@ class MilvusExampleIndexStore(ExampleIndexStore):
             f"index_version == {_expr_string(index_version.value)}",
         ]
         if options.not_before is not None:
-            filters.append(
-                f"last_seen_at_epoch >= {int(options.not_before.timestamp())}"
-            )
+            filters.append(f"last_seen_at_epoch >= {int(options.not_before.timestamp())}")
+        if options.excluded_example_ids:
+            excluded = ",".join(_expr_string(item) for item in options.excluded_example_ids)
+            filters.append(f"example_id not in [{excluded}]")
         return " and ".join(filters)
 
     def _output_fields(self) -> list[str]:
@@ -905,6 +921,10 @@ class MilvusExampleIndexStore(ExampleIndexStore):
             try:
                 return await asyncio.to_thread(function)
             except Exception as exc:
+                if "unsupported ID type" in str(exc):
+                    raise ResourceConflictError(
+                        "Milvus search configuration is unsupported"
+                    ) from exc
                 last_error = exc
                 if attempt >= self._max_retries:
                     logger.warning("Milvus operation failed: %s", operation)

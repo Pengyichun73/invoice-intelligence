@@ -106,9 +106,7 @@ class SQLAlchemyEvaluationRepository:
                     persisted = _dataset_from_payload(existing.dataset_json)
                     _validate_dataset_row_binding(existing, persisted)
                     if persisted != dataset:
-                        raise WorkflowPersistenceError(
-                            "Evaluation dataset version is immutable"
-                        )
+                        raise WorkflowPersistenceError("Evaluation dataset version is immutable")
                     return
                 session.add(
                     EvaluationDatasetRow(
@@ -128,9 +126,7 @@ class SQLAlchemyEvaluationRepository:
         except WorkflowPersistenceError:
             raise
         except (TypeError, ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Evaluation dataset persistence failed"
-            ) from exc
+            raise WorkflowPersistenceError("Evaluation dataset persistence failed") from exc
 
     def _get_dataset_sync(
         self,
@@ -208,9 +204,7 @@ class SQLAlchemyEvaluationRepository:
                             index_version=run.bindings.index_version.value,
                             model_version=run.bindings.model_version.value,
                             prompt_version=run.bindings.prompt_version.value,
-                            retrieval_policy_version=(
-                                run.bindings.retrieval_policy_version.value
-                            ),
+                            retrieval_policy_version=(run.bindings.retrieval_policy_version.value),
                             threshold_version=run.bindings.threshold_version,
                             status=run.status.value,
                             run_json=payload,
@@ -295,9 +289,7 @@ class SQLAlchemyEvaluationRepository:
             without_artifacts_existing = _run_payload_without_artifacts(existing)
             without_artifacts_updated = _run_payload_without_artifacts(updated)
             if without_artifacts_existing != without_artifacts_updated:
-                raise WorkflowPersistenceError(
-                    "Completed evaluation results are immutable"
-                )
+                raise WorkflowPersistenceError("Completed evaluation results are immutable")
         if existing.status is EvaluationRunStatus.FAILED and existing != updated:
             raise WorkflowPersistenceError("Failed evaluation results are immutable")
 
@@ -310,9 +302,7 @@ def _dataset_payload(dataset: EvaluationDataset) -> dict[str, Any]:
         "version": dataset.version,
         "schema_version": dataset.schema_version,
         "training_document_ids": list(dataset.training_document_ids),
-        "training_template_fingerprints": list(
-            dataset.training_template_fingerprints
-        ),
+        "training_template_fingerprints": list(dataset.training_template_fingerprints),
         "cases": [_case_payload(item) for item in dataset.cases],
         "created_at": dataset.created_at.isoformat(),
         "is_frozen": dataset.is_frozen,
@@ -438,13 +428,11 @@ def _case_from_payload(payload: dict[str, Any]) -> EvaluationCase:
             page_number=_optional_int(evidence.get("page_number")),
             evidence_source=_optional_string(evidence.get("evidence_source")),
             candidate_values=tuple(
-                str(item)
-                for item in cast(list[object], evidence.get("candidate_values", []))
+                str(item) for item in cast(list[object], evidence.get("candidate_values", []))
             ),
             readability=_optional_string(evidence.get("readability")),
             validation_signals=tuple(
-                str(item)
-                for item in cast(list[object], evidence.get("validation_signals", []))
+                str(item) for item in cast(list[object], evidence.get("validation_signals", []))
             ),
             ambiguous=bool(evidence.get("ambiguous", False)),
         ),
@@ -551,8 +539,7 @@ def _field_binding_ground_truth_from_payload(
         evidence_id=str(payload["evidence_id"]),
         expected_status=FieldBindingStatus(str(payload["expected_status"])),
         acceptable_field_paths=tuple(
-            str(item)
-            for item in cast(list[object], payload["acceptable_field_paths"])
+            str(item) for item in cast(list[object], payload["acceptable_field_paths"])
         ),
         is_alias_case=_required_bool(payload["is_alias_case"]),
         adjudicator_id=str(payload["adjudicator_id"]),
@@ -575,9 +562,7 @@ def _run_payload(run: EvaluationRun) -> dict[str, Any]:
             "threshold_version": run.bindings.threshold_version,
             "catalog_version": run.bindings.catalog_version,
             "admission_policy_version": run.bindings.admission_policy_version,
-            "field_binding_policy_version": (
-                run.bindings.field_binding_policy_version
-            ),
+            "field_binding_policy_version": (run.bindings.field_binding_policy_version),
         },
         "suite": run.suite.value,
         "variants": [item.value for item in run.variants],
@@ -623,16 +608,13 @@ def _run_from_payload(payload: dict[str, Any]) -> EvaluationRun:
             ),
             threshold_version=str(bindings["threshold_version"]),
             catalog_version=_optional_string(bindings.get("catalog_version")),
-            admission_policy_version=_optional_string(
-                bindings.get("admission_policy_version")
-            ),
+            admission_policy_version=_optional_string(bindings.get("admission_policy_version")),
             field_binding_policy_version=_optional_string(
                 bindings.get("field_binding_policy_version")
             ),
         ),
         variants=tuple(
-            EvaluationVariant(str(item))
-            for item in cast(list[object], payload["variants"])
+            EvaluationVariant(str(item)) for item in cast(list[object], payload["variants"])
         ),
         status=EvaluationRunStatus(str(payload["status"])),
         results=tuple(
@@ -679,9 +661,7 @@ def _bucket_result_payload(result: EvaluationBucketResult) -> dict[str, Any]:
     return {
         "dimension": result.bucket.dimension.value,
         "value": result.bucket.value,
-        "retrieval_metrics": [
-            _retrieval_metric_payload(item) for item in result.retrieval_metrics
-        ],
+        "retrieval_metrics": [_retrieval_metric_payload(item) for item in result.retrieval_metrics],
         "extraction_metric": _extraction_metric_payload(result.extraction_metric),
         "trusted_memory_field_metrics": [
             _trusted_memory_field_metric_payload(item)
@@ -714,10 +694,7 @@ def _bucket_result_from_payload(payload: dict[str, Any]) -> EvaluationBucketResu
 
 
 def _retrieval_metric_payload(metric: RetrievalMetric) -> dict[str, Any]:
-    return {
-        name: getattr(metric, name)
-        for name in metric.__dataclass_fields__
-    }
+    return {name: getattr(metric, name) for name in metric.__dataclass_fields__}
 
 
 def _retrieval_metric_from_payload(payload: dict[str, Any]) -> RetrievalMetric:
@@ -727,9 +704,7 @@ def _retrieval_metric_from_payload(payload: dict[str, Any]) -> RetrievalMetric:
         hit_rate_at_k=_optional_float(payload.get("hit_rate_at_k")),
         mrr=_optional_float(payload.get("mrr")),
         ndcg_at_k=_optional_float(payload.get("ndcg_at_k")),
-        positive_negative_separation=_optional_float(
-            payload.get("positive_negative_separation")
-        ),
+        positive_negative_separation=_optional_float(payload.get("positive_negative_separation")),
         empty_retrieval_rate=float(payload["empty_retrieval_rate"]),
         evaluation_case_count=int(payload["evaluation_case_count"]),
         expected_example_case_count=int(payload["expected_example_case_count"]),
@@ -741,10 +716,7 @@ def _retrieval_metric_from_payload(payload: dict[str, Any]) -> RetrievalMetric:
 
 
 def _extraction_metric_payload(metric: ExtractionMetric) -> dict[str, Any]:
-    return {
-        name: getattr(metric, name)
-        for name in metric.__dataclass_fields__
-    }
+    return {name: getattr(metric, name) for name in metric.__dataclass_fields__}
 
 
 def _extraction_metric_from_payload(payload: dict[str, Any]) -> ExtractionMetric:
@@ -752,21 +724,13 @@ def _extraction_metric_from_payload(payload: dict[str, Any]) -> ExtractionMetric
         field_accuracy=_optional_float(payload.get("field_accuracy")),
         missing_recognition_accuracy=float(payload["missing_recognition_accuracy"]),
         candidate_hit_rate=_optional_float(payload.get("candidate_hit_rate")),
-        erroneous_auto_filled_value_count=int(
-            payload["erroneous_auto_filled_value_count"]
-        ),
-        historical_override_violation_count=int(
-            payload["historical_override_violation_count"]
-        ),
-        review_required_precision=_optional_float(
-            payload.get("review_required_precision")
-        ),
+        erroneous_auto_filled_value_count=int(payload["erroneous_auto_filled_value_count"]),
+        historical_override_violation_count=int(payload["historical_override_violation_count"]),
+        review_required_precision=_optional_float(payload.get("review_required_precision")),
         review_required_recall=_optional_float(payload.get("review_required_recall")),
         evaluation_case_count=int(payload["evaluation_case_count"]),
         field_accuracy_denominator=int(payload["field_accuracy_denominator"]),
-        missing_recognition_correct_count=int(
-            payload["missing_recognition_correct_count"]
-        ),
+        missing_recognition_correct_count=int(payload["missing_recognition_correct_count"]),
         candidate_case_count=int(payload["candidate_case_count"]),
         candidate_hit_count=int(payload["candidate_hit_count"]),
         review_true_positive_count=int(payload["review_true_positive_count"]),
@@ -786,28 +750,16 @@ def _trusted_memory_field_metric_from_payload(
 ) -> TrustedMemoryFieldMetric:
     return TrustedMemoryFieldMetric(
         k=int(payload["k"]),
-        memory_approval_precision=_optional_float(
-            payload.get("memory_approval_precision")
-        ),
-        harmful_memory_admission_rate=_optional_float(
-            payload.get("harmful_memory_admission_rate")
-        ),
+        memory_approval_precision=_optional_float(payload.get("memory_approval_precision")),
+        harmful_memory_admission_rate=_optional_float(payload.get("harmful_memory_admission_rate")),
         quarantine_rate=_optional_float(payload.get("quarantine_rate")),
-        reviewer_disagreement_rate=_optional_float(
-            payload.get("reviewer_disagreement_rate")
-        ),
+        reviewer_disagreement_rate=_optional_float(payload.get("reviewer_disagreement_rate")),
         alias_binding_accuracy=_optional_float(payload.get("alias_binding_accuracy")),
         top_k_field_recall=_optional_float(payload.get("top_k_field_recall")),
-        field_binding_ambiguity_rate=_optional_float(
-            payload.get("field_binding_ambiguity_rate")
-        ),
+        field_binding_ambiguity_rate=_optional_float(payload.get("field_binding_ambiguity_rate")),
         wrong_field_auto_fill_count=int(payload["wrong_field_auto_fill_count"]),
-        memory_helpfulness_rate=_optional_float(
-            payload.get("memory_helpfulness_rate")
-        ),
-        misleading_retrieval_rate=_optional_float(
-            payload.get("misleading_retrieval_rate")
-        ),
+        memory_helpfulness_rate=_optional_float(payload.get("memory_helpfulness_rate")),
+        misleading_retrieval_rate=_optional_float(payload.get("misleading_retrieval_rate")),
         evaluation_case_count=int(payload["evaluation_case_count"]),
         memory_admission_case_count=int(payload["memory_admission_case_count"]),
         approved_prediction_count=int(payload["approved_prediction_count"]),
@@ -841,9 +793,7 @@ def _promotion_from_payload(payload: dict[str, Any]) -> PromotionCandidate:
             str(key): float(value)
             for key, value in cast(dict[object, object], payload["metric_deltas"]).items()
         },
-        rationale_codes=tuple(
-            str(item) for item in cast(list[object], payload["rationale_codes"])
-        ),
+        rationale_codes=tuple(str(item) for item in cast(list[object], payload["rationale_codes"])),
         created_at=datetime.fromisoformat(str(payload["created_at"])),
     )
 
@@ -855,11 +805,11 @@ def _run_payload_without_artifacts(run: EvaluationRun) -> str:
 
 
 def _dataset_key(tenant_id: str, dataset_id: str, dataset_version: str) -> str:
-    return sha256(f"{tenant_id}\0{dataset_id}\0{dataset_version}".encode("utf-8")).hexdigest()
+    return sha256(f"{tenant_id}\0{dataset_id}\0{dataset_version}".encode()).hexdigest()
 
 
 def _run_key(tenant_id: str, evaluation_run_id: str) -> str:
-    return sha256(f"{tenant_id}\0{evaluation_run_id}".encode("utf-8")).hexdigest()
+    return sha256(f"{tenant_id}\0{evaluation_run_id}".encode()).hexdigest()
 
 
 def _canonical(payload: object) -> str:

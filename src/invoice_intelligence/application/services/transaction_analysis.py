@@ -54,6 +54,14 @@ class TransactionAnalysisService:
         self._schema_version = schema_version
         self._fingerprint = DuplicateFingerprintService()
 
+    async def get(
+        self, context: TrustedTenantContext, *, candidate_id: str
+    ) -> RiskAssessment:
+        assessment = await self._repository.get_assessment(context.tenant_id, candidate_id)
+        if assessment is None:
+            raise ResourceNotFoundError("Transaction assessment was not found")
+        return assessment
+
     async def analyze(
         self, context: TrustedTenantContext, *, run_id: str, idempotency_key: str
     ) -> RiskAssessment:

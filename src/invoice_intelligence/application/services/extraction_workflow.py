@@ -29,8 +29,17 @@ from invoice_intelligence.application.ports.document_repository import (
 from invoice_intelligence.application.ports.extraction_queue import ExtractionQueueRepository
 from invoice_intelligence.application.ports.observability import PrivacyTelemetry, TraceStage
 from invoice_intelligence.application.ports.workflow import WorkflowExecutionGateway
+from invoice_intelligence.application.services.execution_optimization import (
+    ExecutionOptimizationService,
+)
+from invoice_intelligence.application.services.extraction_binding_context import (
+    isolated_binding_scope,
+)
 from invoice_intelligence.application.services.idempotency import (
     normalize_idempotency_key,
+)
+from invoice_intelligence.application.services.isolated_extraction_binding import (
+    IsolatedExtractionBindingService,
 )
 from invoice_intelligence.domain.json_types import JsonValue
 from invoice_intelligence.domain.workflow import (
@@ -51,6 +60,8 @@ class ExtractionWorkflowService:
         idempotency_repository: IdempotencyRepository,
         privacy_telemetry: PrivacyTelemetry | None = None,
         extraction_queue: ExtractionQueueRepository | None = None,
+        isolated_bindings: IsolatedExtractionBindingService | None = None,
+        execution_optimization: ExecutionOptimizationService | None = None,
     ) -> None:
         self._workflow = workflow
         self._document_repository = document_repository
@@ -58,6 +69,8 @@ class ExtractionWorkflowService:
         self._idempotency_repository = idempotency_repository
         self._privacy_telemetry = privacy_telemetry
         self._extraction_queue = extraction_queue
+        self._isolated_bindings = isolated_bindings
+        self._execution_optimization = execution_optimization
 
     async def extract_document(
         self,
@@ -69,6 +82,33 @@ class ExtractionWorkflowService:
     ) -> ExtractionRunRecord:
         """Start one new extraction run for an existing document."""
 
+        optimizer = self._execution_optimization
+        if optimizer is None or not optimizer.enabled:
+            return await self._extract_document(
+                document_id,
+                tenant_id,
+                trace_id,
+                idempotency_key,
+                actor_id,
+            )
+        async with optimizer.scope(tenant_id, f"request_{uuid4().hex}"):
+            return await self._extract_document(
+                document_id,
+                tenant_id,
+                trace_id,
+                idempotency_key,
+                actor_id,
+            )
+
+    async def _extract_document(
+        self,
+        document_id: str,
+        tenant_id: str,
+        trace_id: str | None,
+        idempotency_key: str | None,
+        actor_id: str | None,
+    ) -> ExtractionRunRecord:
+
         normalized_tenant_id = tenant_id.strip()
         if not normalized_tenant_id or normalized_tenant_id != tenant_id:
             raise BadRequestError("tenant_id must be non-empty and normalized")
@@ -78,19 +118,33 @@ class ExtractionWorkflowService:
         )
         if document is None:
             raise ResourceNotFoundError("Document was not found")
+        binding = (
+            await self._isolated_bindings.snapshot(normalized_tenant_id)
+            if (self._isolated_bindings is not None)
+            else None
+        )
         identity = WorkflowIdentity(
             thread_id=f"thread_{uuid4().hex}",
             run_id=f"run_{uuid4().hex}",
             document_id=document.document_id,
         )
+        if binding is not None and self._isolated_bindings is not None:
+            await self._isolated_bindings.store(
+                normalized_tenant_id,
+                document_id,
+                identity.run_id,
+                document.checksum,
+                binding,
+            )
         if self._extraction_queue is not None:
             key_hash = (
                 sha256(
                     f"{normalized_tenant_id}\0extract\0{normalize_idempotency_key(idempotency_key)}".encode()
                 ).hexdigest()
-                if idempotency_key is not None else None
+                if idempotency_key is not None
+                else None
             )
-            request_hash = sha256(document_id.encode()).hexdigest()
+            request_hash = IsolatedExtractionBindingService.fingerprint(document_id, binding)
             return await self._extraction_queue.enqueue_start(
                 identity,
                 normalized_tenant_id,
@@ -100,7 +154,8 @@ class ExtractionWorkflowService:
                 actor_id=actor_id,
             )
         workflow = self._require_workflow()
-        await workflow.start(identity, document, normalized_tenant_id, trace_id=trace_id)
+        with isolated_binding_scope(binding):
+            await workflow.start(identity, document, normalized_tenant_id, trace_id=trace_id)
         run = await self._query_repository.get_run(identity.run_id, normalized_tenant_id)
         if run is None:
             raise WorkflowPersistenceError("Extraction run was not persisted")
@@ -108,6 +163,79 @@ class ExtractionWorkflowService:
 
     async def list_recent_runs(self, tenant_id: str, actor_id: str) -> list[ExtractionRunRecord]:
         return await self._query_repository.list_recent_runs(tenant_id, actor_id, 30)
+
+    async def start_catalog_validation(
+        self,
+        identity: WorkflowIdentity,
+        tenant_id: str,
+        binding: dict[str, JsonValue],
+        *,
+        actor_id: str,
+        trace_id: str | None,
+    ) -> ExtractionRunRecord:
+        """仅供目录验收服务调用，固定身份及快照，不切换租户活动配置。"""
+        if self._isolated_bindings is None or self._extraction_queue is None:
+            raise ServiceUnavailableError("Catalog validation queue is not configured")
+        document = await self._document_repository.get_document(identity.document_id, tenant_id)
+        if document is None:
+            raise ResourceNotFoundError("Document was not found")
+        await self._isolated_bindings.verify_catalog_snapshot(tenant_id, binding)
+        existing = await self._query_repository.get_run(identity.run_id, tenant_id)
+        if existing is not None:
+            await self._isolated_bindings.load(
+                tenant_id,
+                document.document_id,
+                identity.run_id,
+                document.checksum,
+            )
+            return existing
+        await self._isolated_bindings.store(
+            tenant_id,
+            identity.document_id,
+            identity.run_id,
+            document.checksum,
+            binding,
+        )
+        fingerprint = IsolatedExtractionBindingService.fingerprint(identity.document_id, binding)
+        try:
+            return await self._extraction_queue.enqueue_start(
+                identity,
+                tenant_id,
+                idempotency_hash=sha256(
+                    f"{tenant_id}:catalog-validation:{identity.run_id}".encode()
+                ).hexdigest(),
+                request_hash=fingerprint,
+                actor_id=actor_id,
+                trace_id=trace_id,
+            )
+        except IdempotencyConflictError:
+            existing = await self._query_repository.get_run(identity.run_id, tenant_id)
+            if existing is None:
+                raise
+            return existing
+
+    async def start_memory_validation(
+        self,
+        identity: WorkflowIdentity,
+        tenant_id: str,
+        binding: dict[str, JsonValue],
+        *,
+        actor_id: str,
+        trace_id: str | None,
+    ) -> ExtractionRunRecord:
+        """复用同一队列和身份持久化，仅接受案例验收可信快照。"""
+        if (
+            binding.get("memory_validation_version") != "memory-validation-v1"
+            or binding.get("validation_kind") != "memory"
+        ):
+            raise ResourceConflictError("Memory validation snapshot invalid")
+        return await self.start_catalog_validation(
+            identity,
+            tenant_id,
+            binding,
+            actor_id=actor_id,
+            trace_id=trace_id,
+        )
 
     async def get_run(self, run_id: str, tenant_id: str) -> ExtractionRunRecord:
         run = await self._query_repository.get_run(run_id, tenant_id)
@@ -163,9 +291,7 @@ class ExtractionWorkflowService:
         normalized_key = normalize_idempotency_key(idempotency_key)
         run = await self.get_run(run_id, tenant_id)
         if self._extraction_queue is not None:
-            idempotency_hash = sha256(
-                f"{tenant_id}\0review\0{normalized_key}".encode()
-            ).hexdigest()
+            idempotency_hash = sha256(f"{tenant_id}\0review\0{normalized_key}".encode()).hexdigest()
             request_hash = self._correction_fingerprint(correction)
             if await self._extraction_queue.has_resume(
                 run_id,
@@ -174,14 +300,20 @@ class ExtractionWorkflowService:
                 request_hash=request_hash,
             ):
                 return run
-            checkpoint_id = await self._require_workflow().get_pending_checkpoint_id(
-                run.identity
-            )
-            if (
-                review_id is None
-                or expected_review_revision is None
-                or review_lease_token is None
-            ):
+            if self._isolated_bindings is not None:
+                document = await self._document_repository.get_document(
+                    run.identity.document_id, tenant_id
+                )
+                if document is None:
+                    raise ResourceNotFoundError("Document was not found")
+                await self._isolated_bindings.verify_review_source(
+                    tenant_id,
+                    document.document_id,
+                    run_id,
+                    document.checksum,
+                )
+            checkpoint_id = await self._require_workflow().get_pending_checkpoint_id(run.identity)
+            if review_id is None or expected_review_revision is None or review_lease_token is None:
                 raise ResourceConflictError("Claimed review lease is required")
             return await self._extraction_queue.enqueue_resume(
                 run.identity,

@@ -53,7 +53,7 @@ class MilvusFieldSemanticIndexStore(FieldSemanticIndexStore):
         collection_resolver: CollectionResolver | None = None,
         collection_prefix: str = "invoice_field_semantics",
         alias: str = "invoice_field_semantics_current",
-        dense_dimension: int = 1536,
+        dense_dimension: int = 1024,
         hnsw_m: int = 64,
         hnsw_ef_construction: int = 100,
         search_ef: int = 128,
@@ -362,6 +362,15 @@ class MilvusFieldSemanticIndexStore(FieldSemanticIndexStore):
         if callable(close):
             await asyncio.to_thread(close)
         self._client = None
+
+    async def clear_alias(self, tenant_id: str) -> None:
+        client = self._client_required()
+        await self._call(
+            "drop_field_semantic_alias",
+            lambda: client.drop_alias(
+                alias=self._tenant_alias(tenant_id), timeout=self._operation_timeout,
+            ),
+        )
 
     async def _ensure_collection(self, collection: str) -> None:
         if not await self._collection_exists(collection):

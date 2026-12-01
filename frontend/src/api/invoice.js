@@ -21,6 +21,10 @@ export const invoiceApi = {
     { body: { expected_revision: expectedRevision } },
   ),
   batch: (batchId) => get(`/api/v1/invoice-batches/${encodeURIComponent(batchId)}`),
+  prepareManualBoundaries: (batchId, expectedRevision) => write(
+    `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/manual-boundaries`,
+    { body: { expected_revision: expectedRevision }, timeoutMs: EXTRACTION_REQUEST_TIMEOUT_MS },
+  ),
   recentBatches: () => get('/api/v1/invoice-batches'),
   confirmBatchFile: (batchId, fileId, expectedRevision, groups) => write(
     `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/files/${encodeURIComponent(fileId)}/confirm`,
@@ -32,6 +36,9 @@ export const invoiceApi = {
   ),
   batchPage: (batchId, fileId, page) => getBlob(
     `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/files/${encodeURIComponent(fileId)}/pages/${page}`,
+  ),
+  batchItemPage: (batchId, itemId, page) => getBlob(
+    `/api/v1/invoice-batches/${encodeURIComponent(batchId)}/items/${encodeURIComponent(itemId)}/pages/${page}`,
   ),
   documentPreview: (documentId, signal) => getBlob(
     `/api/v1/documents/${encodeURIComponent(documentId)}/preview`,
@@ -50,6 +57,20 @@ export const invoiceApi = {
   recentRuns: () => get('/api/v1/runs'),
   result: (runId) => get(`/api/v1/runs/${encodeURIComponent(runId)}/result`),
   review: (identifier) => get(`/api/v1/reviews/${encodeURIComponent(identifier)}`),
+  reviewRevision: (runId) => get(`/api/v1/memory/review-revisions/${encodeURIComponent(runId)}`),
+  previewReviewRevision: (runId, fields) => write(
+    `/api/v1/memory/review-revisions/${encodeURIComponent(runId)}/preview`, { body: { fields } },
+  ),
+  beginReviewRevision: (runId, body, idempotencyKey) => write(
+    `/api/v1/memory/review-revisions/${encodeURIComponent(runId)}`, { body, idempotencyKey },
+  ),
+  submitReviewRevision: (runId, taskId, body) => write(
+    `/api/v1/memory/review-revisions/${encodeURIComponent(runId)}/${encodeURIComponent(taskId)}/submit`,
+    { body },
+  ),
+  recoverReviewRevision: (runId, taskId) => write(
+    `/api/v1/memory/review-revisions/${encodeURIComponent(runId)}/${encodeURIComponent(taskId)}/recover`,
+  ),
   claimReview: (identifier, expectedRevision, leaseSeconds) => write(
     `/api/v1/reviews/${encodeURIComponent(identifier)}/claim`,
     { body: { expected_revision: expectedRevision, ...(leaseSeconds ? { lease_seconds: leaseSeconds } : {}) } },

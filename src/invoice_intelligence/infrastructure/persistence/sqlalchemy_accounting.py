@@ -80,6 +80,7 @@ class SQLAlchemyAccountingRepository:
                 updated_at=now,
             )
             session.add(row)
+            session.flush()
             session.add(
                 AccountingAuditRow(
                     audit_id=uuid4().hex,

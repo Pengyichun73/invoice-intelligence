@@ -1,0 +1,353 @@
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) > .page-header {
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 20px;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .page-header h1 {
+  font-size: 1.75rem;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .surface {
+  padding: 16px;
+  border-radius: 8px;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) > .surface + .surface {
+  margin-top: 16px;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .resource-state {
+  gap: 16px;
+  min-height: 172px;
+  padding: 40px 24px;
+  align-items: stretch;
+  border-radius: 8px;
+  text-align: left;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .resource-state > svg {
+  align-self: center;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .resource-state > button {
+  align-self: flex-start;
+}
+
+:root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) > .toolbar,
+:root[data-theme] [data-workspace-page='audits'] .audit-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 8px;
+}
+
+:root[data-theme] :is([data-workspace-page='admissions'], [data-workspace-page='examples']) .governance-split {
+  grid-template-columns: minmax(0, 420fr) minmax(0, 708fr);
+  gap: 16px;
+  align-items: start;
+}
+
+:root[data-theme] :is([data-workspace-page='admissions'], [data-workspace-page='examples']) .list-surface {
+  padding: 16px;
+}
+
+:root[data-theme] :is([data-workspace-page='admissions'], [data-workspace-page='examples']) .detail-surface {
+  min-width: 0;
+  padding: 16px;
+}
+
+:root[data-theme] [data-workspace-page='examples'] .example-groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+}
+
+:root[data-theme] [data-workspace-page='examples'] .example-groups > section {
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 2px solid var(--line);
+}
+
+:root[data-theme] [data-workspace-page='examples'] .negative-zone {
+  border-top-color: var(--red);
+}
+
+:root[data-theme] [data-workspace-page='examples'] [aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--selected-bg);
+}
+
+:root[data-theme] [data-workspace-page='semantics'] .semantics-grid {
+  grid-template-columns: minmax(0, 340fr) minmax(0, 788fr);
+  gap: 16px;
+}
+
+:root[data-theme] [data-workspace-page='semantics'] .release-summary {
+  padding: 16px;
+  margin-block: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:root[data-theme] [data-workspace-page='semantics'] .release-summary dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+:root[data-theme] [data-workspace-page='semantics'] .release-summary dl > div {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='semantics'] .release-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-layout, [data-workspace-page='gold'] .gold-workspace) {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+:root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-document-section, [data-workspace-page='alias-annotations'] .alias-form-section, [data-workspace-page='gold'] .gold-preview, [data-workspace-page='gold'] .gold-fields) {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-suggestions, [data-workspace-page='alias-annotations'] .alias-label-list) {
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+:root[data-theme] [data-workspace-page='alias-list'] .alias-group {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:root[data-theme] [data-workspace-page='alias-list'] .alias-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+
+:root[data-theme] [data-workspace-page='conflicts'] .conflict-evidence {
+  gap: 16px;
+  padding-block: 16px;
+}
+
+:root[data-theme] [data-workspace-page='conflicts'] .conflict-evidence > div {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='indexes'] .index-facts {
+  gap: 16px;
+  background: transparent;
+}
+
+:root[data-theme] [data-workspace-page='indexes'] .index-facts > div {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='evaluations'] .evaluation-summary,
+:root[data-theme] [data-workspace-page='model-effectiveness'] .model-summary {
+  gap: 16px;
+  background: transparent;
+  margin-block: 20px;
+}
+
+:root[data-theme] :is([data-workspace-page='evaluations'] .evaluation-summary, [data-workspace-page='model-effectiveness'] .model-summary) > div {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='effectiveness'] .effect-stage {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='effectiveness'] :is(.effect-stage small, .effect-metrics span) {
+  color: var(--muted);
+}
+
+:root[data-theme] [data-workspace-page='operations'] .record-list > article {
+  padding: 16px;
+}
+
+:root[data-theme] [data-workspace-page='operations'] .detail-surface {
+  margin-top: 16px;
+  padding: 16px;
+  background: var(--surface-soft);
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-layout {
+  grid-template-columns: minmax(0, 300fr) minmax(0, 828fr);
+  gap: 16px;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] :is(.frozen-groups, .frozen-records, .frozen-detail) {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-detail {
+  grid-column: 1 / -1;
+  min-height: 280px;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-content {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] :is(.frozen-records, .frozen-groups) {
+  max-height: 380px;
+  overflow-y: auto;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-groups .frozen-group {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-groups strong {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] :is(.frozen-record, .frozen-field) {
+  text-align: left;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-record {
+  display: grid;
+  align-items: start;
+  justify-content: stretch;
+  justify-items: stretch;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] .frozen-read-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+:root[data-theme] [data-workspace-page='frozen-gold'] :is(.frozen-groups > button.active, .frozen-record.active, .frozen-field.active) {
+  background: var(--selected-bg);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+:root[data-theme] [data-workspace-page='audits'] .audit-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+:root[data-theme] [data-workspace-page='audits'] .audit-filters label {
+  width: auto;
+  min-width: 0;
+}
+
+:root[data-theme] [data-workspace-page='audits'] .audit-filters :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+
+:root[data-theme] [data-workspace-page='dashboard'] .task-hero {
+  margin-bottom: 20px;
+  padding: 24px;
+}
+
+:root[data-theme] [data-workspace-page='dashboard'] .dashboard-workspace {
+  grid-template-columns: minmax(0, 730fr) minmax(0, 398fr);
+  gap: 16px;
+}
+
+:root[data-theme] [data-workspace-page='dashboard'] .task-launcher {
+  margin-top: 24px;
+}
+
+:root[data-theme] [data-workspace-page='dashboard'] .task-metric {
+  padding: 16px;
+  border-radius: 8px;
+}
+
+@media (min-width: 1101px) {
+  :root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-document-section, [data-workspace-page='gold'] .gold-preview) {
+    position: sticky;
+    top: calc(var(--shell-clearance, 64px) + 16px);
+  }
+}
+
+@media (max-width: 1100px) {
+  :root[data-theme] :is([data-workspace-page='admissions'], [data-workspace-page='examples']) .governance-split,
+  :root[data-theme] [data-workspace-page='semantics'] .semantics-grid,
+  :root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-layout, [data-workspace-page='gold'] .gold-workspace),
+  :root[data-theme] [data-workspace-page='dashboard'] .dashboard-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-theme] [data-workspace-page='frozen-gold'] .frozen-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  :root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) .page-header h1 {
+    font-size: 1.5rem;
+  }
+  :root[data-theme] [data-workspace-page='semantics'] .release-summary dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-theme] [data-workspace-page='audits'] .audit-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-theme] [data-workspace-page='alias-list'] .alias-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  :root[data-theme] [data-workspace-page='dashboard'] .task-hero {
+    padding: 16px;
+  }
+  :root[data-theme] [data-workspace-page='frozen-gold'] .frozen-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

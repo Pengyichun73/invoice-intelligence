@@ -2,15 +2,20 @@
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from hmac import compare_digest
-from typing import Callable, Generic, TypeVar
+from typing import Literal, TypeVar
+
+from pydantic import BaseModel
 
 from invoice_intelligence.application.errors import (
     RemoteInferenceError,
+    RemoteInferenceRequestError,
+    ResourceConflictError,
+    StorageError,
     WorkflowPersistenceError,
 )
 from invoice_intelligence.application.ports.admission import (
@@ -39,11 +44,15 @@ from invoice_intelligence.application.ports.memory import (
     MemoryRecoveryRepository,
     MemoryRecoveryStatus,
     MemoryRecoveryWorkLease,
+    ReviewFactSourceGuard,
     StoredCorrectionEvent,
 )
 from invoice_intelligence.application.ports.workflow import (
     ExtractionStateCodec,
     ExtractionValidator,
+)
+from invoice_intelligence.application.services.admission_alias_learning import (
+    AdmissionAliasLearningService,
 )
 from invoice_intelligence.application.services.example_index_projection import (
     ExampleIndexProjectionService,
@@ -54,6 +63,7 @@ from invoice_intelligence.application.services.memory_quality_validation import 
     MemoryQualityValidationContext,
     OwnershipValidationFacts,
 )
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.application.services.reviewed_example_generation import (
     ReviewedExampleGenerationService,
 )
@@ -125,10 +135,7 @@ class MemoryAdmissionPolicyConfig:
         missing = set(FieldRiskLevel).difference(self.minimum_quality_scores)
         if missing:
             raise ValueError("Every field risk level requires a quality threshold")
-        if any(
-            not 0.0 <= score <= 1.0
-            for score in self.minimum_quality_scores.values()
-        ):
+        if any(not 0.0 <= score <= 1.0 for score in self.minimum_quality_scores.values()):
             raise ValueError("Admission quality thresholds must be between zero and one")
         if not 0.0 <= self.minimum_reviewer_reliability_score <= 1.0:
             raise ValueError("Reviewer reliability threshold must be between zero and one")
@@ -151,9 +158,7 @@ class DeterministicMemoryAdmissionPolicy:
         context: MemoryAdmissionPolicyContext,
     ) -> MemoryAdmissionPolicyOutcome:
         assessments = tuple(
-            item
-            for item in context.assessments
-            if item.policy_version == self._config.version
+            item for item in context.assessments if item.policy_version == self._config.version
         )
         deterministic = self._latest(assessments, MemoryAssessmentSource.DETERMINISTIC)
         advisory = self._latest(assessments, MemoryAssessmentSource.MODEL_ADVISORY)
@@ -175,8 +180,7 @@ class DeterministicMemoryAdmissionPolicy:
         if deterministic_failures:
             status = (
                 MemoryAdmissionStatus.REJECTED
-                if deterministic.recommendation
-                is MemoryAdmissionRecommendation.RECOMMEND_REJECTION
+                if deterministic.recommendation is MemoryAdmissionRecommendation.RECOMMEND_REJECTION
                 else MemoryAdmissionStatus.QUARANTINED
             )
             return MemoryAdmissionPolicyOutcome(
@@ -208,14 +212,14 @@ class DeterministicMemoryAdmissionPolicy:
             )
 
         if advisory is None:
-            return self._stay(context, "model_advisory_missing")
+            return replace(
+                self._stay(context, "model_advisory_missing"), requires_human_decision=True
+            )
         if advisory.recommendation is not MemoryAdmissionRecommendation.RECOMMEND_APPROVAL:
             return MemoryAdmissionPolicyOutcome(
                 target_status=MemoryAdmissionStatus.QUARANTINED,
                 reason_codes=tuple(
-                    dict.fromkeys(
-                        ("model_advisory_requires_review", *advisory.reason_codes)
-                    )
+                    dict.fromkeys(("model_advisory_requires_review", *advisory.reason_codes))
                 ),
                 supporting_assessment_ids=(
                     deterministic.assessment_id,
@@ -239,10 +243,7 @@ class DeterministicMemoryAdmissionPolicy:
             )
 
         minimum_score = self._config.minimum_quality_scores[risk]
-        if (
-            deterministic.quality_score < minimum_score
-            or advisory.quality_score < minimum_score
-        ):
+        if deterministic.quality_score < minimum_score or advisory.quality_score < minimum_score:
             return MemoryAdmissionPolicyOutcome(
                 target_status=MemoryAdmissionStatus.QUARANTINED,
                 reason_codes=("quality_score_below_configured_threshold",),
@@ -258,8 +259,7 @@ class DeterministicMemoryAdmissionPolicy:
         if (
             reviewer is not None
             and reviewer.minimum_sample_met
-            and reviewer.reliability_score
-            < self._config.minimum_reviewer_reliability_score
+            and reviewer.reliability_score < self._config.minimum_reviewer_reliability_score
         ):
             return MemoryAdmissionPolicyOutcome(
                 target_status=MemoryAdmissionStatus.QUARANTINED,
@@ -299,17 +299,13 @@ class DeterministicMemoryAdmissionPolicy:
         return MemoryAdmissionPolicyOutcome(
             target_status=context.admission.status,
             reason_codes=(reason_code,),
-            supporting_assessment_ids=tuple(
-                item.assessment_id for item in context.assessments
-            ),
+            supporting_assessment_ids=tuple(item.assessment_id for item in context.assessments),
             supporting_conflict_ids=tuple(
                 item.conflict_id
                 for item in context.conflicts
                 if item.status is MemoryConflictStatus.OPEN
             ),
-            requires_human_decision=(
-                context.admission.status is MemoryAdmissionStatus.QUARANTINED
-            ),
+            requires_human_decision=(context.admission.status is MemoryAdmissionStatus.QUARANTINED),
         )
 
 
@@ -321,6 +317,10 @@ class MemoryAdmissionCaseResult:
     advisory_assessment_id: str | None
     projection_reconciled: bool
     advisory_error_code: str | None = None
+    processing_disposition: Literal[
+        "completed", "awaiting_human_governance", "temporary_dependency_failure"
+    ] = "completed"
+    processing_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +348,7 @@ class MemoryAdmissionResult:
     cases: tuple[MemoryAdmissionCaseResult, ...]
 
 
-class MemoryAdmissionService(Generic[InvoiceT]):
+class MemoryAdmissionService[InvoiceT]:
     """Separate durable review recording from retryable memory admission processing."""
 
     def __init__(
@@ -377,7 +377,9 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         mandatory_business_rules: tuple[str, ...],
         field_business_rules: Mapping[str, tuple[str, ...]],
         projection_service: ExampleIndexProjectionService | None,
+        model_call_recorder: ModelCallRecorder | None = None,
         clock: Callable[[], datetime] | None = None,
+        admission_alias_learning: AdmissionAliasLearningService[InvoiceT] | None = None,
     ) -> None:
         for name, value in (
             ("policy_version", policy_version),
@@ -414,6 +416,8 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                 raise ValueError("Memory admission field business rule paths must be normalized")
             self._field_business_rules[field_path] = self._normalize_rules(rules)
         self._projection_service = projection_service
+        self._model_calls = model_call_recorder
+        self._admission_alias_learning = admission_alias_learning
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def record_review_facts(
@@ -426,6 +430,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         reviewed_result: ExtractionResult[InvoiceT],
         review: HumanCorrection,
         correction_events: tuple[CorrectionEvent, ...],
+        source_guard: ReviewFactSourceGuard | None = None,
     ) -> MemoryReviewFactResult:
         """Persist explicit review facts and a replay-safe recovery row atomically."""
 
@@ -437,7 +442,41 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             reviewed_result=reviewed_result,
             review=review,
             correction_events=correction_events,
+            **({"source_guard": source_guard} if source_guard is not None else {}),
         )
+        if self._model_calls is not None:
+            for item in review.fields:
+                fact_id = sha256(f"{recovery.recovery_id}\0{item.field_path}".encode()).hexdigest()
+                await self._model_calls.link_human_decision(
+                    tenant_id,
+                    operation="vision_field_proposal",
+                    proposal_id=f"{identity.run_id}:{item.field_path}",
+                    run_id=identity.run_id,
+                    fact_type="invoice_field_review",
+                    fact_id=fact_id,
+                    outcome=item.action.value,
+                    revision=None,
+                )
+        if self._model_calls is not None and review.field_bindings:
+            original = {item.evidence_id: item for item in original_result.field_binding_evidence}
+            reviewed = {item.evidence_id: item for item in reviewed_result.field_binding_evidence}
+            for item in review.field_bindings:
+                source = original.get(item.evidence_id)
+                final = reviewed.get(item.evidence_id)
+                proposal = source.binding_decision if source is not None else None
+                decision = final.binding_decision if final is not None else None
+                if proposal is None or decision is None:
+                    continue
+                await self._model_calls.link_human_decision(
+                    tenant_id,
+                    operation="field_label_suggestion",
+                    proposal_id=proposal.decision_id,
+                    run_id=identity.run_id,
+                    fact_type="field_binding_review",
+                    fact_id=decision.decision_id,
+                    outcome=item.action,
+                    revision=None,
+                )
         return MemoryReviewFactResult(
             correction_events=recovery.correction_events,
             recovery_id=recovery.recovery_id,
@@ -456,6 +495,13 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         """Materialize pending examples under a PostgreSQL lease, never assess them."""
 
         now = self._clock()
+        current = await self._recoveries.get_memory_recovery(tenant_id, recovery_id)
+        if current is not None:
+            result = await self._business_queries.get_result(current.identity.run_id, tenant_id)
+            if result is not None and result.document_id == current.identity.document_id:
+                await self._recoveries.wake_result_waiters(
+                    tenant_id, current.identity.run_id, now=now
+                )
         lease = await self._recoveries.claim_memory_recovery(
             tenant_id,
             recovery_id,
@@ -572,9 +618,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         for example_id in normalized_ids:
             admission = await self._admissions.get(normalized_tenant, example_id)
             if admission is None:
-                raise WorkflowPersistenceError(
-                    "Reviewed example candidate has no admission task"
-                )
+                raise WorkflowPersistenceError("Reviewed example candidate has no admission task")
             records.append(admission)
         return tuple(records)
 
@@ -605,24 +649,19 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         ownership = await self._ownership(identity, tenant_id, document)
         validation = self._extraction_validator.validate(reviewed_result)
         field_validation_signals = tuple(
-            signal
-            for decision in validation.field_decisions
-            for signal in decision.signals
+            signal for decision in validation.field_decisions for signal in decision.signals
         )
-        evidence_by_path = {
-            item.field_path: item for item in original_result.field_evidence
-        }
+        evidence_by_path = {item.field_path: item for item in original_result.field_evidence}
         prepared_images: tuple[VisionImage, ...] | None = None
         image_error_code: str | None = None
+        image_retryable = False
         case_results: list[MemoryAdmissionCaseResult] = []
 
         for example in candidates:
             current = await self._require_admission(example)
             if current.status in _TERMINAL_AUTOMATION_STATUSES:
                 reconciled = await self._reconcile_projection(example, current)
-                case_results.append(
-                    self._case_result(example, current, (), reconciled, None)
-                )
+                case_results.append(self._case_result(example, current, (), reconciled, None))
                 continue
             if current.status is MemoryAdmissionStatus.APPROVED:
                 reconciled = await self._reconcile_projection(example, current)
@@ -643,13 +682,28 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                 example.tenant_id,
                 example.fingerprint,
             )
+            quality_example, source_result, current_result = await self._revision_quality_inputs(
+                example,
+                document,
+                original_result,
+                reviewed_result,
+            )
+            quality_signals = field_validation_signals
+            if current_result is not reviewed_result:
+                quality_signals = tuple(
+                    signal
+                    for decision in self._extraction_validator.validate(
+                        current_result
+                    ).field_decisions
+                    for signal in decision.signals
+                )
             deterministic = self._quality_validator.validate(
                 MemoryQualityValidationContext(
-                    reviewed_example=example,
+                    reviewed_example=quality_example,
                     ownership=ownership,
-                    page_quality=original_result.page_quality,
-                    ocr_observations=original_result.ocr_observations,
-                    field_validation_signals=field_validation_signals,
+                    page_quality=source_result.page_quality,
+                    ocr_observations=source_result.ocr_observations,
+                    field_validation_signals=quality_signals,
                     conflicts=conflicts,
                     support_diversity=support,
                     historical_distribution=None,
@@ -659,24 +713,50 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                 deterministic.assessment
             )
 
+            if (
+                "review_revision_requires_human_admission"
+                in example.evidence_reference.validation_signals
+            ):
+                case_results.append(
+                    replace(
+                        self._case_result(
+                            example, current, (deterministic_assessment,), False, None
+                        ),
+                        processing_disposition="awaiting_human_governance",
+                        processing_reason="review_revision_requires_human_admission",
+                    )
+                )
+                continue
+
             existing_assessments = await self._admissions.list_assessments(
                 example.tenant_id,
                 example.example_id,
             )
-            advisory_assessment = self._existing_advisory(existing_assessments)
+            field_evidence = evidence_by_path.get(example.field_path)
+            advisory_applicable = (
+                self._assessment_provider is not None
+                and field_evidence is not None
+                and field_evidence.source is EvidenceSource.VISUAL
+            )
+            advisory_assessment = (
+                self._existing_advisory(existing_assessments) if advisory_applicable else None
+            )
             advisory_error_code: str | None = None
+            advisory_retryable = False
             if (
                 not deterministic.blocking_failure_codes
-                and self._assessment_provider is not None
+                and advisory_applicable
                 and advisory_assessment is None
             ):
-                field_evidence = evidence_by_path.get(example.field_path)
                 if field_evidence is not None and field_evidence.source is EvidenceSource.VISUAL:
                     if prepared_images is None and image_error_code is None:
                         try:
                             prepared_images = await self._load_images(document)
                         except Exception as exc:
                             image_error_code = type(exc).__name__
+                            image_retryable = isinstance(
+                                exc, (StorageError, WorkflowPersistenceError)
+                            )
                             _LOGGER.warning(
                                 "memory_admission_image_unavailable",
                                 extra={
@@ -696,11 +776,10 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                                 )
                             )
                             self._validate_advisory(example, advisory)
-                            advisory_assessment = await self._admissions.save_assessment(
-                                advisory
-                            )
+                            advisory_assessment = await self._admissions.save_assessment(advisory)
                         except RemoteInferenceError as exc:
                             advisory_error_code = type(exc).__name__
+                            advisory_retryable = not isinstance(exc, RemoteInferenceRequestError)
                             _LOGGER.warning(
                                 "memory_admission_model_unavailable",
                                 extra={
@@ -711,6 +790,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                             )
                     else:
                         advisory_error_code = image_error_code
+                        advisory_retryable = image_retryable
 
             assessments = tuple(
                 {
@@ -751,6 +831,26 @@ class MemoryAdmissionService(Generic[InvoiceT]):
                     ),
                     projection_reconciled=reconciled,
                     advisory_error_code=advisory_error_code,
+                    processing_disposition=(
+                        "temporary_dependency_failure"
+                        if current.status is MemoryAdmissionStatus.PENDING and advisory_retryable
+                        else "awaiting_human_governance"
+                        if current.status is MemoryAdmissionStatus.PENDING
+                        else "completed"
+                    ),
+                    processing_reason=(
+                        "model_advisory_unavailable"
+                        if advisory_retryable
+                        else "model_evidence_invalid"
+                        if advisory_error_code
+                        else "model_provider_disabled"
+                        if self._assessment_provider is None
+                        else "model_evidence_not_applicable"
+                        if advisory_assessment is None
+                        else "policy_requires_human_decision"
+                    )
+                    if current.status is MemoryAdmissionStatus.PENDING
+                    else None,
                 )
             )
 
@@ -796,13 +896,9 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         outcome = MemoryAdmissionPolicyOutcome(
             target_status=MemoryAdmissionStatus.QUARANTINED,
             reason_codes=("worker_processing_quarantined", normalized_reason),
-            supporting_assessment_ids=tuple(
-                item.assessment_id for item in assessments
-            ),
+            supporting_assessment_ids=tuple(item.assessment_id for item in assessments),
             supporting_conflict_ids=tuple(
-                item.conflict_id
-                for item in conflicts
-                if item.status is MemoryConflictStatus.OPEN
+                item.conflict_id for item in conflicts if item.status is MemoryConflictStatus.OPEN
             ),
             requires_human_decision=True,
         )
@@ -827,9 +923,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             document_tenant_id=tenant_id if persisted_document is not None else None,
             run_id=identity.run_id,
             run_tenant_id=tenant_id if run is not None else None,
-            run_document_id=(
-                run.identity.document_id if run is not None else None
-            ),
+            run_document_id=(run.identity.document_id if run is not None else None),
         )
 
     async def _require_admission(
@@ -841,6 +935,101 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             raise WorkflowPersistenceError("Reviewed example has no admission record")
         return admission
 
+    async def _revision_quality_inputs(
+        self,
+        example: ReviewedExample,
+        document: DocumentReference,
+        original_result: ExtractionResult[InvoiceT],
+        reviewed_result: ExtractionResult[InvoiceT],
+    ) -> tuple[ReviewedExample, ExtractionResult[InvoiceT], ExtractionResult[InvoiceT]]:
+        marker = "review_revision_requires_human_admission"
+        if marker not in example.evidence_reference.validation_signals:
+            return example, original_result, reviewed_result
+        recoveries = await self._recoveries.list_run_review_recoveries(
+            example.tenant_id,
+            example.run_id,
+            example.document_id,
+        )
+        matches = [
+            r
+            for r in recoveries
+            if r.status is MemoryRecoveryStatus.COMPLETED
+            and example.example_id in r.example_ids
+            and r.review.review_revision_id is not None
+        ]
+        if len(matches) != 1:
+            raise ResourceConflictError("Review revision quality source scope changed")
+        recovery = matches[0]
+        if (
+            recovery.document.document_id != document.document_id
+            or recovery.document.checksum != document.checksum
+            or recovery.tenant_id != example.tenant_id
+            or recovery.identity.run_id != example.run_id
+            or recovery.identity.document_id != example.document_id
+            or example.field_path not in {f.field_path for f in recovery.review.fields}
+        ):
+            raise ResourceConflictError("Review revision quality snapshot changed")
+        current = self._extraction_codec.load(recovery.reviewed_result_payload, self._output_schema)
+        values = (
+            current.invoice.model_dump(mode="json")
+            if isinstance(current.invoice, BaseModel)
+            else {}
+        )
+        if self._canonical(values.get(example.field_path)) != self._canonical(
+            example.reviewed_value
+        ):
+            raise ResourceConflictError("Review revision quality value changed")
+        original = original_result
+        evidence = None
+        for source in sorted(recoveries, key=lambda r: (r.created_at, r.recovery_id)):
+            if (
+                source.created_at > recovery.created_at
+                or source.tenant_id != example.tenant_id
+                or source.identity.run_id != example.run_id
+                or source.identity.document_id != example.document_id
+                or source.document.document_id != document.document_id
+                or source.document.checksum != document.checksum
+                or source.status is not MemoryRecoveryStatus.COMPLETED
+            ):
+                continue
+            saved = self._extraction_codec.load(source.original_result_payload, self._output_schema)
+            evidence = next(
+                (
+                    e
+                    for e in saved.field_evidence
+                    if e.field_path == example.field_path and e.source is EvidenceSource.VISUAL
+                ),
+                None,
+            )
+            if evidence is not None:
+                original = saved
+                break
+        if evidence is None:
+            return example, original, current
+        # 仅评估视图继承真实原图证据；不改写案例来源，也不证明人工新值已有唯一框绑定。
+        reference = replace(
+            example.evidence_reference,
+            evidence_source=evidence.source.value,
+            page_number=evidence.page_number,
+            image_reference=(
+                f"document:{example.document_id}#page={evidence.page_number}"
+                if evidence.page_number is not None
+                else None
+            ),
+            readability=evidence.readability.value,
+            candidate_values=evidence.candidate_values,
+            validation_signals=tuple(
+                dict.fromkeys(
+                    (
+                        *example.evidence_reference.validation_signals,
+                        *evidence.validation_signals,
+                        f"review_revision.original_visual:{source.recovery_id}",
+                    )
+                )
+            ),
+        )
+        return replace(example, evidence_reference=reference), original, current
+
     def _assessment_request(
         self,
         example: ReviewedExample,
@@ -849,15 +1038,12 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         deterministic: MemoryQualityAssessment,
     ) -> MemoryQualityAssessmentRequest:
         page_number = example.evidence_reference.page_number
-        selected = tuple(
-            image for image in images if image.page_number == page_number
-        )
+        selected = tuple(image for image in images if image.page_number == page_number)
         reference = example.evidence_reference.image_reference
         temporary_images = tuple(
             MemoryQualityAssessmentImage(
                 evidence_reference=(
-                    reference
-                    or f"document:{example.document_id}#page={image.page_number}"
+                    reference or f"document:{example.document_id}#page={image.page_number}"
                 ),
                 image=image,
             )
@@ -947,9 +1133,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             default=current.updated_at,
         )
         decision = MemoryAdmissionDecision(
-            decision_id=sha256(
-                f"memory-admission-decision\0{stable_hash}".encode("utf-8")
-            ).hexdigest(),
+            decision_id=sha256(f"memory-admission-decision\0{stable_hash}".encode()).hexdigest(),
             tenant_id=current.tenant_id,
             example_id=current.example_id,
             previous_status=current.status,
@@ -962,7 +1146,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             conflict_ids=outcome.supporting_conflict_ids,
             policy_version=self._policy_version,
             idempotency_key_hash=sha256(
-                f"memory-admission-transition\0{stable_hash}".encode("utf-8")
+                f"memory-admission-transition\0{stable_hash}".encode()
             ).hexdigest(),
             revision=current.revision + 1,
             decided_at=decided_at,
@@ -1019,6 +1203,8 @@ class MemoryAdmissionService(Generic[InvoiceT]):
         example: ReviewedExample,
         admission: MemoryAdmissionRecord,
     ) -> bool:
+        if getattr(self, "_admission_alias_learning", None) is not None:
+            await self._admission_alias_learning.reconcile(example, admission)
         if self._projection_service is None:
             return True
         try:
@@ -1069,9 +1255,7 @@ class MemoryAdmissionService(Generic[InvoiceT]):
             deterministic_assessment_id=(
                 deterministic.assessment_id if deterministic is not None else None
             ),
-            advisory_assessment_id=(
-                advisory.assessment_id if advisory is not None else None
-            ),
+            advisory_assessment_id=(advisory.assessment_id if advisory is not None else None),
             projection_reconciled=projection_reconciled,
             advisory_error_code=advisory_error_code,
         )

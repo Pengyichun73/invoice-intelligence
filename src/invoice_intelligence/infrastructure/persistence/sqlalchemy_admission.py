@@ -57,6 +57,7 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     PromptVersionRow,
     ReviewedExampleRow,
     ReviewerReliabilitySnapshotRow,
+    ReviewRevisionSourceRow,
 )
 
 
@@ -106,7 +107,7 @@ class _SQLAlchemyAdmissionStore:
 
     @staticmethod
     def _version_id(kind: str, tenant_id: str, version: str) -> str:
-        return sha256(f"{kind}\0{tenant_id}\0{version}".encode("utf-8")).hexdigest()
+        return sha256(f"{kind}\0{tenant_id}\0{version}".encode()).hexdigest()
 
     def _ensure_model_version(
         self,
@@ -186,6 +187,13 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
         example_id: str,
     ) -> MemoryAdmissionRecord | None:
         return await asyncio.to_thread(self._get_sync, tenant_id, example_id)
+
+    async def get_many(
+        self,
+        tenant_id: str,
+        example_ids: Sequence[str],
+    ) -> tuple[MemoryAdmissionRecord, ...]:
+        return await asyncio.to_thread(self._get_many_sync, tenant_id, tuple(example_ids))
 
     async def save_assessment(
         self,
@@ -424,6 +432,30 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to read memory admission") from exc
 
+    def _get_many_sync(
+        self,
+        tenant_id: str,
+        example_ids: tuple[str, ...],
+    ) -> tuple[MemoryAdmissionRecord, ...]:
+        self._require_text("tenant_id", tenant_id)
+        unique_ids = tuple(dict.fromkeys(example_ids))
+        for example_id in unique_ids:
+            self._require_text("example_id", example_id)
+        if not unique_ids:
+            return ()
+        try:
+            with self._sessions() as session:
+                rows = session.scalars(
+                    select(MemoryAdmissionRecordRow).where(
+                        MemoryAdmissionRecordRow.tenant_id == tenant_id,
+                        MemoryAdmissionRecordRow.example_id.in_(unique_ids),
+                    )
+                ).all()
+                mapped = {row.example_id: self._record_from_row(row) for row in rows}
+                return tuple(mapped[item] for item in unique_ids if item in mapped)
+        except (ValueError, SQLAlchemyError) as exc:
+            raise WorkflowPersistenceError("Unable to read memory admissions") from exc
+
     def _save_assessment_sync(
         self,
         assessment: MemoryQualityAssessment,
@@ -604,6 +636,22 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
                 row = session.scalar(statement)
                 if row is None:
                     raise WorkflowPersistenceError("Memory admission does not exist")
+                if decision.status in {
+                    MemoryAdmissionStatus.APPROVED,
+                    MemoryAdmissionStatus.PENDING,
+                }:
+                    withdrawn = session.scalar(
+                        select(ReviewRevisionSourceRow.task_id)
+                        .where(
+                            ReviewRevisionSourceRow.tenant_id == decision.tenant_id,
+                            ReviewRevisionSourceRow.example_id == decision.example_id,
+                        )
+                        .limit(1)
+                    )
+                    if withdrawn is not None:
+                        raise WorkflowPersistenceError(
+                            "Review source was withdrawn; use the corrected case"
+                        )
                 self._require_reviewed_example(
                     session,
                     decision.tenant_id,
@@ -623,9 +671,7 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
                         MemoryAdmissionStatus.PENDING: GovernanceAction.REQUEUE_ADMISSION,
                         MemoryAdmissionStatus.APPROVED: GovernanceAction.APPROVE_ADMISSION,
                         MemoryAdmissionStatus.REJECTED: GovernanceAction.REJECT_ADMISSION,
-                        MemoryAdmissionStatus.QUARANTINED: (
-                            GovernanceAction.QUARANTINE_ADMISSION
-                        ),
+                        MemoryAdmissionStatus.QUARANTINED: (GovernanceAction.QUARANTINE_ADMISSION),
                     }.get(decision.status)
                     if (
                         expected_action is None
@@ -683,16 +729,13 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
         if limit <= 0:
             raise ValueError("limit must be greater than zero")
         if self._dialect_name != "postgresql":
-            raise WorkflowPersistenceError(
-                "Memory admission Worker requires PostgreSQL"
-            )
+            raise WorkflowPersistenceError("Memory admission Worker requires PostgreSQL")
         try:
             with self._sessions.begin() as session:
                 rows = session.scalars(
                     select(MemoryAdmissionRecordRow)
                     .where(
-                        MemoryAdmissionRecordRow.status
-                        == MemoryAdmissionStatus.PENDING.value,
+                        MemoryAdmissionRecordRow.status == MemoryAdmissionStatus.PENDING.value,
                         MemoryAdmissionRecordRow.next_attempt_at.is_not(None),
                         MemoryAdmissionRecordRow.next_attempt_at <= now,
                         (
@@ -729,9 +772,7 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
         except WorkflowPersistenceError:
             raise
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to claim memory admission work"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to claim memory admission work") from exc
 
     def _complete_claim_sync(
         self,
@@ -758,21 +799,22 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
             values["last_error_at"] = error_at
         try:
             with self._sessions.begin() as session:
-                result = cast(CursorResult[Any], session.execute(
-                    update(MemoryAdmissionRecordRow)
-                    .where(
-                        MemoryAdmissionRecordRow.tenant_id == lease.tenant_id,
-                        MemoryAdmissionRecordRow.example_id == lease.example_id,
-                        MemoryAdmissionRecordRow.worker_id == lease.worker_id,
-                        MemoryAdmissionRecordRow.lease_token == lease.lease_token,
-                    )
-                    .values(**values)
-                ))
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(MemoryAdmissionRecordRow)
+                        .where(
+                            MemoryAdmissionRecordRow.tenant_id == lease.tenant_id,
+                            MemoryAdmissionRecordRow.example_id == lease.example_id,
+                            MemoryAdmissionRecordRow.worker_id == lease.worker_id,
+                            MemoryAdmissionRecordRow.lease_token == lease.lease_token,
+                        )
+                        .values(**values)
+                    ),
+                )
                 return result.rowcount == 1
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to complete memory admission work"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to complete memory admission work") from exc
 
     def _retry_claim_sync(
         self,
@@ -790,28 +832,29 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
             raise ValueError("next_attempt_at must be later than error_at")
         try:
             with self._sessions.begin() as session:
-                result = cast(CursorResult[Any], session.execute(
-                    update(MemoryAdmissionRecordRow)
-                    .where(
-                        MemoryAdmissionRecordRow.tenant_id == lease.tenant_id,
-                        MemoryAdmissionRecordRow.example_id == lease.example_id,
-                        MemoryAdmissionRecordRow.worker_id == lease.worker_id,
-                        MemoryAdmissionRecordRow.lease_token == lease.lease_token,
-                    )
-                    .values(
-                        worker_id=None,
-                        lease_token=None,
-                        lease_expires_at=None,
-                        next_attempt_at=next_attempt_at,
-                        last_error_code=error_code,
-                        last_error_at=error_at,
-                    )
-                ))
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(MemoryAdmissionRecordRow)
+                        .where(
+                            MemoryAdmissionRecordRow.tenant_id == lease.tenant_id,
+                            MemoryAdmissionRecordRow.example_id == lease.example_id,
+                            MemoryAdmissionRecordRow.worker_id == lease.worker_id,
+                            MemoryAdmissionRecordRow.lease_token == lease.lease_token,
+                        )
+                        .values(
+                            worker_id=None,
+                            lease_token=None,
+                            lease_expires_at=None,
+                            next_attempt_at=next_attempt_at,
+                            last_error_code=error_code,
+                            last_error_at=error_at,
+                        )
+                    ),
+                )
                 return result.rowcount == 1
         except SQLAlchemyError as exc:
-            raise WorkflowPersistenceError(
-                "Unable to retry memory admission work"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to retry memory admission work") from exc
 
     def _filter_approved_example_ids_sync(
         self,
@@ -828,14 +871,12 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
                         select(MemoryAdmissionRecordRow.example_id)
                         .join(
                             ReviewedExampleRow,
-                            ReviewedExampleRow.example_id
-                            == MemoryAdmissionRecordRow.example_id,
+                            ReviewedExampleRow.example_id == MemoryAdmissionRecordRow.example_id,
                         )
                         .where(
                             MemoryAdmissionRecordRow.tenant_id == tenant_id,
                             MemoryAdmissionRecordRow.example_id.in_(example_ids),
-                            MemoryAdmissionRecordRow.status
-                            == MemoryAdmissionStatus.APPROVED.value,
+                            MemoryAdmissionRecordRow.status == MemoryAdmissionStatus.APPROVED.value,
                             ReviewedExampleRow.tenant_id == tenant_id,
                             ReviewedExampleRow.is_reviewed.is_(True),
                             ReviewedExampleRow.is_valid.is_(True),
@@ -980,7 +1021,9 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
                     if cursor_row is None:
                         return ()
                     statement = statement.where(
-                        tuple_(MemoryAdmissionRecordRow.updated_at, MemoryAdmissionRecordRow.example_id)
+                        tuple_(
+                            MemoryAdmissionRecordRow.updated_at, MemoryAdmissionRecordRow.example_id
+                        )
                         < (cursor_row.updated_at, after_example_id)
                     )
                 rows = session.scalars(
@@ -1099,9 +1142,7 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
             "tenant_id": decision.tenant_id,
             "example_id": decision.example_id,
             "previous_status": (
-                decision.previous_status.value
-                if decision.previous_status is not None
-                else None
+                decision.previous_status.value if decision.previous_status is not None else None
             ),
             "status": decision.status.value,
             "authority": decision.authority.value,
@@ -1276,7 +1317,7 @@ class SQLAlchemyMemoryAdmissionRepository(_SQLAlchemyAdmissionStore):
 
     @staticmethod
     def _signal_id(assessment_id: str, ordinal: int) -> str:
-        return sha256(f"signal\0{assessment_id}\0{ordinal}".encode("utf-8")).hexdigest()
+        return sha256(f"signal\0{assessment_id}\0{ordinal}".encode()).hexdigest()
 
 
 class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
@@ -1436,9 +1477,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                     "fingerprint": conflict.fingerprint,
                     "reason_codes_json": list(conflict.reason_codes),
                     "evidence_references_json": list(conflict.evidence_references),
-                    "candidate_field_paths_json": list(
-                        conflict.candidate_field_paths
-                    ),
+                    "candidate_field_paths_json": list(conflict.candidate_field_paths),
                     "status": conflict.status.value,
                     "detected_at": conflict.detected_at,
                     "resolved_at": conflict.resolved_at,
@@ -1463,9 +1502,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                                 ordinal=ordinal,
                             )
                         )
-                    for ordinal, candidate_id in enumerate(
-                        conflict.field_alias_candidate_ids
-                    ):
+                    for ordinal, candidate_id in enumerate(conflict.field_alias_candidate_ids):
                         session.add(
                             MemoryConflictFieldAliasCandidateRow(
                                 conflict_id=row.conflict_id,
@@ -1549,16 +1586,13 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                         MemoryConflictRow.tenant_id == tenant_id,
                         MemoryConflictRow.status == MemoryConflictStatus.OPEN.value,
                         MemoryConflictFieldAliasCandidateRow.tenant_id == tenant_id,
-                        MemoryConflictFieldAliasCandidateRow.candidate_id
-                        == candidate_id,
+                        MemoryConflictFieldAliasCandidateRow.candidate_id == candidate_id,
                     )
                     .order_by(MemoryConflictRow.detected_at, MemoryConflictRow.conflict_id)
                 ).all()
                 return tuple(self._conflict_from_row(session, row) for row in rows)
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to list open field alias conflicts"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to list open field alias conflicts") from exc
 
     def _list_for_governance_sync(
         self,
@@ -1582,9 +1616,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
             with self._sessions() as session:
                 statement = select(MemoryConflictRow).where(
                     MemoryConflictRow.tenant_id == tenant_id,
-                    MemoryConflictRow.status.in_(
-                        tuple(status.value for status in statuses)
-                    ),
+                    MemoryConflictRow.status.in_(tuple(status.value for status in statuses)),
                 )
                 if alias_conflicts_only:
                     statement = statement.where(
@@ -1608,13 +1640,18 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                     cursor_time = cursor_row.resolved_at or cursor_row.detected_at
                     statement = statement.where(
                         tuple_(
-                            func.coalesce(MemoryConflictRow.resolved_at, MemoryConflictRow.detected_at),
+                            func.coalesce(
+                                MemoryConflictRow.resolved_at, MemoryConflictRow.detected_at
+                            ),
                             MemoryConflictRow.conflict_id,
-                        ) < (cursor_time, after_conflict_id)
+                        )
+                        < (cursor_time, after_conflict_id)
                     )
                 rows = session.scalars(
                     statement.order_by(
-                        func.coalesce(MemoryConflictRow.resolved_at, MemoryConflictRow.detected_at).desc(),
+                        func.coalesce(
+                            MemoryConflictRow.resolved_at, MemoryConflictRow.detected_at
+                        ).desc(),
                         MemoryConflictRow.conflict_id.desc(),
                     ).limit(limit)
                 ).all()
@@ -1659,12 +1696,9 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                 )
                 linked_candidate_ids = tuple(
                     session.scalars(
-                        select(
-                            MemoryConflictFieldAliasCandidateRow.candidate_id
-                        ).where(
+                        select(MemoryConflictFieldAliasCandidateRow.candidate_id).where(
                             MemoryConflictFieldAliasCandidateRow.tenant_id == tenant_id,
-                            MemoryConflictFieldAliasCandidateRow.conflict_id
-                            == conflict_id,
+                            MemoryConflictFieldAliasCandidateRow.conflict_id == conflict_id,
                         )
                     ).all()
                 )
@@ -1730,15 +1764,9 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                         == idempotency_key_hash,
                     )
                 )
-                return (
-                    self._resolution_decision_from_row(session, row)
-                    if row is not None
-                    else None
-                )
+                return self._resolution_decision_from_row(session, row) if row is not None else None
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to read conflict resolution decision"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to read conflict resolution decision") from exc
 
     def _resolve_with_decision_sync(
         self,
@@ -1749,8 +1777,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
             with self._sessions.begin() as session:
                 replay_row = session.scalar(
                     select(MemoryConflictResolutionDecisionRow).where(
-                        MemoryConflictResolutionDecisionRow.tenant_id
-                        == decision.tenant_id,
+                        MemoryConflictResolutionDecisionRow.tenant_id == decision.tenant_id,
                         MemoryConflictResolutionDecisionRow.idempotency_key_hash
                         == decision.idempotency_key_hash,
                     )
@@ -1767,13 +1794,8 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                             MemoryConflictRow.conflict_id == decision.conflict_id,
                         )
                     )
-                    if (
-                        row is None
-                        or row.resolution_decision_id != decision.resolution_decision_id
-                    ):
-                        raise WorkflowPersistenceError(
-                            "Conflict resolution replay is inconsistent"
-                        )
+                    if row is None or row.resolution_decision_id != decision.resolution_decision_id:
+                        raise WorkflowPersistenceError("Conflict resolution replay is inconsistent")
                     if audit_event is not None:
                         require_governance_audit(session, audit_event)
                     return self._conflict_from_row(session, row)
@@ -1801,8 +1823,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                 linked_candidate_ids = tuple(
                     session.scalars(
                         select(MemoryConflictFieldAliasCandidateRow.candidate_id).where(
-                            MemoryConflictFieldAliasCandidateRow.tenant_id
-                            == decision.tenant_id,
+                            MemoryConflictFieldAliasCandidateRow.tenant_id == decision.tenant_id,
                             MemoryConflictFieldAliasCandidateRow.conflict_id
                             == decision.conflict_id,
                         )
@@ -1856,9 +1877,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                         conflict_id=decision.conflict_id,
                         previous_status=decision.previous_status.value,
                         target_status=decision.target_status.value,
-                        selected_canonical_field_path=(
-                            decision.selected_canonical_field_path
-                        ),
+                        selected_canonical_field_path=(decision.selected_canonical_field_path),
                         reviewer_id=decision.reviewer_id,
                         reason=decision.reason,
                         resolution_note=decision.resolution_note,
@@ -1867,6 +1886,8 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                         decided_at=decision.decided_at,
                     )
                 )
+                # 先写入父决定，再登记引用它的复核任务；仍在同一事务中。
+                session.flush()
                 if audit_event is not None:
                     expected_action = (
                         GovernanceAction.RESOLVE_CONFLICT
@@ -1878,8 +1899,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                         or audit_event.tenant_id != decision.tenant_id
                         or audit_event.resource_type != "memory_conflict"
                         or audit_event.resource_id != decision.conflict_id
-                        or audit_event.resource_version
-                        != decision.resolution_decision_id
+                        or audit_event.resource_version != decision.resolution_decision_id
                         or audit_event.reviewer_id != decision.reviewer_id
                     ):
                         raise WorkflowPersistenceError(
@@ -1892,7 +1912,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                             "conflict-reevaluation\0"
                             f"{decision.resolution_decision_id}\0"
                             f"{target.target_type.value}\0{target.target_id}"
-                        ).encode("utf-8")
+                        ).encode()
                     ).hexdigest()
                     session.add(
                         MemoryConflictReevaluationRequestRow(
@@ -1913,9 +1933,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
         except WorkflowPersistenceError:
             raise
         except (ValueError, SQLAlchemyError) as exc:
-            raise WorkflowPersistenceError(
-                "Unable to persist conflict resolution"
-            ) from exc
+            raise WorkflowPersistenceError("Unable to persist conflict resolution") from exc
 
     def _delete_tenant_sync(self, tenant_id: str) -> int:
         self._require_text("tenant_id", tenant_id)
@@ -1980,9 +1998,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
                 session.execute(
                     delete(MemoryConflictFieldAliasCandidateRow).where(
                         MemoryConflictFieldAliasCandidateRow.tenant_id == tenant_id,
-                        MemoryConflictFieldAliasCandidateRow.conflict_id.in_(
-                            conflict_ids
-                        ),
+                        MemoryConflictFieldAliasCandidateRow.conflict_id.in_(conflict_ids),
                     )
                 )
                 session.execute(
@@ -2010,10 +2026,7 @@ class SQLAlchemyMemoryConflictRepository(_SQLAlchemyAdmissionStore):
         candidate_ids = tuple(
             session.scalars(
                 select(MemoryConflictFieldAliasCandidateRow.candidate_id)
-                .where(
-                    MemoryConflictFieldAliasCandidateRow.conflict_id
-                    == row.conflict_id
-                )
+                .where(MemoryConflictFieldAliasCandidateRow.conflict_id == row.conflict_id)
                 .order_by(MemoryConflictFieldAliasCandidateRow.ordinal)
             ).all()
         )
@@ -2158,8 +2171,7 @@ class SQLAlchemyReviewerReliabilityRepository(_SQLAlchemyAdmissionStore):
                     select(ReviewerReliabilitySnapshotRow).where(
                         ReviewerReliabilitySnapshotRow.tenant_id == profile.tenant_id,
                         ReviewerReliabilitySnapshotRow.reviewer_id == profile.reviewer_id,
-                        ReviewerReliabilitySnapshotRow.profile_version
-                        == profile.profile_version,
+                        ReviewerReliabilitySnapshotRow.profile_version == profile.profile_version,
                     )
                 )
                 if row is None:
@@ -2179,11 +2191,14 @@ class SQLAlchemyReviewerReliabilityRepository(_SQLAlchemyAdmissionStore):
         self._require_text("tenant_id", tenant_id)
         try:
             with self._sessions.begin() as session:
-                result = cast(CursorResult[Any], session.execute(
-                    delete(ReviewerReliabilitySnapshotRow).where(
-                        ReviewerReliabilitySnapshotRow.tenant_id == tenant_id
-                    )
-                ))
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(ReviewerReliabilitySnapshotRow).where(
+                            ReviewerReliabilitySnapshotRow.tenant_id == tenant_id
+                        )
+                    ),
+                )
                 return int(result.rowcount or 0)
         except SQLAlchemyError as exc:
             raise WorkflowPersistenceError("Unable to delete reviewer snapshots") from exc
@@ -2193,12 +2208,15 @@ class SQLAlchemyReviewerReliabilityRepository(_SQLAlchemyAdmissionStore):
         self._require_aware("older_than", older_than)
         try:
             with self._sessions.begin() as session:
-                result = cast(CursorResult[Any], session.execute(
-                    delete(ReviewerReliabilitySnapshotRow).where(
-                        ReviewerReliabilitySnapshotRow.tenant_id == tenant_id,
-                        ReviewerReliabilitySnapshotRow.calculated_at < older_than,
-                    )
-                ))
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(ReviewerReliabilitySnapshotRow).where(
+                            ReviewerReliabilitySnapshotRow.tenant_id == tenant_id,
+                            ReviewerReliabilitySnapshotRow.calculated_at < older_than,
+                        )
+                    ),
+                )
                 return int(result.rowcount or 0)
         except SQLAlchemyError as exc:
             raise WorkflowPersistenceError("Unable to purge reviewer snapshots") from exc
@@ -2206,7 +2224,7 @@ class SQLAlchemyReviewerReliabilityRepository(_SQLAlchemyAdmissionStore):
     @staticmethod
     def _snapshot_id(profile: ReviewerReliabilityProfile) -> str:
         value = f"{profile.tenant_id}\0{profile.reviewer_id}\0{profile.profile_version}"
-        return sha256(f"reviewer-reliability\0{value}".encode("utf-8")).hexdigest()
+        return sha256(f"reviewer-reliability\0{value}".encode()).hexdigest()
 
     @staticmethod
     def _profile_from_row(

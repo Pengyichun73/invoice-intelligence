@@ -1,11 +1,14 @@
 """Application composition root."""
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from inspect import isawaitable
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 import boto3  # type: ignore[import-untyped]
 from botocore.config import Config as BotoConfig  # type: ignore[import-untyped]
@@ -17,6 +20,7 @@ from invoice_intelligence.application.ports.admission import (
 )
 from invoice_intelligence.application.ports.auth import AuthContextProvider, SecurityAuditSink
 from invoice_intelligence.application.ports.capabilities import ProviderCapability
+from invoice_intelligence.application.ports.catalog_publication import CatalogPublicationRuntime
 from invoice_intelligence.application.ports.examples import (
     DenseEmbeddingProvider,
     ExampleIndexStore,
@@ -37,6 +41,7 @@ from invoice_intelligence.application.ports.training_registry import (
     TrainingProvider,
 )
 from invoice_intelligence.application.ports.validation import (
+    OCRReadinessProbe,
     OCRValidationProvider,
     RawOCRProvider,
 )
@@ -44,16 +49,26 @@ from invoice_intelligence.application.ports.vision_extraction import (
     VisionExtractionProvider,
 )
 from invoice_intelligence.application.services.accounting import AccountingService
+from invoice_intelligence.application.services.accuracy_publication import (
+    AccuracyPublicationService,
+)
+from invoice_intelligence.application.services.admission_alias_learning import (
+    AdmissionAliasLearningService,
+)
 from invoice_intelligence.application.services.authorization import AuthorizationPolicy
+from invoice_intelligence.application.services.catalog_accuracy_validation import (
+    CatalogAccuracyValidationService,
+)
+from invoice_intelligence.application.services.catalog_publication import CatalogPublicationService
 from invoice_intelligence.application.services.correction_memory import CorrectionMemoryService
 from invoice_intelligence.application.services.document_access import DocumentAccessService
-from invoice_intelligence.application.services.field_alias_annotations import FieldAliasAnnotationService
-from invoice_intelligence.infrastructure.persistence.sqlalchemy_field_alias_annotations import SQLAlchemyFieldAliasAnnotationRepository
 from invoice_intelligence.application.services.document_artifacts import DocumentArtifactService
 from invoice_intelligence.application.services.document_ingestion import (
     DocumentIngestionService,
 )
-from invoice_intelligence.application.services.invoice_batches import InvoiceBatchService
+from invoice_intelligence.application.services.evaluation_evidence_diagnostics import (
+    EvaluationEvidenceDiagnostics,
+)
 from invoice_intelligence.application.services.evaluation_execution import (
     ALL_EVALUATION_VARIANTS,
     ConfiguredEvaluationVariantExecutor,
@@ -67,6 +82,10 @@ from invoice_intelligence.application.services.example_retrieval import (
     HybridExampleRetrievalService,
     HybridRetrievalPolicy,
 )
+from invoice_intelligence.application.services.execution_optimization import (
+    ExecutionOptimizationService,
+    optimization_enabled,
+)
 from invoice_intelligence.application.services.extraction_validation import (
     EvidenceBasedExtractionValidator,
     ValidationPolicy,
@@ -76,10 +95,17 @@ from invoice_intelligence.application.services.extraction_validation import (
 from invoice_intelligence.application.services.extraction_workflow import (
     ExtractionWorkflowService,
 )
+from invoice_intelligence.application.services.field_alias_annotations import (
+    FieldAliasAnnotationService,
+)
 from invoice_intelligence.application.services.field_alias_learning import (
     FieldAliasLearningPolicy,
     FieldAliasLearningService,
 )
+from invoice_intelligence.application.services.field_pattern_matching import (
+    FieldPatternMatchingService,
+)
+from invoice_intelligence.application.services.field_patterns import CurrentEvidencePatternSource
 from invoice_intelligence.application.services.field_semantic_binding import (
     FieldSemanticBindingPolicy,
     FieldSemanticBindingService,
@@ -89,6 +115,14 @@ from invoice_intelligence.application.services.field_semantic_catalog import (
 )
 from invoice_intelligence.application.services.field_semantic_index_projection import (
     FieldSemanticIndexProjectionService,
+)
+from invoice_intelligence.application.services.governance_release import ReleaseVerificationService
+from invoice_intelligence.application.services.invoice_batches import InvoiceBatchService
+from invoice_intelligence.application.services.isolated_extraction_binding import (
+    IsolatedExtractionBindingService,
+)
+from invoice_intelligence.application.services.memory_accuracy_validation import (
+    MemoryAccuracyValidationService,
 )
 from invoice_intelligence.application.services.memory_admission import (
     DeterministicMemoryAdmissionPolicy,
@@ -111,6 +145,11 @@ from invoice_intelligence.application.services.memory_quality_validation import 
     FieldRiskLevel,
     MemoryQualityValidationPolicy,
 )
+from invoice_intelligence.application.services.model_effectiveness import ModelEffectivenessService
+from invoice_intelligence.application.services.model_observability import ModelCallRecorder
+from invoice_intelligence.application.services.model_response_artifacts import (
+    ModelResponseArtifactService,
+)
 from invoice_intelligence.application.services.multi_source_ocr_comparison import (
     DeterministicMultiSourceOCRComparisonService,
     OCRComparisonPolicy,
@@ -120,6 +159,12 @@ from invoice_intelligence.application.services.offline_evaluation import (
     OfflineEvaluationPolicy,
     OfflineEvaluationService,
 )
+from invoice_intelligence.application.services.paired_index_publication import (
+    PairedIndexPublicationService,
+)
+from invoice_intelligence.application.services.pattern_index_manifest import (
+    PatternIndexManifestService,
+)
 from invoice_intelligence.application.services.promotion_candidates import (
     PromotionCandidateService,
     PromotionPolicy,
@@ -127,6 +172,16 @@ from invoice_intelligence.application.services.promotion_candidates import (
 from invoice_intelligence.application.services.reviewed_example_generation import (
     ReviewedExampleGenerationService,
 )
+from invoice_intelligence.application.services.reviewed_source_validation import (
+    ReviewedSourceValidationService,
+)
+from invoice_intelligence.application.services.schema_publication_preparation import (
+    SchemaPublicationPreparationService,
+)
+from invoice_intelligence.application.services.source_evidence_revision import (
+    SourceEvidenceRevisionService,
+)
+from invoice_intelligence.application.services.source_revalidation import SourceRevalidationService
 from invoice_intelligence.application.services.training_jobs import TrainingJobService
 from invoice_intelligence.application.services.transaction_analysis import (
     TransactionAnalysisService,
@@ -214,6 +269,7 @@ from invoice_intelligence.infrastructure.accounting.mock import (
 from invoice_intelligence.infrastructure.auth.audit import SQLAlchemySecurityAuditSink
 from invoice_intelligence.infrastructure.auth.oidc import OIDCJWTAuthContextProvider
 from invoice_intelligence.infrastructure.checkpointing.factory import open_checkpointer
+from invoice_intelligence.infrastructure.checkpointing.fenced import FencedCheckpointSaver
 from invoice_intelligence.infrastructure.corrections.pydantic import (
     PydanticHumanCorrectionApplier,
 )
@@ -227,9 +283,8 @@ from invoice_intelligence.infrastructure.corrections.scopes import (
 from invoice_intelligence.infrastructure.documents.processor import (
     PillowMuPdfDocumentProcessor,
 )
-from invoice_intelligence.infrastructure.qwen.invoice_segmentation import QwenInvoiceSegmentationProvider
-from invoice_intelligence.infrastructure.persistence.sqlalchemy_invoice_batches import SQLAlchemyInvoiceBatchRepository
 from invoice_intelligence.infrastructure.documents.quality import PillowImageQualityAnalyzer
+from invoice_intelligence.infrastructure.embeddings.local_bge import LocalBGEEmbeddingProvider
 from invoice_intelligence.infrastructure.embeddings.openai import OpenAIEmbeddingProvider
 from invoice_intelligence.infrastructure.evaluation.http_runner import (
     IsolatedEvaluationRunnerConfig,
@@ -251,6 +306,7 @@ from invoice_intelligence.infrastructure.observability.retrieval import (
 )
 from invoice_intelligence.infrastructure.observability.trace import (
     ContextVarPrivacyTelemetry,
+    current_trace_fields,
 )
 from invoice_intelligence.infrastructure.ocr.paddlex_http import PaddleXOCRHttpAdapter
 from invoice_intelligence.infrastructure.persistence.database import (
@@ -265,6 +321,9 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_admission import
     SQLAlchemyMemoryConflictRepository,
     SQLAlchemyReviewerReliabilityRepository,
 )
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_catalog_runtime import (
+    SQLAlchemyCatalogPublicationRuntime,
+)
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_evaluation import (
     SQLAlchemyEvaluationRepository,
 )
@@ -277,6 +336,9 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_examples import 
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_extraction_queue import (
     SQLAlchemyExtractionQueueRepository,
 )
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_field_alias_annotations import (
+    SQLAlchemyFieldAliasAnnotationRepository,
+)
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_field_semantic_index import (
     SQLAlchemyFieldSemanticProjectionRepository,
 )
@@ -287,6 +349,9 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_field_semantics 
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_governance import (
     SQLAlchemyMemoryGovernanceRepository,
 )
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_invoice_batches import (
+    SQLAlchemyInvoiceBatchRepository,
+)
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_memory_benefit_results import (
     SQLAlchemyMemoryBenefitResultRepository,
 )
@@ -296,6 +361,9 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_memory_effective
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_memory_gold import (
     SQLAlchemyMemoryGoldRepository,
+)
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_model_observability import (
+    SQLAlchemyModelCallRepository,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_model_training import (
     SQLAlchemyModelTrainingRepository,
@@ -326,6 +394,9 @@ from invoice_intelligence.infrastructure.qwen.embeddings import QwenDenseEmbeddi
 from invoice_intelligence.infrastructure.qwen.field_label_matching import (
     QwenFieldLabelMatchingProvider,
 )
+from invoice_intelligence.infrastructure.qwen.invoice_segmentation import (
+    QwenInvoiceSegmentationProvider,
+)
 from invoice_intelligence.infrastructure.qwen.memory_quality import (
     QwenMemoryQualityAssessmentProvider,
 )
@@ -338,6 +409,7 @@ from invoice_intelligence.infrastructure.qwen.vision import QwenVisionExtraction
 from invoice_intelligence.infrastructure.reporting.postgres_evaluation import (
     PostgreSQLEvaluationArtifactPublisher,
 )
+from invoice_intelligence.infrastructure.reranking.local_bge import LocalBGERerankingProvider
 from invoice_intelligence.infrastructure.security.capabilities import (
     BUILTIN_PROVIDER_CAPABILITIES,
     require_builtin_capability,
@@ -369,12 +441,24 @@ class ApplicationContainer:
     """Concrete dependencies exposed to protocol adapters."""
 
     settings: Settings
+    review_revision_service: Any
     file_storage: FileStorage
     document_access_service: DocumentAccessService
     document_ingestion_service: DocumentIngestionService
     invoice_batch_service: InvoiceBatchService
     vision_extraction_service: VisionExtractionService[InvoiceExtraction] | None
     business_repository: SQLAlchemyBusinessRepository
+    reviewed_source_validation_service: ReviewedSourceValidationService
+    pattern_index_manifest_service: PatternIndexManifestService
+    accuracy_publication_service: AccuracyPublicationService
+    catalog_accuracy_validation_service: CatalogAccuracyValidationService
+    memory_accuracy_validation_service: MemoryAccuracyValidationService
+    paired_index_publication_service: PairedIndexPublicationService
+    catalog_publication_service: CatalogPublicationService
+    catalog_publication_runtime: SQLAlchemyCatalogPublicationRuntime | None
+    schema_publication_preparation_service: SchemaPublicationPreparationService
+    isolated_extraction_binding_service: IsolatedExtractionBindingService
+    execution_optimization_service: ExecutionOptimizationService
     extraction_queue_repository: SQLAlchemyExtractionQueueRepository
     invoice_batch_repository: SQLAlchemyInvoiceBatchRepository
     review_task_repository: SQLAlchemyReviewTaskRepository
@@ -415,9 +499,12 @@ class ApplicationContainer:
     memory_effectiveness_service: MemoryEffectivenessService
     memory_gold_service: MemoryGoldService | None
     memory_benefit_batch: MemoryBenefitBatchService | None
+    evaluation_evidence_diagnostics: EvaluationEvidenceDiagnostics
     promotion_candidate_service: PromotionCandidateService
     governance_repository: SQLAlchemyMemoryGovernanceRepository
     qwen_client: QwenRemoteClient | None
+    model_call_recorder: ModelCallRecorder
+    model_effectiveness_service: ModelEffectivenessService
     privacy_telemetry: ContextVarPrivacyTelemetry
     authorization_policy: AuthorizationPolicy
     auth_context_provider: AuthContextProvider | None
@@ -455,6 +542,7 @@ def build_container(
     rerank_model_version: ModelVersion | None = None,
     vision_prompt_registry: VisionPromptRegistry | None = None,
     allow_legacy_storage_migration: bool = False,
+    catalog_publication_runtime: CatalogPublicationRuntime | None = None,
 ) -> ApplicationContainer:
     """Build the application dependency container."""
 
@@ -462,13 +550,9 @@ def build_container(
     resolved_vision_prompt_registry = vision_prompt_registry or LocalVisionPromptRegistry()
     business_engine = create_business_engine(
         resolved_settings.resolved_business_database_url.get_secret_value(),
-        connect_timeout_seconds=(
-            resolved_settings.business_database_connect_timeout_seconds
-        ),
+        connect_timeout_seconds=(resolved_settings.business_database_connect_timeout_seconds),
         pool_timeout_seconds=resolved_settings.business_database_pool_timeout_seconds,
-        statement_timeout_seconds=(
-            resolved_settings.business_database_statement_timeout_seconds
-        ),
+        statement_timeout_seconds=(resolved_settings.business_database_statement_timeout_seconds),
     )
     evaluation_repository = SQLAlchemyEvaluationRepository(business_engine)
     code_harness_task_repository = SQLAlchemyHarnessTaskRepository(business_engine)
@@ -661,15 +745,9 @@ def build_container(
     download_issuer: DownloadAccessIssuer
     download_verifier: LocalDownloadAccessIssuer | None
     gold_store: S3GoldObjectStore | None = None
-    if resolved_settings.file_storage_backend == "local":
-        file_storage: FileStorage = LocalFileStorage(resolved_settings.file_storage_root)
-        local_download_issuer = LocalDownloadAccessIssuer(
-            resolved_settings.object_storage_tenant_hmac_key.get_secret_value().encode("utf-8"),
-            resolved_settings.api_prefix,
-        )
-        download_issuer = local_download_issuer
-        download_verifier = local_download_issuer
-    else:
+    object_client = None
+    if resolved_settings.file_storage_backend == "s3" or resolved_settings.memory_gold_bucket:
+
         def resolve_secret(value: SecretStr | None, path: Path | None) -> str | None:
             if value is not None:
                 return value.get_secret_value()
@@ -688,7 +766,7 @@ def build_container(
             resolved_settings.object_storage_secret_key,
             resolved_settings.object_storage_secret_key_file,
         )
-        client = boto3.client(
+        object_client = boto3.client(
             "s3",
             endpoint_url=resolved_settings.object_storage_endpoint_url,
             region_name=resolved_settings.object_storage_region,
@@ -705,8 +783,25 @@ def build_container(
                 s3={"addressing_style": "path"},
             ),
         )
+        if resolved_settings.memory_gold_bucket is not None:
+            gold_store = S3GoldObjectStore(
+                object_client,
+                resolved_settings.memory_gold_bucket,
+                resolved_settings.object_storage_tenant_hmac_key.get_secret_value().encode("utf-8"),
+            )
+            gold_store.validate_startup()
+    if resolved_settings.file_storage_backend == "local":
+        file_storage: FileStorage = LocalFileStorage(resolved_settings.file_storage_root)
+        local_download_issuer = LocalDownloadAccessIssuer(
+            resolved_settings.object_storage_tenant_hmac_key.get_secret_value().encode("utf-8"),
+            resolved_settings.api_prefix,
+        )
+        download_issuer = local_download_issuer
+        download_verifier = local_download_issuer
+    else:
+        assert object_client is not None
         s3_storage = S3FileStorage(
-            client=client,
+            client=object_client,
             buckets={
                 ObjectKind.ORIGINAL: resolved_settings.object_storage_originals_bucket,
                 ObjectKind.RENDERED: resolved_settings.object_storage_rendered_bucket,
@@ -717,15 +812,9 @@ def build_container(
             ),
         )
         s3_storage.validate_startup()
-        if resolved_settings.memory_gold_bucket is not None:
-            gold_store = S3GoldObjectStore(
-                client, resolved_settings.memory_gold_bucket,
-                resolved_settings.object_storage_tenant_hmac_key.get_secret_value().encode("utf-8"),
-            )
-            gold_store.validate_startup()
         file_storage = s3_storage
         download_issuer = S3DownloadAccessIssuer(
-            client,
+            object_client,
             frozenset(
                 {
                     resolved_settings.object_storage_originals_bucket,
@@ -741,6 +830,7 @@ def build_container(
     business_repository = SQLAlchemyBusinessRepository(
         business_engine,
         extraction_codec,
+        execution_optimization_enabled=optimization_enabled,
     )
     extraction_queue_repository = SQLAlchemyExtractionQueueRepository(business_engine)
     transaction_analysis_service = TransactionAnalysisService(
@@ -765,17 +855,13 @@ def build_container(
             resolved_settings.training_remote_base_url is None
             or resolved_settings.training_remote_bearer_token is None
         ):
-            raise ValueError(
-                "MLflow-compatible training requires a base URL and bearer token"
-            )
+            raise ValueError("MLflow-compatible training requires a base URL and bearer token")
         training_provider: TrainingProvider = MLflowCompatibleTrainingProvider(
             base_url=resolved_settings.training_remote_base_url,
             submit_path=resolved_settings.training_remote_submit_path,
             job_path_template=resolved_settings.training_remote_job_path_template,
             cancel_path_template=resolved_settings.training_remote_cancel_path_template,
-            bearer_token=(
-                resolved_settings.training_remote_bearer_token.get_secret_value()
-            ),
+            bearer_token=(resolved_settings.training_remote_bearer_token.get_secret_value()),
             timeout_seconds=resolved_settings.training_remote_timeout_seconds,
         )
     else:
@@ -813,17 +899,47 @@ def build_container(
         projection_backoff_max_seconds=resolved_settings.index_projection_worker_backoff_max_seconds,
     )
     memory_admission_repository = SQLAlchemyMemoryAdmissionRepository(business_engine)
+    reviewed_source_validation_service = ReviewedSourceValidationService(
+        business_repository,
+        business_repository,
+        memory_admission_repository,
+        artifact_service,
+        final_gate=lambda payload, path: any(
+            decision.field_path == path and decision.route.value == "accepted"
+            for decision in extraction_validator.validate(
+                extraction_codec.load(payload, InvoiceExtraction)
+            ).field_decisions
+        ),
+    )
     memory_conflict_repository = SQLAlchemyMemoryConflictRepository(business_engine)
     reviewer_reliability_repository = SQLAlchemyReviewerReliabilityRepository(business_engine)
     governance_repository = SQLAlchemyMemoryGovernanceRepository(business_engine)
     benefit_evidence_repository = SQLAlchemyMemoryEffectivenessRepository(business_engine)
+    model_call_repository = SQLAlchemyModelCallRepository(business_engine)
+    model_call_recorder = ModelCallRecorder(
+        model_call_repository,
+        ModelResponseArtifactService(
+            file_storage,
+            stored_object_repository,
+            resolved_settings.object_storage_derived_text_retention_days,
+        ),
+    )
+    model_effectiveness_service = ModelEffectivenessService(model_call_repository)
     alias_annotation_repository = SQLAlchemyFieldAliasAnnotationRepository(business_engine)
     memory_effectiveness_service = MemoryEffectivenessService(benefit_evidence_repository)
     memory_gold_service = (
         MemoryGoldService(
-            business_repository, SQLAlchemyMemoryGoldRepository(business_engine), gold_store
+            business_repository,
+            SQLAlchemyMemoryGoldRepository(business_engine),
+            gold_store,
+            file_storage,
+            document_processor,
+            limits,
+            index_versions=reviewed_example_repository,
+            artifacts=artifact_service,
         )
-        if gold_store is not None else None
+        if gold_store is not None
+        else None
     )
     promotion_candidate_repository = SQLAlchemyPromotionCandidateRepository(business_engine)
     promotion_candidate_service = PromotionCandidateService(
@@ -837,6 +953,22 @@ def build_container(
         policy=PromotionPolicy(automatic_promotion_enabled=False),
     )
     retrieval_telemetry = ContextVarRetrievalTelemetry()
+
+    def local_model_trace_headers() -> dict[str, str]:
+        scope = model_call_recorder.diagnostic_context()
+        trace_id = current_trace_fields().get("trace_id") or scope.get("trace_id")
+        run_id = scope.get("run_id")
+        retrieval_trace_id = retrieval_telemetry.current_trace_id()
+        return {
+            name: value
+            for name, value in (
+                ("X-Trace-ID", trace_id),
+                ("X-Run-ID", run_id),
+                ("X-Retrieval-Trace-ID", retrieval_trace_id),
+            )
+            if value is not None
+        }
+
     correction_redactor = PatternSensitiveDataRedactor(
         policy=resolved_settings.correction_memory_redaction_policy,
         field_patterns=resolved_settings.correction_memory_sensitive_field_patterns,
@@ -856,11 +988,17 @@ def build_container(
         or resolved_settings.query_rewrite_provider == "qwen"
         or resolved_settings.memory_quality_assessment_provider == "qwen"
     )
-    if qwen_selected and resolved_settings.qwen_api_key is not None:
+    chat_api_key = resolved_settings.resolved_chat_api_key
+    if qwen_selected and chat_api_key is not None:
         compatible_base_url = resolved_settings.qwen_compatible_base_url
         rerank_base_url = resolved_settings.qwen_rerank_base_url
         qwen_client = QwenRemoteClient(
-            api_key=resolved_settings.qwen_api_key.get_secret_value(),
+            api_key=chat_api_key.get_secret_value(),
+            chat_protocol=resolved_settings.qwen_chat_protocol,
+            reasoning_effort=resolved_settings.qwen_reasoning_effort,
+            local_queue_capacity=resolved_settings.local_codex_queue_capacity,
+            local_queue_wait_seconds=resolved_settings.local_codex_queue_wait_seconds,
+            local_min_interval_seconds=resolved_settings.local_codex_min_interval_seconds,
             compatible_base_url=compatible_base_url,
             rerank_base_url=rerank_base_url,
             timeout_seconds=resolved_settings.qwen_timeout_seconds,
@@ -873,6 +1011,7 @@ def build_container(
             circuit_recovery_seconds=resolved_settings.qwen_circuit_recovery_seconds,
             audit_enabled=resolved_settings.qwen_audit_enabled,
             telemetry=retrieval_telemetry,
+            model_calls=model_call_recorder,
             model_costs_per_million={
                 model: (
                     rates.input_per_million_tokens,
@@ -907,6 +1046,7 @@ def build_container(
         embedding_provider = OpenAIEmbeddingProvider(
             api_key=resolved_settings.openai_api_key.get_secret_value(),
             model=resolved_settings.correction_embedding_model,
+            model_calls=model_call_recorder,
             dimensions=resolved_settings.correction_memory_vector_dimensions,
             timeout_seconds=resolved_settings.correction_embedding_timeout_seconds,
             max_retries=resolved_settings.correction_embedding_max_retries,
@@ -926,6 +1066,11 @@ def build_container(
             model=resolved_settings.qwen_embedding_model,
             dimensions=resolved_settings.qwen_embedding_dimensions,
             batch_size=resolved_settings.qwen_embedding_batch_size,
+        )
+    elif resolved_settings.embedding_provider == "local":
+        embedding_provider = LocalBGEEmbeddingProvider(
+            base_url=resolved_settings.local_embedding_base_url,
+            trace_headers=local_model_trace_headers,
         )
     correction_embedding_provider = (
         embedding_provider
@@ -1005,6 +1150,12 @@ def build_container(
             else None
         ),
     )
+    pattern_index_manifest_service = PatternIndexManifestService(
+        artifact_service,
+        field_semantic_catalog,
+        reviewed_example_repository,
+        index_integrity_verifier,
+    )
     example_redactor: TenantExampleRedactor | None = None
     resolved_dense_provider = dense_embedding_provider or embedding_provider
     if resolved_field_semantic_index_store is not None:
@@ -1022,12 +1173,66 @@ def build_container(
             sparse_embedding_provider=sparse_embedding_provider,
             batch_size=(resolved_settings.field_semantic_index_projection_batch_size),
             privacy_telemetry=privacy_telemetry,
+            model_call_recorder=model_call_recorder,
             integrity_verifier=(
                 index_integrity_verifier
                 if isinstance(resolved_field_semantic_index_store, MilvusFieldSemanticIndexStore)
                 else None
             ),
         )
+    publication_runtime = {
+        "schema_version": resolved_settings.invoice_schema_version,
+        "vision_model": resolved_settings.qwen_vision_model,
+        "vision_prompt": resolved_settings.vision_prompt_version,
+        "matching_model": resolved_settings.field_label_matching_model,
+        "matching_prompt": resolved_settings.field_label_matching_prompt_version,
+        "ocr_model": resolved_settings.ocr_model_version,
+        "ocr_pipeline": resolved_settings.ocr_pipeline_config_version,
+        "preprocessing": sha256(
+            json.dumps(
+                [
+                    resolved_settings.image_preprocessing_enabled,
+                    resolved_settings.image_preprocessing_contrast,
+                    resolved_settings.image_preprocessing_sharpness,
+                ]
+            ).encode()
+        ).hexdigest(),
+        "binding_policy": resolved_settings.field_semantic_binding_policy_version,
+        "strategy": "accuracy-publication-v5-scored-labels",
+    }
+    execution_optimization_service = ExecutionOptimizationService(
+        enabled=resolved_settings.execution_optimization_enabled,
+        artifacts=artifact_service,
+        catalog=field_semantic_catalog,
+    )
+    accuracy_publication_service = AccuracyPublicationService(
+        artifacts=artifact_service,
+        semantics=field_semantic_index_projection_service,
+        manifests=pattern_index_manifest_service,
+        examples=reviewed_example_repository,
+        admissions=memory_admission_repository,
+        queries=business_repository,
+        pattern_source=CurrentEvidencePatternSource(
+            business_repository,
+            business_repository,
+            field_semantic_catalog,
+            output_schema=InvoiceExtraction,
+            reviewed_sources=reviewed_source_validation_service,
+            index_manifests=pattern_index_manifest_service,
+            schema_copies=reviewed_example_repository,
+        ),
+        runtime_versions=publication_runtime,
+        gold_service=memory_gold_service,
+    )
+    shared_publication_runtime = (
+        SQLAlchemyCatalogPublicationRuntime(
+            business_engine,
+            resolved_settings.memory_pattern_release_objects,
+            publication_runtime,
+        )
+        if resolved_settings.extraction_async_enabled
+        else None
+    )
     field_alias_learning_service = FieldAliasLearningService(
         catalog=field_semantic_catalog,
         alias_repository=field_alias_repository,
@@ -1051,6 +1256,29 @@ def build_container(
             else None
         ),
         global_hash_salt_version=(resolved_settings.field_alias_global_hash_salt_version),
+    )
+    release_verification_service = ReleaseVerificationService(
+        accuracy=accuracy_publication_service,
+        artifacts=artifact_service,
+        semantics=field_semantic_index_projection_service,
+        manifests=pattern_index_manifest_service,
+        examples=reviewed_example_repository,
+        learning=field_alias_learning_service,
+        catalog=field_semantic_catalog,
+    )
+    isolated_extraction_binding_service = IsolatedExtractionBindingService(
+        artifact_service,
+        pattern_index_manifest_service,
+        resolved_settings.memory_pattern_isolated_bindings,
+        resolved_settings.memory_pattern_validation_tenants,
+        publication_runtime,
+        semantic_projection=field_semantic_index_projection_service,
+        accuracy_publication=release_verification_service,
+        accuracy_validation_bindings=resolved_settings.memory_accuracy_validation_bindings,
+        release_objects=resolved_settings.memory_pattern_release_objects,
+        codec=extraction_codec,
+        retry_queue=extraction_queue_repository,
+        release_reader=shared_publication_runtime,
     )
     if resolved_example_index_store is not None:
         if resolved_dense_provider is None:
@@ -1085,6 +1313,16 @@ def build_container(
             redact_reason=resolved_settings.correction_memory_redact_reason,
         )
         example_index_projection_service = ExampleIndexProjectionService(
+            index_manifests=pattern_index_manifest_service,
+            pattern_source=CurrentEvidencePatternSource(
+                business_repository,
+                business_repository,
+                field_semantic_catalog,
+                output_schema=InvoiceExtraction,
+                reviewed_sources=reviewed_source_validation_service,
+                index_manifests=pattern_index_manifest_service,
+                schema_copies=reviewed_example_repository,
+            ),
             projection_repository=reviewed_example_repository,
             admission_repository=memory_admission_repository,
             redactor=example_redactor,
@@ -1095,6 +1333,7 @@ def build_container(
             batch_size=resolved_settings.example_index_projection_batch_size,
             retention_days=resolved_settings.reviewed_example_retention_days,
             privacy_telemetry=privacy_telemetry,
+            model_call_recorder=model_call_recorder,
             integrity_verifier=(
                 index_integrity_verifier
                 if isinstance(resolved_example_index_store, MilvusExampleIndexStore)
@@ -1132,6 +1371,12 @@ def build_container(
             instruct=resolved_settings.qwen_rerank_instruct,
             max_documents=resolved_settings.qwen_rerank_max_documents,
         )
+    if resolved_reranking_provider is None and resolved_settings.reranking_provider == "local":
+        resolved_reranking_provider = LocalBGERerankingProvider(
+            base_url=resolved_settings.local_rerank_base_url,
+            max_documents=resolved_settings.local_rerank_max_documents,
+            trace_headers=local_model_trace_headers,
+        )
     resolved_query_rewrite_provider = query_rewrite_provider
     if (
         resolved_query_rewrite_provider is None
@@ -1162,6 +1407,10 @@ def build_container(
     if resolved_dense_model_version is None and resolved_dense_provider is not None:
         if resolved_settings.embedding_provider == "qwen":
             resolved_dense_model_version = ModelVersion(resolved_settings.qwen_embedding_model)
+        elif resolved_settings.embedding_provider == "local":
+            resolved_dense_model_version = ModelVersion(
+                resolved_settings.local_embedding_model_version
+            )
         elif resolved_settings.embedding_provider == "openai":
             resolved_dense_model_version = ModelVersion(
                 resolved_settings.correction_embedding_model
@@ -1181,6 +1430,12 @@ def build_container(
         and resolved_settings.reranking_provider == "qwen"
     ):
         resolved_rerank_model_version = ModelVersion(resolved_settings.qwen_rerank_model)
+    if (
+        resolved_rerank_model_version is None
+        and resolved_reranking_provider is not None
+        and resolved_settings.reranking_provider == "local"
+    ):
+        resolved_rerank_model_version = ModelVersion(resolved_settings.local_rerank_model_version)
 
     if resolved_example_index_store is not None and resolved_reranking_provider is not None:
         if resolved_dense_model_version is None:
@@ -1203,6 +1458,17 @@ def build_container(
         if fingerprint_salt is None:
             raise ValueError("Example retrieval requires a feature fingerprint salt")
         example_retrieval_service = HybridExampleRetrievalService(
+            execution_optimization_enabled=resolved_settings.execution_optimization_enabled,
+            index_manifests=pattern_index_manifest_service,
+            pattern_source=CurrentEvidencePatternSource(
+                business_repository,
+                business_repository,
+                field_semantic_catalog,
+                output_schema=InvoiceExtraction,
+                reviewed_sources=reviewed_source_validation_service,
+                index_manifests=pattern_index_manifest_service,
+                schema_copies=reviewed_example_repository,
+            ),
             projection_repository=reviewed_example_repository,
             admission_repository=memory_admission_repository,
             index_store=resolved_example_index_store,
@@ -1221,6 +1487,9 @@ def build_container(
             schema_version=resolved_settings.invoice_schema_version,
             feature_fingerprint_salt=fingerprint_salt.get_secret_value(),
             max_fields=resolved_settings.example_retrieval_max_fields,
+            extraction_max_concurrent_fields=(
+                resolved_settings.example_retrieval_max_concurrent_fields
+            ),
             retention_days=resolved_settings.reviewed_example_retention_days,
             telemetry_repository=governance_repository,
             telemetry_context=retrieval_telemetry,
@@ -1228,6 +1497,7 @@ def build_container(
         )
 
     field_semantic_binding_service = None
+    label_matching_provider: FieldLabelMatchingProvider | None = None
     if resolved_settings.field_semantic_binding_enabled:
         if resolved_field_semantic_index_store is None:
             raise ValueError("Field semantic binding requires its dedicated index store")
@@ -1235,7 +1505,6 @@ def build_container(
             raise ValueError("Field semantic binding requires dense embeddings")
         if resolved_field_semantic_reranker is None:
             raise ValueError("Field semantic binding requires a compatible reranker")
-        label_matching_provider: FieldLabelMatchingProvider | None = None
         if resolved_settings.field_label_matching_mode != "off":
             if qwen_client is None or qwen_payload_guard is None:
                 raise ValueError("Field label matching requires a configured Qwen client")
@@ -1260,6 +1529,7 @@ def build_container(
             label_matching_mode=resolved_settings.field_label_matching_mode,
             label_matching_min_score=resolved_settings.field_label_matching_min_score,
             label_matching_min_margin=resolved_settings.field_label_matching_min_margin,
+            model_call_recorder=model_call_recorder,
         )
 
     schema_inspector = PydanticInvoiceSchemaInspector()
@@ -1319,6 +1589,7 @@ def build_container(
             circuit_recovery_seconds=(resolved_settings.openai_circuit_recovery_seconds),
             prompt_version=resolved_settings.vision_prompt_version,
             prompt_registry=resolved_vision_prompt_registry,
+            model_calls=model_call_recorder,
         )
     elif (
         resolved_settings.vision_provider == "qwen"
@@ -1336,6 +1607,41 @@ def build_container(
     else:
         provider = None
     invoice_batch_repository = SQLAlchemyInvoiceBatchRepository(business_engine)
+    batch_pattern_matching_service = None
+    if qwen_client is not None and qwen_payload_guard is not None:
+        batch_pattern_matching_service = FieldPatternMatchingService(
+            provider=QwenFieldLabelMatchingProvider(
+                client=qwen_client,
+                payload_guard=qwen_payload_guard,
+                model=resolved_settings.field_label_matching_model,
+                prompt_version=resolved_settings.field_label_matching_prompt_version,
+                semantic_review_enabled=resolved_settings.semantic_text_review_enabled,
+            ),
+            verify_reference=(
+                example_retrieval_service.verify_pattern_reference
+                if example_retrieval_service is not None
+                else None
+            ),
+            documents=business_repository,
+            verify_current_label=field_semantic_catalog.is_approved_pattern_label,
+            verify_prior_reference=(
+                example_retrieval_service.verify_prior_pattern_reference
+                if example_retrieval_service is not None
+                else None
+            ),
+            validate_baseline=lambda result: extraction_validator.validate(result),
+            artifacts=artifact_service,
+            semantic_review_enabled=resolved_settings.semantic_text_review_enabled,
+        )
+    from invoice_intelligence.application.services.controlled_text_review import (
+        ControlledTextReviewService,
+    )
+
+    controlled_text_review_service = ControlledTextReviewService(
+        business_repository,
+        extraction_codec,
+        business_repository,
+    )
     if provider is not None:
         extraction_service = VisionExtractionService(
             file_storage=file_storage,
@@ -1348,15 +1654,41 @@ def build_container(
             correction_scope_resolver=correction_scope_resolver,
             schema_version=resolved_settings.invoice_schema_version,
             field_semantic_binding_service=field_semantic_binding_service,
+            label_matching_max_calls_per_run=(
+                0
+                if batch_pattern_matching_service is not None
+                else resolved_settings.field_label_matching_max_calls_per_run
+            ),
+            pattern_matching_service=batch_pattern_matching_service,
+            controlled_text_review_mode=resolved_settings.controlled_text_review_mode,
+            controlled_text_review=controlled_text_review_service,
+            validate_baseline=lambda result: extraction_validator.validate(result),
             ocr_provider=ocr_provider,
             raw_ocr_providers=resolved_raw_ocr_providers_tuple,
+            reuse_saved_ocr=resolved_settings.ocr_reuse_saved_artifacts,
+            ocr_readiness=(
+                resolved_raw_ocr_provider
+                if isinstance(resolved_raw_ocr_provider, OCRReadinessProbe)
+                else None
+            ),
             ocr_comparison_service=ocr_comparison_service,
             targeted_reread_mode=resolved_settings.memory_targeted_reread_mode,
+            pattern_mode=resolved_settings.memory_pattern_mode,
+            pattern_validation_tenants=resolved_settings.memory_pattern_validation_tenants,
+            pattern_release_objects=resolved_settings.memory_pattern_release_objects,
+            release_reader=shared_publication_runtime,
+            accuracy_publication=release_verification_service,
+            run_evidence=isolated_extraction_binding_service,
+            benefit_repository=benefit_evidence_repository,
+            example_index_repository=reviewed_example_repository,
+            runtime_model_version=vision_model_version.value,
+            runtime_prompt_version=resolved_settings.vision_prompt_version,
             batch_repository=invoice_batch_repository,
             document_repository=business_repository,
             batch_min_width=resolved_settings.validation_min_width,
             batch_min_height=resolved_settings.validation_min_height,
             batch_min_clarity=resolved_settings.validation_min_clarity,
+            model_call_recorder=model_call_recorder,
             prompt_context_budget=PromptContextBudget(
                 max_examples_total=resolved_settings.vision_prompt_max_examples_total,
                 max_examples_per_region=(resolved_settings.vision_prompt_max_examples_per_region),
@@ -1427,6 +1759,34 @@ def build_container(
                 example_retrieval=example_retrieval_service,
                 leakage_repository=SQLAlchemyMemoryBenefitLeakageRepository(business_engine),
                 field_semantic_catalog=field_semantic_catalog,
+                artifacts=artifact_service,
+                codec=extraction_codec,
+                integrity_verifier=index_integrity_verifier,
+                runtime_policy_versions={
+                    "image_preprocessing_policy_digest": sha256(
+                        repr(
+                            (
+                                "image-preprocessing-v1",
+                                resolved_settings.image_preprocessing_enabled,
+                                resolved_settings.image_preprocessing_contrast,
+                                resolved_settings.image_preprocessing_sharpness,
+                            )
+                        ).encode()
+                    ).hexdigest(),
+                    "field_binding_policy_digest": sha256(
+                        repr(
+                            sorted(
+                                asdict(
+                                    _build_field_semantic_binding_policy(resolved_settings),
+                                ).items()
+                            )
+                        ).encode()
+                    ).hexdigest(),
+                    "field_pattern_model_version": resolved_settings.field_label_matching_model,
+                    "field_pattern_prompt_version": (
+                        resolved_settings.field_label_matching_prompt_version
+                    ),
+                },
                 runtime_versions={
                     "schema_version": resolved_settings.invoice_schema_version,
                     "model_version": vision_model_version.value,
@@ -1458,10 +1818,20 @@ def build_container(
             ),
         )
     )
+    admission_alias_learning_service = AdmissionAliasLearningService(
+        business_repository,
+        business_repository,
+        extraction_codec,
+        InvoiceExtraction,
+        field_alias_learning_service,
+        artifact_service,
+        recovery_repository=business_repository,
+    )
     memory_admission_service = MemoryAdmissionService(
         recovery_repository=business_repository,
         extraction_codec=extraction_codec,
         generation_service=reviewed_example_generation_service,
+        admission_alias_learning=admission_alias_learning_service,
         example_repository=reviewed_example_repository,
         admission_repository=memory_admission_repository,
         conflict_repository=memory_conflict_repository,
@@ -1482,9 +1852,85 @@ def build_container(
         mandatory_business_rules=(resolved_settings.memory_admission_mandatory_business_rules),
         field_business_rules=resolved_settings.memory_admission_field_business_rules,
         projection_service=example_index_projection_service,
+        model_call_recorder=model_call_recorder,
     )
 
+    from invoice_intelligence.application.services.review_revisions import ReviewRevisionService
+    from invoice_intelligence.infrastructure.persistence.sqlalchemy_review_revisions import (
+        SQLAlchemyReviewRevisionRepository,
+    )
+
+    correction_applier = PydanticHumanCorrectionApplier(
+        schema_version=resolved_settings.invoice_schema_version,
+        vendor_feature_fields=resolved_settings.correction_vendor_feature_fields,
+        template_feature_fields=resolved_settings.correction_template_feature_fields,
+    )
+    review_revision_service = ReviewRevisionService(
+        repository=SQLAlchemyReviewRevisionRepository(business_engine),
+        queries=business_repository,
+        documents=business_repository,
+        recoveries=business_repository,
+        admissions=memory_admission_service,
+        codec=extraction_codec,
+        applier=correction_applier,
+        validator=extraction_validator,
+        binding=field_semantic_binding_service,
+        artifacts=artifact_service,
+        schema=InvoiceExtraction,
+    )
+
+    source_revalidation_service = SourceRevalidationService(
+        business_repository,
+        business_repository,
+        memory_admission_repository,
+        artifact_service,
+        field_semantic_catalog,
+        field_semantic_projection_repository,
+        field_semantic_binding_service,
+        ocr_comparison_service,
+        extraction_codec,
+        InvoiceExtraction,
+        local_providers=(
+            resolved_settings.embedding_provider == "local"
+            and resolved_settings.reranking_provider == "local"
+        ),
+        preview_verifier=(
+            field_semantic_index_projection_service.verified_index_digest
+            if field_semantic_index_projection_service is not None
+            else None
+        ),
+        final_gate=lambda payload, path: any(
+            decision.field_path == path and decision.route.value == "accepted"
+            for decision in extraction_validator.validate(
+                extraction_codec.load(payload, InvoiceExtraction)
+            ).field_decisions
+        ),
+    )
+    reviewed_source_validation_service.attach_revalidation_loader(source_revalidation_service.load)
     memory_governance_service = MemoryGovernanceService(
+        admission_alias_learning=admission_alias_learning_service,
+        source_evidence=SourceEvidenceRevisionService(
+            business_repository,
+            business_repository,
+            memory_admission_repository,
+            artifact_service,
+            reviewed_source_validation_service,
+            CurrentEvidencePatternSource(
+                business_repository,
+                business_repository,
+                field_semantic_catalog,
+                output_schema=InvoiceExtraction,
+                reviewed_sources=reviewed_source_validation_service,
+                index_manifests=pattern_index_manifest_service,
+                schema_copies=reviewed_example_repository,
+            ),
+            revalidation=source_revalidation_service,
+            alias_candidates=field_alias_candidate_repository,
+            value_revision_codec=extraction_codec,
+            value_revision_schema=InvoiceExtraction,
+            value_revision_admissions=memory_admission_service,
+            value_revision_schema_version=resolved_settings.invoice_schema_version,
+        ),
         example_repository=reviewed_example_repository,
         governance_repository=governance_repository,
         telemetry_repository=governance_repository,
@@ -1494,6 +1940,8 @@ def build_container(
         admission_repository=memory_admission_repository,
         conflict_repository=memory_conflict_repository,
         field_alias_candidate_repository=field_alias_candidate_repository,
+        extraction_result_repository=business_repository,
+        document_repository=business_repository,
         field_alias_learning_service=field_alias_learning_service,
         field_semantic_catalog=field_semantic_catalog,
         admission_policy_version=resolved_settings.memory_admission_policy_version,
@@ -1504,6 +1952,18 @@ def build_container(
         ocr_metrics_repository=ocr_telemetry,
         field_semantic_projection_service=field_semantic_index_projection_service,
         alias_annotation_repository=alias_annotation_repository,
+        evaluation_dataset_repository=evaluation_repository,
+        evaluation_model_version=vision_model_version.value,
+        evaluation_prompt_version=resolved_settings.vision_prompt_version,
+        field_binding_policy_version=(resolved_settings.field_semantic_binding_policy_version),
+        model_call_recorder=model_call_recorder,
+        accuracy_publication=release_verification_service,
+        accuracy_release_objects=resolved_settings.memory_pattern_release_objects,
+        release_reader=shared_publication_runtime,
+        accuracy_gold=memory_gold_service,
+        accuracy_validator=extraction_validator,
+        accuracy_codec=extraction_codec,
+        accuracy_pattern_mode=resolved_settings.memory_pattern_mode,
     )
 
     capability_bindings: tuple[tuple[object | None, ProviderCapability], ...] = (
@@ -1527,38 +1987,173 @@ def build_container(
 
     batch_detector = (
         QwenInvoiceSegmentationProvider(
-            qwen_client, qwen_payload_guard, resolved_settings.qwen_vision_model,
+            qwen_client,
+            qwen_payload_guard,
+            resolved_settings.qwen_vision_model,
         )
-        if qwen_client is not None and qwen_payload_guard is not None
+        if qwen_client is not None
+        and qwen_payload_guard is not None
         and resolved_settings.vision_provider == "qwen"
         else None
     )
+    queued_extraction_service = ExtractionWorkflowService(
+        None,
+        business_repository,
+        business_repository,
+        business_repository,
+        extraction_queue=extraction_queue_repository,
+        isolated_bindings=isolated_extraction_binding_service,
+        execution_optimization=execution_optimization_service,
+    )
+    catalog_accuracy_validation_service = CatalogAccuracyValidationService(
+        retry_queue=extraction_queue_repository,
+        gold=memory_gold_service,
+        projection=field_semantic_index_projection_service,
+        aliases=field_alias_learning_service,
+        artifacts=artifact_service,
+        queries=business_repository,
+        idempotency=business_repository,
+        extraction=queued_extraction_service,
+        accuracy=accuracy_publication_service,
+        validator=extraction_validator,
+        codec=extraction_codec,
+        audit=governance_repository,
+        model_calls=model_call_repository,
+        ocr_readiness=(
+            resolved_raw_ocr_provider
+            if isinstance(resolved_raw_ocr_provider, OCRReadinessProbe)
+            else None
+        ),
+    )
+    memory_accuracy_validation_service = MemoryAccuracyValidationService(
+        retry_queue=extraction_queue_repository,
+        gold=memory_gold_service,
+        projection=example_index_projection_service,
+        semantics=field_semantic_index_projection_service,
+        manifests=pattern_index_manifest_service,
+        aliases=field_alias_learning_service,
+        artifacts=artifact_service,
+        queries=business_repository,
+        idempotency=business_repository,
+        extraction=queued_extraction_service,
+        accuracy=accuracy_publication_service,
+        validator=extraction_validator,
+        codec=extraction_codec,
+        audit=governance_repository,
+        model_calls=model_call_repository,
+        ocr_readiness=(
+            resolved_raw_ocr_provider
+            if isinstance(resolved_raw_ocr_provider, OCRReadinessProbe)
+            else None
+        ),
+    )
+    paired_index_publication_service = PairedIndexPublicationService(
+        release_verification_service,
+        field_semantic_index_projection_service,
+        example_index_projection_service,
+        business_repository,
+        artifact_service,
+    )
+    catalog_publication_service = CatalogPublicationService(
+        learning=field_alias_learning_service,
+        semantics=field_semantic_index_projection_service,
+        accuracy=accuracy_publication_service,
+        validation=catalog_accuracy_validation_service,
+        paired=paired_index_publication_service,
+        idempotency=business_repository,
+        release_objects=resolved_settings.memory_pattern_release_objects,
+        runtime=catalog_publication_runtime or shared_publication_runtime,
+        patterns=example_index_projection_service,
+        manifests=pattern_index_manifest_service,
+        memory_validation=memory_accuracy_validation_service,
+        cost_limits=(
+            {
+                "validation_runs": 1,
+                "vision_requests_per_operation": 3,
+                "text_requests_per_operation": 3,
+                "publication_total_requests": (
+                    resolved_settings.catalog_publication_total_request_limit
+                ),
+            }
+            if resolved_settings.vision_provider == "qwen"
+            and resolved_settings.embedding_provider == "local"
+            else None
+        ),
+        budget_repository=model_call_repository,
+        source_revalidation=source_revalidation_service,
+        execution_optimization=execution_optimization_service,
+        release_verifier=release_verification_service,
+        index_models=SimpleNamespace(
+            schema_version=resolved_settings.invoice_schema_version,
+            dense_model_version=resolved_dense_model_version,
+            sparse_model_version=resolved_sparse_model_version,
+            rerank_model_version=resolved_rerank_model_version,
+            prompt_version=PromptVersion(resolved_settings.vision_prompt_version),
+        ),
+    )
     invoice_batch_service = InvoiceBatchService(
         invoice_batch_repository,
-        ingestion_service, business_repository, file_storage,
-        document_processor, limits, batch_detector,
-        ExtractionWorkflowService(
-            None, business_repository, business_repository, business_repository,
-            extraction_queue=extraction_queue_repository,
-        ),
+        ingestion_service,
+        business_repository,
+        file_storage,
+        document_processor,
+        limits,
+        batch_detector,
+        queued_extraction_service,
         raw_ocr=resolved_raw_ocr_provider,
         min_width=resolved_settings.validation_min_width,
         min_height=resolved_settings.validation_min_height,
         min_clarity=resolved_settings.validation_min_clarity,
+        model_call_recorder=model_call_recorder,
     )
     field_alias_annotation_service = FieldAliasAnnotationService(
         repository=alias_annotation_repository,
-        business_repository=business_repository, storage=file_storage,
+        business_repository=business_repository,
+        storage=file_storage,
         document_repository=business_repository,
-        processor=document_processor, limits=limits, catalog=field_semantic_catalog,
-        learning=field_alias_learning_service, candidates=field_alias_candidate_repository,
-        aliases=field_alias_repository, schema_version=resolved_settings.invoice_schema_version,
+        processor=document_processor,
+        limits=limits,
+        catalog=field_semantic_catalog,
+        learning=field_alias_learning_service,
+        candidates=field_alias_candidate_repository,
+        aliases=field_alias_repository,
+        schema_version=resolved_settings.invoice_schema_version,
         raw_ocr=resolved_raw_ocr_provider,
         vision=extraction_service,
         model_version=f"{resolved_settings.vision_provider}:{resolved_settings.vision_prompt_version}",
         projection=field_semantic_index_projection_service,
+        model_call_recorder=model_call_recorder,
+    )
+    legacy_catalog = FieldSemanticCatalog(
+        schema_reader=correction_scope_resolver,
+        alias_repository=field_alias_repository,
+        output_schema=InvoiceExtraction,
+        schema_version="4.0.0",
+        base_catalog_version=FieldSemanticCatalogVersion("field-semantics-base-v4"),
+    )
+    schema_preparation = SchemaPublicationPreparationService(
+        examples=reviewed_example_repository,
+        copies=reviewed_example_repository,
+        admissions=memory_admission_repository,
+        queries=business_repository,
+        documents=business_repository,
+        artifacts=artifact_service,
+        aliases=field_alias_repository,
+        learning=field_alias_learning_service,
+        legacy_source=CurrentEvidencePatternSource(
+            business_repository,
+            business_repository,
+            legacy_catalog,
+            output_schema=InvoiceExtraction,
+            reviewed_sources=reviewed_source_validation_service,
+        ),
+        gold=memory_gold_service,
+        quality=memory_quality_validator,
+        codec=extraction_codec,
+        runtime_versions=publication_runtime,
     )
     return ApplicationContainer(
+        review_revision_service=review_revision_service,
         settings=resolved_settings,
         file_storage=file_storage,
         document_access_service=document_access_service,
@@ -1566,6 +2161,17 @@ def build_container(
         invoice_batch_service=invoice_batch_service,
         vision_extraction_service=extraction_service,
         business_repository=business_repository,
+        reviewed_source_validation_service=reviewed_source_validation_service,
+        pattern_index_manifest_service=pattern_index_manifest_service,
+        accuracy_publication_service=accuracy_publication_service,
+        catalog_accuracy_validation_service=catalog_accuracy_validation_service,
+        memory_accuracy_validation_service=memory_accuracy_validation_service,
+        paired_index_publication_service=paired_index_publication_service,
+        catalog_publication_service=catalog_publication_service,
+        catalog_publication_runtime=shared_publication_runtime,
+        schema_publication_preparation_service=schema_preparation,
+        isolated_extraction_binding_service=isolated_extraction_binding_service,
+        execution_optimization_service=execution_optimization_service,
         extraction_queue_repository=extraction_queue_repository,
         invoice_batch_repository=invoice_batch_repository,
         review_task_repository=review_task_repository,
@@ -1588,11 +2194,7 @@ def build_container(
         memory_admission_service=memory_admission_service,
         extraction_validator=extraction_validator,
         extraction_state_codec=extraction_codec,
-        correction_applier=PydanticHumanCorrectionApplier(
-            schema_version=resolved_settings.invoice_schema_version,
-            vendor_feature_fields=resolved_settings.correction_vendor_feature_fields,
-            template_feature_fields=resolved_settings.correction_template_feature_fields,
-        ),
+        correction_applier=correction_applier,
         correction_memory_service=correction_memory_service,
         reviewed_example_generation_service=reviewed_example_generation_service,
         example_index_projection_service=example_index_projection_service,
@@ -1609,8 +2211,15 @@ def build_container(
         memory_gold_service=memory_gold_service,
         memory_benefit_batch=memory_benefit_batch,
         promotion_candidate_service=promotion_candidate_service,
+        evaluation_evidence_diagnostics=EvaluationEvidenceDiagnostics(
+            artifact_service,
+            extraction_codec,
+            extraction_validator,
+        ),
         governance_repository=governance_repository,
         qwen_client=qwen_client,
+        model_call_recorder=model_call_recorder,
+        model_effectiveness_service=model_effectiveness_service,
         privacy_telemetry=privacy_telemetry,
         authorization_policy=authorization_policy,
         auth_context_provider=auth_context_provider,
@@ -1690,19 +2299,24 @@ def build_harness_worker_service(
                 metrics=MetricsHarnessObservability(),
             ),
             facts=container.code_harness_fact_repository,
+            model_call_recorder=container.model_call_recorder,
         )
     )
     return HarnessWorkerService(
         repository=container.code_harness_task_repository,
         workflow=workflow,
         config=HarnessWorkerConfig(worker_id=worker_id),
+        model_call_recorder=container.model_call_recorder,
         postmortems=container.code_harness_postmortem_repository,
     )
 
 
 def build_evaluation_worker_service(
-    engine: Engine, settings: Settings,
-    *, memory_benefit_batch: MemoryBenefitBatchService | None = None,
+    engine: Engine,
+    settings: Settings,
+    *,
+    memory_benefit_batch: MemoryBenefitBatchService | None = None,
+    model_call_recorder: ModelCallRecorder | None = None,
 ) -> tuple[EvaluationJobService, SQLAlchemyEvaluationJobRepository]:
     """仅在隔离 Runner 凭据完整时启用 Suite 执行；报告写入 PostgreSQL。"""
 
@@ -1710,7 +2324,11 @@ def build_evaluation_worker_service(
     if settings.evaluation_runner_endpoint is None:
         if settings.evaluation_runner_token_file:
             raise ValueError("Evaluation Runner configuration is incomplete")
-        return EvaluationJobService(jobs, memory_benefit_batch=memory_benefit_batch), jobs
+        return EvaluationJobService(
+            jobs,
+            memory_benefit_batch=memory_benefit_batch,
+            model_call_recorder=model_call_recorder,
+        ), jobs
     if settings.evaluation_runner_token_file is None:
         raise ValueError("Evaluation Runner requires a token file")
     token = settings.evaluation_runner_token_file.read_text(encoding="utf-8").strip()
@@ -1739,6 +2357,7 @@ def build_evaluation_worker_service(
         dataset_repository=dataset_repository,
         suite_evaluation=suite_evaluation,
         memory_benefit_batch=memory_benefit_batch,
+        model_call_recorder=model_call_recorder,
         suite_run_timeout_seconds=settings.evaluation_suite_timeout_seconds,
     )
     return service, jobs
@@ -1848,6 +2467,44 @@ def _build_example_retrieval_policy(settings: Settings) -> HybridRetrievalPolicy
     )
 
 
+def build_reviewed_run_recovery_service(
+    container: ApplicationContainer,
+    runner: Any,
+) -> Any:
+    from invoice_intelligence.application.services.review_tasks import (
+        ReviewTaskService,
+        ReviewTaskServiceConfig,
+    )
+    from invoice_intelligence.application.services.reviewed_run_recovery import (
+        ReviewedRunRecoveryService,
+    )
+
+    tasks = ReviewTaskService(
+        repository=container.review_task_repository,
+        workflow_service=ExtractionWorkflowService(
+            runner,
+            container.business_repository,
+            container.business_repository,
+            container.business_repository,
+            execution_optimization=container.execution_optimization_service,
+        ),
+        config=ReviewTaskServiceConfig(
+            default_lease_seconds=container.settings.review_task_default_lease_seconds,
+            maximum_lease_seconds=container.settings.review_task_maximum_lease_seconds,
+        ),
+    )
+    return ReviewedRunRecoveryService(
+        runner=runner,
+        queries=container.business_repository,
+        documents=container.business_repository,
+        recoveries=container.business_repository,
+        review_tasks=tasks,
+        task_repository=container.review_task_repository,
+        bindings=container.isolated_extraction_binding_service,
+        artifacts=container.isolated_extraction_binding_service.artifacts,
+    )
+
+
 def build_workflow_dependencies(
     container: ApplicationContainer,
 ) -> WorkflowDependencies[InvoiceExtraction]:
@@ -1870,10 +2527,12 @@ def build_workflow_dependencies(
         memory_admission_service=container.memory_admission_service,
         field_semantic_binding_service=container.field_semantic_binding_service,
         reviewed_example_context_provider=container.example_retrieval_service,
+        isolated_bindings=container.isolated_extraction_binding_service,
         retrieval_telemetry_repository=container.governance_repository,
         correction_context_limit=container.settings.correction_context_limit,
         memory_recovery_lease_seconds=(container.settings.memory_admission_worker_lease_seconds),
         privacy_telemetry=container.privacy_telemetry,
+        model_call_recorder=container.model_call_recorder,
     )
 
 
@@ -1889,7 +2548,10 @@ async def open_invoice_workflow_runner(
 
     dependencies = build_workflow_dependencies(container)
     async with open_checkpointer(container.settings) as checkpointer:
-        graph = build_invoice_workflow(dependencies, checkpointer)
+        guarded = FencedCheckpointSaver(
+            checkpointer, container.business_repository.checkpoint_write_scope
+        )
+        graph = build_invoice_workflow(dependencies, guarded)
         yield InvoiceWorkflowRunner(graph)
 
 
@@ -1909,6 +2571,9 @@ async def open_extraction_workflow_service(
             privacy_telemetry=container.privacy_telemetry,
             extraction_queue=(
                 container.extraction_queue_repository
-                if container.settings.extraction_async_enabled else None
+                if container.settings.extraction_async_enabled
+                else None
             ),
+            isolated_bindings=container.isolated_extraction_binding_service,
+            execution_optimization=container.execution_optimization_service,
         )

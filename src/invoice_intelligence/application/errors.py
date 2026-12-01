@@ -142,6 +142,14 @@ class ResourceConflictError(ApplicationServiceError):
     """The request conflicts with immutable or current resource state."""
 
 
+class ExtractionLeaseLostError(ResourceConflictError):
+    """执行者已失去可信租约，不得写业务事实或产生终态checkpoint。"""
+
+
+class EvaluationCheckpointError(ResourceConflictError):
+    """评估检查点契约不兼容，停止执行且不重试。"""
+
+
 class IdempotencyConflictError(ResourceConflictError):
     """An idempotency key was reused with a different request."""
 

@@ -75,6 +75,7 @@ async def _run() -> None:
         extraction_codec=container.extraction_state_codec,
         output_schema=InvoiceExtraction,
         privacy_telemetry=container.privacy_telemetry,
+        model_call_recorder=container.model_call_recorder,
     )
     try:
         await worker.run(stop_event)

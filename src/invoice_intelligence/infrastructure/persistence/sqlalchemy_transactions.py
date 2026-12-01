@@ -127,6 +127,7 @@ class SQLAlchemyTransactionAnalysisRepository:
                         created_at=candidate.created_at,
                     )
                 )
+            session.flush()
             session.add(
                 TransactionAnalysisRow(
                     analysis_id=assessment.assessment_id,
@@ -232,9 +233,11 @@ class SQLAlchemyTransactionAnalysisRepository:
                     TransactionAnalysisRow.candidate_id == candidate_id,
                 )
             )
-            return RiskAssessment.model_validate(
-                {**row.assessment_json, "revision": row.revision}
-            ) if row else None
+            return (
+                RiskAssessment.model_validate({**row.assessment_json, "revision": row.revision})
+                if row
+                else None
+            )
 
     async def save_review(
         self, assessment: RiskAssessment, expected_revision: int
@@ -246,11 +249,13 @@ class SQLAlchemyTransactionAnalysisRepository:
     ) -> RiskAssessment:
         with self._sessions.begin() as session:
             changed = session.execute(
-                update(TransactionAnalysisRow).where(
+                update(TransactionAnalysisRow)
+                .where(
                     TransactionAnalysisRow.tenant_id == assessment.tenant_id,
                     TransactionAnalysisRow.candidate_id == assessment.candidate_transaction_id,
                     TransactionAnalysisRow.revision == expected_revision,
-                ).values(
+                )
+                .values(
                     assessment_json=assessment.model_dump(mode="json"),
                     revision=expected_revision + 1,
                     updated_at=datetime.now(UTC),

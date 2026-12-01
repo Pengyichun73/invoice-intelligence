@@ -75,11 +75,21 @@ class EffectivenessScenariosResponse(BaseModel):
 class BenefitMetricsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     passed: bool
+    flow_acceptance_passed: bool = False
+    flow_gate_version: str | None = None
+    single_annotation_case_count: int = 0
     coverage_sufficient: bool
     review_reduction_vs_ocr: float
     correct_field_delta: int
     wrong_auto_passes: int
+    baseline_wrong_auto_passes: int | None = None
+    new_wrong_auto_passes: int | None = None
+    corrected_wrong_auto_passes: int | None = None
     p95_extra_ms: float
+    diagnostic_only: bool = False
+    indexed_source_overlap_case_count: int = 0
+    funnel_counts: dict[str, int] | None = None
+    skip_reason_counts: dict[str, int] | None = None
 
 
 class EffectivenessScenarioResponse(BaseModel):
@@ -91,6 +101,14 @@ class EffectivenessScenarioResponse(BaseModel):
     review_reduction_vs_ocr: float
     correct_field_delta: int
     wrong_auto_passes: int
+    baseline_wrong_auto_passes: int | None = None
+    new_wrong_auto_passes: int | None = None
+    corrected_wrong_auto_passes: int | None = None
+    failed_rule_counts: dict[str, int] | None = None
+    ocr_outcome_counts: dict[str, int] | None = None
+    ocr_binding_status_counts: dict[str, int] | None = None
+    region_reread_applied_count: int | None = None
+    region_reread_attempted_count: int | None = None
     p95_extra_ms: float
     passed: bool
 

@@ -152,7 +152,21 @@ class MemoryEffectivenessService:
             "passed", "coverage_sufficient", "review_reduction_vs_ocr",
             "correct_field_delta", "wrong_auto_passes", "p95_extra_ms",
         )
-        return {key: metrics[key] for key in keys} if all(key in metrics for key in keys) else None
+        if not all(key in metrics for key in keys):
+            return None
+        return {
+            **{key: metrics[key] for key in keys},
+            "flow_acceptance_passed": metrics.get("flow_acceptance_passed") is True,
+            "flow_gate_version": metrics.get("flow_gate_version"),
+            "single_annotation_case_count": metrics.get("single_annotation_case_count", 0),
+            "diagnostic_only": metrics.get("diagnostic_only") is True,
+            "baseline_wrong_auto_passes": metrics.get("baseline_wrong_auto_passes"),
+            "new_wrong_auto_passes": metrics.get("new_wrong_auto_passes"),
+            "corrected_wrong_auto_passes": metrics.get("corrected_wrong_auto_passes"),
+            "indexed_source_overlap_case_count": metrics.get(
+                "indexed_source_overlap_case_count", 0
+            ),
+        }
 
     @staticmethod
     def _benefit_blockers(run: PairedBenefitRun | None) -> tuple[str, ...]:
@@ -160,6 +174,8 @@ class MemoryEffectivenessService:
             return ("paired_gold_run_missing",)
         if run.status != "completed":
             return ("paired_gold_run_incomplete",)
+        if run.metrics.get("diagnostic_only") is True:
+            return run.blocker_codes
         if run.metrics.get("coverage_sufficient") is not True:
             return tuple(sorted({*run.blocker_codes, "paired_coverage_below_minimum"}))
         if run.metrics.get("passed") is not True and not run.blocker_codes:
@@ -176,6 +192,14 @@ class MemoryEffectivenessService:
             "wrong_auto_passes", "p95_extra_ms", "passed",
         )
         payload = {key: scenario[key] for key in keys}
+        payload["baseline_wrong_auto_passes"] = scenario.get("baseline_wrong_auto_passes")
+        payload["new_wrong_auto_passes"] = scenario.get("new_wrong_auto_passes")
+        payload["corrected_wrong_auto_passes"] = scenario.get("corrected_wrong_auto_passes")
+        payload["failed_rule_counts"] = scenario.get("failed_rule_counts")
+        payload["ocr_outcome_counts"] = scenario.get("ocr_outcome_counts")
+        payload["ocr_binding_status_counts"] = scenario.get("ocr_binding_status_counts")
+        payload["region_reread_applied_count"] = scenario.get("region_reread_applied_count")
+        payload["region_reread_attempted_count"] = scenario.get("region_reread_attempted_count")
         dimension = payload["dimension"]
         raw_value = str(payload["value"])
         if dimension == "field_path" and raw_value in InvoiceExtraction.model_fields:
@@ -235,6 +259,12 @@ class MemoryEffectivenessService:
             "targeted_reread", "not_observed", 0,
             ("reread_persistent_evidence_missing",), "window", since, until,
             None, None,
+        ))
+        result.append(EffectivenessStage(
+            "field_binding_paired", "not_observed", 0,
+            ("field_binding_frozen_label_truth_missing",
+             "field_binding_paired_job_unavailable"),
+            "window", since, until, None, None,
         ))
         result.append(EffectivenessStage(
             "paired_benefit",

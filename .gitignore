@@ -23,16 +23,21 @@ __pycache__/
 .coverage
 htmlcov/
 
+.stitch/
+tests/
+
 # Frontend
 frontend/node_modules/
 frontend/dist/
 
 # Build and runtime output
+models/
 build/
 dist/
 logs/
 data/
 artifacts/
+/.taste-skill/
 .data/
 .tmp/
 .test-tmp/
@@ -41,7 +46,9 @@ artifacts/
 pytest-cache-files-*/
 p0-validation-temp/
 .tmp*/
+/.tmp-*
 .test-tmp/
+docs/
 
 # External reference repositories
 /references/

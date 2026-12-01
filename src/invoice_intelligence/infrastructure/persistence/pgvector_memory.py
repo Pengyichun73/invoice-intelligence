@@ -37,8 +37,8 @@ class PgVectorMemoryStore:
     def __init__(self, engine: Engine, dimensions: int) -> None:
         if engine.dialect.name != "postgresql":
             raise ValueError("PgVectorMemoryStore requires PostgreSQL")
-        if dimensions != 1536:
-            raise ValueError("Vector dimensions must match the 1536-column migration")
+        if dimensions != 1024:
+            raise ValueError("Vector dimensions must match the 1024-column migration")
         self._dimensions = dimensions
         self._sessions = sessionmaker(
             bind=engine,
@@ -134,18 +134,15 @@ class PgVectorMemoryStore:
             .join(
                 ReviewedExampleRow,
                 and_(
-                    ReviewedExampleRow.source_event_id
-                    == CorrectionMemorySourceRow.source_event_id,
+                    ReviewedExampleRow.source_event_id == CorrectionMemorySourceRow.source_event_id,
                     ReviewedExampleRow.tenant_id == CorrectionMemoryRow.tenant_id,
                 ),
             )
             .join(
                 MemoryAdmissionRecordRow,
                 and_(
-                    MemoryAdmissionRecordRow.tenant_id
-                    == ReviewedExampleRow.tenant_id,
-                    MemoryAdmissionRecordRow.example_id
-                    == ReviewedExampleRow.example_id,
+                    MemoryAdmissionRecordRow.tenant_id == ReviewedExampleRow.tenant_id,
+                    MemoryAdmissionRecordRow.example_id == ReviewedExampleRow.example_id,
                 ),
             )
             .where(
@@ -172,9 +169,7 @@ class PgVectorMemoryStore:
                         field_path=field_path,
                         schema_version=row_schema_version,
                     )
-                    for document_type, field_path, row_schema_version in session.execute(
-                        statement
-                    )
+                    for document_type, field_path, row_schema_version in session.execute(statement)
                 )
         except SQLAlchemyError as exc:
             raise CorrectionMemoryError("Unable to list correction-memory scopes") from exc
@@ -200,18 +195,15 @@ class PgVectorMemoryStore:
             .join(
                 ReviewedExampleRow,
                 and_(
-                    ReviewedExampleRow.source_event_id
-                    == CorrectionMemorySourceRow.source_event_id,
+                    ReviewedExampleRow.source_event_id == CorrectionMemorySourceRow.source_event_id,
                     ReviewedExampleRow.tenant_id == CorrectionMemoryRow.tenant_id,
                 ),
             )
             .join(
                 MemoryAdmissionRecordRow,
                 and_(
-                    MemoryAdmissionRecordRow.tenant_id
-                    == ReviewedExampleRow.tenant_id,
-                    MemoryAdmissionRecordRow.example_id
-                    == ReviewedExampleRow.example_id,
+                    MemoryAdmissionRecordRow.tenant_id == ReviewedExampleRow.tenant_id,
+                    MemoryAdmissionRecordRow.example_id == ReviewedExampleRow.example_id,
                 ),
             )
             .where(
@@ -249,7 +241,7 @@ class PgVectorMemoryStore:
             with self._sessions.begin() as session:
                 for record in records:
                     memory_id = sha256(
-                        f"correction-memory\0{record.fingerprint}".encode("utf-8")
+                        f"correction-memory\0{record.fingerprint}".encode()
                     ).hexdigest()
                     event = record.event
                     session.execute(

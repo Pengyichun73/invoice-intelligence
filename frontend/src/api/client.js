@@ -1,5 +1,7 @@
 import { accessToken } from '../auth/session.js'
 
+import { goldValidationMessage } from './goldValidation.js'
+
 const STATUS_MESSAGES = {
   400: '请求参数不符合接口要求',
   403: '无权限执行此操作',
@@ -42,10 +44,11 @@ export const INVOICE_FIELDS = Object.freeze({
 })
 
 const VALIDATION_TYPE_MESSAGES = Object.freeze({
-  datetime_from_date_parsing: (label) => `请输入有效的${label}和时间`,
-  datetime_parsing: (label) => `请输入有效的${label}和时间`,
+  datetime_from_date_parsing: (label) => `请输入有效的${label}`,
+  datetime_parsing: (label) => `请输入有效的${label}`,
   date_from_datetime_parsing: (label) => `请输入有效的${label}`,
-  date_from_datetime_inexact: (label) => `请输入不含时间的${label}`,
+  date_from_datetime_inexact: (label) => `请输入有效的${label}`,
+  value_error: (label) => `${label}不符合字段格式`,
   date_parsing: (label) => `请输入有效的${label}`,
   decimal_parsing: (label) => `${label}必须是有效数字`,
   string_type: (label) => `${label}必须是文本`,
@@ -105,6 +108,17 @@ export function displayLabel(value, group = 'status') {
 }
 
 const TEXT_ENUM_LABELS = {
+  'Accuracy publication source not qualified': '正式记忆来源资格已失效；当前提取将使用无记忆路径，请重新开始提取。',
+  'Accuracy publication active versions changed': '正式记忆索引组合已变化；当前提取不会使用旧记忆，请重新开始提取。',
+  'Accuracy publication acceptance required': '正式组合的验收证据不可用或已过期，提取尚未启动；请由管理员恢复并核验发布证据，刷新或重复上传无法解决。',
+  'Isolated Run binding changed': '运行保存的版本与当前有效版本不一致；请由管理员恢复版本及审核处理，无需重复审核字段',
+  'Pattern sealed projection changed': '封存案例索引的投影已变化，记忆放行失效；请由管理员核验索引，不要重复提交审核',
+  'Sealed example index is read-only; register a new index': '已封存案例索引不能追加或重投影；请建立新的非活动索引版本',
+  'Correct action must change the model value: ': '人工修正必须改变原值；原值正确时请选择“明确确认正确”：',
+  'Selected OCR reference conflicts with the reviewed field': '所选 OCR 框与审核字段冲突；空值无需选择值框，请取消选框后提交',
+  'Selected OCR association does not match the reviewed value': '所选 OCR 关联未通过审核值或结构核验，请核对字段、值及来源，或取消可选框关联',
+  'Selected OCR reference does not match the reviewed value': '所选 OCR 框内文字与审核值不一致，请核对或取消选框',
+  'Selected OCR reference is outside the saved current scope': '所选 OCR 框不属于已保存的当前范围，请重新选择或取消选框',
   confirmed_correct: '明确确认正确',
   confirmed_incorrect: '明确确认错误',
   conflicting: '多源结果冲突',
@@ -115,6 +129,12 @@ const TEXT_ENUM_LABELS = {
   insufficient_evidence: '证据不足',
   unresolved: '无法确定',
   unavailable: '服务不可用',
+  'ocr_comparison.layout_evidence_missing': '没有形成可验证的布局关联证据',
+  'ocr_comparison.field_assignment_ambiguous': '同一标签对应多个字段候选',
+  'ocr_comparison.selected_association_unverified': '选中的标签和值框关系未验证',
+  'ocr_comparison.value_position_unresolved': '值框位置无法唯一确定',
+  'ocr_comparison.summary_row_not_unique': '汇总行不唯一',
+  'semantic_context.repeated_header_boundary': '重复表头形成了新的表格边界',
 }
 
 export function localizedText(value) {
@@ -137,7 +157,17 @@ export class ApiError extends Error {
       'Alias already has a governance candidate': 'already_exists',
       'Alias candidate has unresolved competing field mappings': 'unresolved_mapping',
       'Alias collides with a canonical field label and cannot be promoted': 'canonical_collision',
+      'Alias is already a canonical field label': 'canonical_collision',
       'Alias candidate revision is stale': 'stale_revision',
+      'Alias candidate is not eligible for approval': 'wrong_status',
+      'Only pending alias candidates may be rejected': 'wrong_status',
+      'Alias candidate belongs to a different Entity Schema version': 'schema_mismatch',
+      'Alias conflicts with an approved Catalog mapping': 'catalog_conflict',
+      'Current field semantic catalog is empty': 'catalog_unavailable',
+      'Current field semantic catalog has mixed versions': 'catalog_unavailable',
+      'Draft Catalog alias was not persisted': 'catalog_persistence',
+      'Draft Catalog contains a non-approved alias': 'catalog_persistence',
+      'Field alias approval conflicts with current state': 'catalog_persistence',
     }
     this.aliasConflict = status === 409 ? safeAliasReasons[payload?.message] || null : null
     const safeAdmissionReasons = {
@@ -149,8 +179,66 @@ export class ApiError extends Error {
       'Memory admission already has the requested status': 'already_decided',
     }
     this.admissionConflict = status === 409 ? safeAdmissionReasons[payload?.message] || null : null
+    this.goldValidationError = status === 422 ? goldValidationMessage(payload, INVOICE_FIELDS) : null
+    const goldConflicts = {
+      'Annotator already submitted different evidence': '当前账号已有不同标注，请保存为独立修订草稿。',
+      'Gold revision source snapshot changed': '来源标注已变化。您的输入仍保留，请核对最新来源后再保存修订。',
+      'Gold revision source is frozen': '来源已冻结，不能使用未冻结草稿修订入口。',
+      'Gold case binding is fixed': '当前 Gold 的版本绑定已固定，不能更改模板组或版本。',
+      'Gold case already has two annotators': '当前记录已有两份标注，请选择来源并保存独立修订草稿。',
+    }
+    this.goldConflict = status === 409 ? goldConflicts[payload?.message] || null : null
+    const sourceValidationReasons = {
+      'reviewed_source.structure_unverified': '所选值框与标签的结构关联未通过校验，请选择已验证的关联值框。',
+      'reviewed_source.reviewed_value_mismatch': '所选值框与已审核值不一致，请核对当前来源。',
+      'reviewed_source.source_conflict': '当前来源存在真实冲突，不能通过框选解除。',
+      'reviewed_source.source_conflict_unresolved': '旧冲突缺少完整来源引用，暂不能确认或排除，请核对保存证据。',
+    }
+    const sourceRevalidationReasons = {
+      'Source revision reason is required': '请填写非空的来源修订原因，已选框仍保留。',
+      'Source revision target field does not match the reviewed field': '所选目标字段与当前案例不一致，请重新读取案例后核对。',
+      'Selected label reference is not the saved label box': '所选标签框不属于当前保存观察，请重新核对标签框。',
+      'Selected OCR value box is not part of the saved evidence': '所选值框未在当前保存证据中找到，请刷新来源后核对；当前输入仍保留。',
+      'A non-empty reviewed value and OCR value box are required': '空审核值或空 OCR 框不能形成正向来源，请核对当前案例。',
+      'Selected OCR value does not match the reviewed value': '所选值框与已保存审核值不一致；来源修订不能更改审核值，请核对或使用独立值更正。',
+      'Corrected value does not match the Schema field': '更正值不符合当前字段类型，请核对日期、金额或文字格式。',
+      'Corrected value must change the reviewed value': '更正值与原审核值相同，无需重复保存。',
+      'Selected OCR value box does not match the corrected value': '所选保存 OCR 框与更正值不一致，请核对或取消可选框。',
+      'Evidence ID and OCR reference must be supplied together': '来源观察与 OCR 值框引用必须同时有效。',
+      'Evidence observation was not saved for this Run': '所选观察不属于当前 Run 保存证据。',
+      'Source evidence snapshot changed': '数据已发生变化：来源证据快照更新，输入仍保留，请读取最新状态后重新核对。',
+      'A different immutable value revision already exists': '该案例已有另一份独立更正，请查看新案例；不能覆盖已保存更正。',
+      'Source Run must be completed before value revision': '原 Run 尚未完成，当前不能保存独立值更正。',
+      'Source revalidation catalog and semantic index differ': '有效字段目录与语义索引版本不一致，请先完成对应索引的构建和受控发布。',
+      'Source revalidation active semantic index unavailable': '当前没有有效的活动字段语义索引。别名撤销或锁定可能使旧索引失效；请在版本治理核对失效原因，构建并受控发布新版本后再校验，无需重新提取。',
+      'Source revalidation catalog incomplete': '有效字段目录不完整，当前无法重校验。',
+      'Source revalidation saved OCR missing': '缺少保存的完整 OCR，无法重新计算来源关联。',
+      'Source revalidation requires an approved non-empty example': '仅有效、已批准且非空的案例可重新校验来源。',
+      'Source revalidation saved result unavailable': '原始 Run 或原件不可用，无法重新校验。',
+    }
+    const sourcePrefix = 'Source evidence validation blocked: '
+    this.sourceConflict = status === 409 && payload?.message?.startsWith(sourcePrefix)
+      ? sourceValidationReasons[payload.message.slice(sourcePrefix.length)] || '所选来源未通过证据校验，请核对值框、范围和冲突。'
+      : null
+    if ([400, 409, 422].includes(status) && sourceRevalidationReasons[payload?.message]) {
+      this.sourceConflict = sourceRevalidationReasons[payload.message]
+    }
+    const reviewBindingReasons = {
+      'Selected OCR reference does not match the reviewed value': '所选值框文字与本次审核值不一致。可核对后“采用框内值”；若是多框合并或 OCR 文字有误，可“清除选框，保留文字更正”，重新确认字段后保存。来源资格仍需独立复核。',
+      'Selected OCR association does not match the reviewed value': '所选关联未通过值及结构校验。请核对标签、值框和本次审核值；也可“清除选框，保留文字更正”后保存，来源资格继续待复核。输入仍保留。',
+      'Selected OCR reference conflicts with the reviewed field': '所选观察存在角色冲突，或该字段为空，不能绑定此值框。请检查目标字段和来源范围。',
+      'Selected OCR box is already assigned to a different field': '该值框已被其他字段有效绑定，不能共享。请核对其他字段关联；不要重复提交同一值框。',
+      'Selected OCR reference is outside the saved current scope': '所选值框不属于当前保存证据范围，请重新选择当前 Run 的值框。',
+    }
+    if (status === 422 && reviewBindingReasons[payload?.message]) this.sourceConflict = reviewBindingReasons[payload.message]
     this.fieldErrors = fieldErrors
     this.traceId = traceId
+    const publicationConflicts = {
+      'Accuracy publication acceptance required': TEXT_ENUM_LABELS['Accuracy publication acceptance required'],
+      'Paired publication required for published index changes': '已有正式发布组合，不能单独切换字段或案例索引。请到字段目录的发布进度，完成配套案例索引、组合验收及受控切换。',
+      'Accuracy publication runtime changed': '验收记录绑定的运行版本与当前要求不一致，请到字段目录的发布进度核对固定版本；不要更改 checksum 或覆盖旧验收。',
+    }
+    this.publicationConflict = status === 409 ? publicationConflicts[payload?.message] || null : null
     this.recovery = code === 'request_timeout'
       ? '服务响应较慢，请稍后重试。'
       : RECOVERY_MESSAGES[status] || '请检查输入后重试；若问题持续，请使用技术关联标识排查。'
@@ -162,6 +250,8 @@ export function errorFeedback(error) {
     return { message: '操作未完成，请稍后重试。', traceId: null }
   }
   const trace = error.traceId ? ` 技术关联标识：${error.traceId}` : ''
+  if (error.publicationConflict) return { message: `${error.publicationConflict}${trace}`, traceId: error.traceId }
+  if (error.sourceConflict) return { message: `${error.sourceConflict}${trace}`, traceId: error.traceId }
   return { message: `${error.message}。${error.recovery}${trace}`, traceId: error.traceId }
 }
 
@@ -206,6 +296,7 @@ export async function apiRequest(path, options = {}) {
   const {
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     signal: externalSignal,
+    responseType = 'json',
     ...fetchOptions
   } = options
   publishRequestActivity(1)
@@ -223,7 +314,7 @@ export async function apiRequest(path, options = {}) {
       removeAbortListener = () => externalSignal.removeEventListener('abort', abort)
     }
   }
-  const timer = setTimeout(() => {
+  const timer = timeoutMs === null ? null : setTimeout(() => {
     timedOut = true
     controller.abort()
   }, timeout)
@@ -246,6 +337,7 @@ export async function apiRequest(path, options = {}) {
       }
       throw new ApiError(0, 'network_unavailable', '无法连接服务端', null, {})
     }
+    if (response.ok && responseType === 'blob') return await response.blob()
     const payload = await response.json().catch(() => null)
     if (response.status === 401 && token && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('invoice:auth-expired'))
@@ -265,7 +357,7 @@ export async function apiRequest(path, options = {}) {
     }
     return payload
   } finally {
-    clearTimeout(timer)
+    if (timer !== null) clearTimeout(timer)
     removeAbortListener?.()
     publishRequestActivity(-1)
   }
@@ -275,14 +367,8 @@ export function get(path, params, options = {}) {
   return apiRequest(`${path}${queryString(params)}`, options)
 }
 
-export async function getBlob(path, signal) {
-  const token = await accessToken()
-  const response = await fetch(path, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    signal,
-  })
-  if (!response.ok) throw new ApiError(response.status, `http_${response.status}`, STATUS_MESSAGES[response.status] || '图片读取失败', null, {})
-  return response.blob()
+export function getBlob(path, signal) {
+  return apiRequest(path, { signal, responseType: 'blob', timeoutMs: 30000 })
 }
 
 export async function write(
@@ -326,16 +412,38 @@ export function fullText(value) {
 
 export function formatDate(value) {
   if (!value) return '未记录'
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return `${value} 00:00:00`
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return String(value)
   const two = (part) => String(part).padStart(2, '0')
   return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`
 }
 
-export function formatFieldValue(fieldPath, value) {
+export function formatCalendarDate(value) {
   if (value === null || value === undefined || value === '') return '未记录'
-  return ['invoice_date', 'bookkeeping_datetime'].includes(fieldPath) ? formatDate(value) : fullText(value)
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date).map(({ type, value: part }) => [type, part]))
+  return `${parts.year}-${parts.month}-${parts.day}`
+}
+
+export function formatInvoiceDate(value) {
+  if (value === null || value === undefined || value === '') return '未记录'
+  const text = String(value)
+  const match = /^(\d{4}-\d{2}-\d{2})(?:$|T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$)/.exec(text)
+  return match ? match[1] : text
+}
+
+export function formatFieldValue(fieldPath, value) {
+  if (value === null) return '空值（NULL）'
+  if (value === undefined || value === '') return '未记录'
+  if (fieldPath === 'invoice_date' || fieldPath === 'bookkeeping_datetime') {
+    return formatInvoiceDate(value)
+  }
+  return fullText(value)
 }
 
 export function formatScore(value) {

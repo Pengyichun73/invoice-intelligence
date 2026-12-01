@@ -5,18 +5,19 @@ from datetime import datetime, timedelta
 from typing import cast
 from uuid import uuid4
 
-from sqlalchemy import Engine, and_, or_, select, update
+from sqlalchemy import Engine, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from ...domain.errors import HarnessError, HarnessErrorCode
-from ...domain.execution import ExecutionBudget, HarnessAttempt, HarnessTask, HarnessTaskStatus
-from ...domain.versions import ExecutionVersionBinding
-from ...application.ports.task_repository import ClaimedHarnessTask, HarnessTaskRepository
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     CodeHarnessAttemptRow,
     CodeHarnessTaskRow,
 )
+
+from ...application.ports.task_repository import ClaimedHarnessTask, HarnessTaskRepository
+from ...domain.errors import HarnessError, HarnessErrorCode
+from ...domain.execution import ExecutionBudget, HarnessAttempt, HarnessTask, HarnessTaskStatus
+from ...domain.versions import ExecutionVersionBinding
 
 
 class SQLAlchemyHarnessTaskRepository(HarnessTaskRepository):
@@ -39,7 +40,11 @@ class SQLAlchemyHarnessTaskRepository(HarnessTaskRepository):
                         CodeHarnessTaskRow.idempotency_key_hash == idempotency_key_hash,
                     )
                 )
-                if existing is None or _task_values(task, idempotency_key_hash)["request_fingerprint"] != existing.request_fingerprint:
+                if (
+                    existing is None
+                    or _task_values(task, idempotency_key_hash)["request_fingerprint"]
+                    != existing.request_fingerprint
+                ):
                     raise HarnessError(HarnessErrorCode.IDEMPOTENCY_CONFLICT) from None
                 return _to_task(existing)
         except SQLAlchemyError as exc:
@@ -310,9 +315,7 @@ class SQLAlchemyHarnessTaskRepository(HarnessTaskRepository):
         try:
             with self._sessions.begin() as session:
                 result = session.execute(
-                    update(CodeHarnessTaskRow)
-                    .where(*conditions)
-                    .values(**values)
+                    update(CodeHarnessTaskRow).where(*conditions).values(**values)
                 )
                 if result.rowcount != 1:
                     raise HarnessError(HarnessErrorCode.LEASE_FENCING_REJECTED)
@@ -339,9 +342,7 @@ def _task_values(task: HarnessTask, idempotency_key_hash: str | None) -> dict[st
         },
         "failure_code": task.failure_code.value if task.failure_code else None,
         "next_stage": task.next_stage,
-        "retry_reason_code": (
-            task.retry_reason_code.value if task.retry_reason_code else None
-        ),
+        "retry_reason_code": (task.retry_reason_code.value if task.retry_reason_code else None),
         "next_attempt_at": task.next_attempt_at,
         "worker_id": None,
         "lease_token": task.lease_token,

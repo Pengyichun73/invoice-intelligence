@@ -3,13 +3,14 @@
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 
-from ...application.ports.harness_observability import (
-    HarnessObservability,
-    validate_stage,
-)
 from invoice_intelligence.application.ports.observability import (
     PrivacyTelemetry,
     TraceStage,
+)
+
+from ...application.ports.harness_observability import (
+    HarnessObservability,
+    validate_stage,
 )
 from .metrics import MetricsHarnessObservability
 

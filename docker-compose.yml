@@ -1,6 +1,7 @@
 name: invoice-intelligence
 
 x-business-db-env: &business-db-env
+  LOCAL_CODEX_API_KEY: "${LOCAL_CODEX_API_KEY:-}"
   INVOICE_INTELLIGENCE_BUSINESS_DATABASE_URL: "postgresql+psycopg://${POSTGRES_BUSINESS_USER:?set POSTGRES_BUSINESS_USER}@postgres:5432/${POSTGRES_BUSINESS_DB:?set POSTGRES_BUSINESS_DB}"
   INVOICE_INTELLIGENCE_BUSINESS_DATABASE_PASSWORD_FILE: /run/secrets/postgres_business_password
   INVOICE_INTELLIGENCE_MILVUS_URI: "http://milvus:19530"
@@ -82,6 +83,7 @@ services:
       INVOICE_INTELLIGENCE_OBJECT_STORAGE_ENDPOINT_URL: ${OBJECT_STORAGE_ENDPOINT_URL:-http://object-storage:9000}
       INVOICE_INTELLIGENCE_OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_APP_ACCESS_KEY:-${MINIO_ROOT_USER:-}}
       INVOICE_INTELLIGENCE_OBJECT_STORAGE_SECRET_KEY_FILE: /run/secrets/object_storage_app_secret_key
+      INVOICE_INTELLIGENCE_MEMORY_GOLD_BUCKET: invoice-gold
       INVOICE_INTELLIGENCE_CHECKPOINT_BACKEND: postgres
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_DSN: "postgresql://${POSTGRES_CHECKPOINT_USER:?set POSTGRES_CHECKPOINT_USER}@postgres-checkpoint:5432/${POSTGRES_CHECKPOINT_DB:?set POSTGRES_CHECKPOINT_DB}"
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_PASSWORD_FILE: /run/secrets/postgres_checkpoint_password
@@ -101,6 +103,7 @@ services:
     environment:
       <<: *business-db-env
       INVOICE_INTELLIGENCE_EXTRACTION_WORKER_ID: "${EXTRACTION_WORKER_ID:-extraction-1}"
+      INVOICE_INTELLIGENCE_MEMORY_GOLD_BUCKET: invoice-gold
       INVOICE_INTELLIGENCE_CHECKPOINT_BACKEND: postgres
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_DSN: "postgresql://${POSTGRES_CHECKPOINT_USER:?set POSTGRES_CHECKPOINT_USER}@postgres-checkpoint:5432/${POSTGRES_CHECKPOINT_DB:?set POSTGRES_CHECKPOINT_DB}"
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_PASSWORD_FILE: /run/secrets/postgres_checkpoint_password
@@ -123,6 +126,7 @@ services:
     env_file: [.env]
     environment:
       <<: *business-db-env
+      INVOICE_INTELLIGENCE_MEMORY_GOLD_BUCKET: invoice-gold
       INVOICE_INTELLIGENCE_CHECKPOINT_BACKEND: postgres
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_DSN: "postgresql://${POSTGRES_CHECKPOINT_USER:?set POSTGRES_CHECKPOINT_USER}@postgres-checkpoint:5432/${POSTGRES_CHECKPOINT_DB:?set POSTGRES_CHECKPOINT_DB}"
       INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_PASSWORD_FILE: /run/secrets/postgres_checkpoint_password
@@ -174,9 +178,14 @@ services:
       INVOICE_INTELLIGENCE_INDEX_PROJECTION_WORKER_ENABLED: "true"
       INVOICE_INTELLIGENCE_INDEX_PROJECTION_WORKER_ID: "${INDEX_PROJECTION_WORKER_ID:?set stable worker id}"
       INVOICE_INTELLIGENCE_INDEX_PROJECTION_WORKER_TENANT_IDS: "${INDEX_PROJECTION_WORKER_TENANT_IDS:?set worker tenant ids}"
+      INVOICE_INTELLIGENCE_FILE_STORAGE_BACKEND: ${FILE_STORAGE_BACKEND:-local}
+      INVOICE_INTELLIGENCE_FILE_STORAGE_ROOT: /var/lib/invoice-intelligence/documents
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_ENDPOINT_URL: ${OBJECT_STORAGE_ENDPOINT_URL:-http://object-storage:9000}
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_APP_ACCESS_KEY:-${MINIO_ROOT_USER:-}}
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_SECRET_KEY_FILE: /run/secrets/object_storage_app_secret_key
     depends_on: {postgres: {condition: service_healthy}, migration: {condition: service_completed_successfully}}
-    secrets: [postgres_business_password]
-    volumes: [./logs:/app/logs]
+    secrets: [postgres_business_password, object_storage_app_secret_key]
+    volumes: [invoice_documents:/var/lib/invoice-intelligence/documents, ./logs:/app/logs]
     healthcheck: {test: [CMD, python, -m, invoice_intelligence.workers.runtime_health, --worker-id-env, INVOICE_INTELLIGENCE_INDEX_PROJECTION_WORKER_ID], interval: 15s, timeout: 5s, retries: 3}
     deploy: {resources: {limits: {cpus: "1.0", memory: 1G}}}
   keycloak:
@@ -286,9 +295,15 @@ services:
     environment:
       <<: *business-db-env
       INVOICE_INTELLIGENCE_EVALUATION_WORKER_ID: "${EVALUATION_WORKER_ID:?set stable worker id}"
+      INVOICE_INTELLIGENCE_FILE_STORAGE_BACKEND: ${FILE_STORAGE_BACKEND:-local}
+      INVOICE_INTELLIGENCE_FILE_STORAGE_ROOT: /var/lib/invoice-intelligence/documents
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_ENDPOINT_URL: ${OBJECT_STORAGE_ENDPOINT_URL:-http://object-storage:9000}
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_APP_ACCESS_KEY:-${MINIO_ROOT_USER:-}}
+      INVOICE_INTELLIGENCE_OBJECT_STORAGE_SECRET_KEY_FILE: /run/secrets/object_storage_app_secret_key
+      INVOICE_INTELLIGENCE_MEMORY_GOLD_BUCKET: invoice-gold
     depends_on: {postgres: {condition: service_healthy}, migration: {condition: service_completed_successfully}}
-    secrets: [postgres_business_password]
-    volumes: [./logs:/app/logs]
+    secrets: [postgres_business_password, object_storage_app_secret_key]
+    volumes: [invoice_documents:/var/lib/invoice-intelligence/documents, ./logs:/app/logs]
     healthcheck: {test: [CMD, python, -m, invoice_intelligence.workers.runtime_health, --worker-id-env, INVOICE_INTELLIGENCE_EVALUATION_WORKER_ID], interval: 15s, timeout: 5s, retries: 3}
     deploy: {resources: {limits: {cpus: "1.0", memory: 1G}}}
   scheduler:

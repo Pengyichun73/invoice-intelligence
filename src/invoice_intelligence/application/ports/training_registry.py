@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
+from invoice_intelligence.domain.training import TrainingRun
 from invoice_intelligence.domain.training_registry import (
     TrainingArtifact,
     TrainingDatasetExport,
@@ -27,9 +28,7 @@ class TrainingProvider(Protocol):
 
 
 class TrainingArtifactReader(Protocol):
-    async def read_and_verify(
-        self, uri: str, *, expected_sha256: str
-    ) -> tuple[int, str]:
+    async def read_and_verify(self, uri: str, *, expected_sha256: str) -> tuple[int, str]:
         """Return byte length and verified SHA-256 without exposing artifact bytes."""
 
         ...
@@ -42,6 +41,7 @@ class TrainingRegistryRepository(Protocol):
         *,
         idempotency_digest: str,
         dataset_export: TrainingDatasetExport,
+        training_run: TrainingRun | None = None,
     ) -> TrainingJob: ...
 
     async def get_job(self, tenant_id: str, job_id: str) -> TrainingJob | None: ...
@@ -62,6 +62,7 @@ class TrainingRegistryRepository(Protocol):
         retry: TrainingJob,
         *,
         idempotency_digest: str,
+        training_run: TrainingRun | None = None,
     ) -> TrainingJob: ...
 
     async def claim_jobs(

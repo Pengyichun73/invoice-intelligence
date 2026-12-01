@@ -18,6 +18,7 @@ from invoice_intelligence.application.errors import (
 from invoice_intelligence.domain.training import (
     ModelArtifact,
     ModelLifecycleStage,
+    TrainingRun,
     TrainingRunStatus,
 )
 from invoice_intelligence.domain.training_registry import (
@@ -29,11 +30,12 @@ from invoice_intelligence.domain.training_registry import (
     TrainingJobStatus,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_model_training import (
-    _artifact_payload as _model_artifact_payload,
-)
-from invoice_intelligence.infrastructure.persistence.sqlalchemy_model_training import (
+    SQLAlchemyModelTrainingRepository,
     _training_run_from_payload,
     _training_run_payload,
+)
+from invoice_intelligence.infrastructure.persistence.sqlalchemy_model_training import (
+    _artifact_payload as _model_artifact_payload,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     ModelArtifactRow,
@@ -61,9 +63,10 @@ class SQLAlchemyTrainingRegistryRepository:
         *,
         idempotency_digest: str,
         dataset_export: TrainingDatasetExport,
+        training_run: TrainingRun | None = None,
     ) -> TrainingJob:
         return await asyncio.to_thread(
-            self._create_job_sync, job, idempotency_digest, dataset_export
+            self._create_job_sync, job, idempotency_digest, dataset_export, training_run
         )
 
     async def get_job(self, tenant_id: str, job_id: str) -> TrainingJob | None:
@@ -96,6 +99,7 @@ class SQLAlchemyTrainingRegistryRepository:
         retry: TrainingJob,
         *,
         idempotency_digest: str,
+        training_run: TrainingRun | None = None,
     ) -> TrainingJob:
         dataset_export = await self.get_dataset_export(source.dataset_export_id)
         if dataset_export is None:
@@ -104,14 +108,13 @@ class SQLAlchemyTrainingRegistryRepository:
             retry,
             idempotency_digest=idempotency_digest,
             dataset_export=dataset_export,
+            training_run=training_run,
         )
 
     async def claim_jobs(
         self, *, worker_id: str, limit: int, lease_seconds: float
     ) -> tuple[TrainingJobLease, ...]:
-        return await asyncio.to_thread(
-            self._claim_jobs_sync, worker_id, limit, lease_seconds
-        )
+        return await asyncio.to_thread(self._claim_jobs_sync, worker_id, limit, lease_seconds)
 
     async def advance(
         self,
@@ -154,6 +157,7 @@ class SQLAlchemyTrainingRegistryRepository:
         job: TrainingJob,
         idempotency_digest: str,
         dataset_export: TrainingDatasetExport,
+        training_run: TrainingRun | None = None,
     ) -> TrainingJob:
         try:
             with self._sessions.begin() as session:
@@ -182,9 +186,7 @@ class SQLAlchemyTrainingRegistryRepository:
                     job.tenant_id not in dataset_row.source_tenant_ids_json
                     or dataset_row.schema_version != job.schema_version
                 ):
-                    raise ResourceConflictError(
-                        "Training dataset does not match tenant and Schema"
-                    )
+                    raise ResourceConflictError("Training dataset does not match tenant and Schema")
                 records = tuple(
                     session.scalars(
                         select(TrainingDatasetRecordRow).where(
@@ -193,8 +195,7 @@ class SQLAlchemyTrainingRegistryRepository:
                     )
                 )
                 hard_negative_count = sum(
-                    len(record.record_json["record"]["hard_negatives"])
-                    for record in records
+                    len(record.record_json["record"]["hard_negatives"]) for record in records
                 )
                 if (
                     dataset_export.record_count != len(records)
@@ -205,6 +206,22 @@ class SQLAlchemyTrainingRegistryRepository:
                         "Dataset export counts do not match immutable records"
                     )
                 export_row = session.get(TrainingDatasetExportRow, dataset_export.export_id)
+                dataset_export_row = session.scalar(
+                    select(TrainingDatasetExportRow).where(
+                        TrainingDatasetExportRow.dataset_key == dataset_key
+                    )
+                )
+                if (
+                    dataset_export_row is not None
+                    and dataset_export_row.export_id != dataset_export.export_id
+                ):
+                    raise ResourceConflictError("Dataset version already has a different export")
+                if training_run is not None:
+                    SQLAlchemyModelTrainingRepository(session.get_bind())._save_training_run_sync(
+                        training_run,
+                        existing_session=session,
+                    )
+                    session.flush()
                 if export_row is None:
                     session.add(_export_row(dataset_export, dataset_key))
                 elif export_row.export_json != _export_payload(dataset_export):
@@ -217,11 +234,20 @@ class SQLAlchemyTrainingRegistryRepository:
                 )
                 row = _job_row(job, idempotency_digest, run_row)
                 session.add(row)
+                session.flush()
                 self._audit(session, job, None, "created", job.requested_by, "created")
             return job
         except (ResourceConflictError,):
             raise
-        except (IntegrityError, SQLAlchemyError, KeyError, TypeError, ValueError) as exc:
+        except IntegrityError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "23505" or getattr(
+                exc.orig, "sqlite_errorname", None
+            ) in {"SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"}:
+                raise ResourceConflictError(
+                    "Training registration changed; read the current job and export"
+                ) from exc
+            raise WorkflowPersistenceError("Training job persistence failed") from exc
+        except (SQLAlchemyError, KeyError, TypeError, ValueError) as exc:
             raise WorkflowPersistenceError("Training job persistence failed") from exc
 
     def _get_job_sync(self, tenant_id: str, job_id: str) -> TrainingJob | None:
@@ -343,9 +369,7 @@ class SQLAlchemyTrainingRegistryRepository:
                 status=status,
                 remote_job_id=remote_job_id or current.remote_job_id,
                 submitted_at=(
-                    now
-                    if status is TrainingJobStatus.SUBMITTED
-                    else current.submitted_at
+                    now if status is TrainingJobStatus.SUBMITTED else current.submitted_at
                 ),
                 started_at=(now if status is TrainingJobStatus.RUNNING else current.started_at),
                 completed_at=completed_at,
@@ -585,12 +609,17 @@ class SQLAlchemyTrainingRegistryRepository:
             provider_artifact_reference=artifact_reference,
             submitted_at=(job.submitted_at or run.submitted_at),
             started_at=(job.started_at or run.started_at),
-            completed_at=(job.completed_at if target in {
-                TrainingRunStatus.SUCCEEDED,
-                TrainingRunStatus.FAILED,
-                TrainingRunStatus.CANCELED,
-                TrainingRunStatus.UNSUPPORTED,
-            } else None),
+            completed_at=(
+                job.completed_at
+                if target
+                in {
+                    TrainingRunStatus.SUCCEEDED,
+                    TrainingRunStatus.FAILED,
+                    TrainingRunStatus.CANCELED,
+                    TrainingRunStatus.UNSUPPORTED,
+                }
+                else None
+            ),
             failure_code=run_failure_code,
         )
         row.status = target.value
@@ -710,8 +739,14 @@ def _job_from_row(row: TrainingJobRow) -> TrainingJob:
     payload = dict(row.job_json)
     payload["status"] = TrainingJobStatus(str(payload["status"]))
     for key in (
-        "created_at", "updated_at", "cancel_requested_at", "next_attempt_at",
-        "lease_expires_at", "submitted_at", "started_at", "completed_at",
+        "created_at",
+        "updated_at",
+        "cancel_requested_at",
+        "next_attempt_at",
+        "lease_expires_at",
+        "submitted_at",
+        "started_at",
+        "completed_at",
     ):
         if payload.get(key) is not None:
             payload[key] = datetime.fromisoformat(str(payload[key]))
@@ -757,10 +792,21 @@ def _artifact_payload(value: TrainingArtifact) -> dict[str, Any]:
 
 def _immutable_job(job: TrainingJob) -> tuple[object, ...]:
     return (
-        job.tenant_id, job.dataset_export_id, job.tenant_scope, job.dataset_id,
-        job.dataset_version, job.schema_version, job.index_version, job.model_version,
-        job.prompt_version, job.provider, job.target_type, job.base_model,
-        job.base_model_version, job.code_version, job.training_run_id,
+        job.tenant_id,
+        job.dataset_export_id,
+        job.tenant_scope,
+        job.dataset_id,
+        job.dataset_version,
+        job.schema_version,
+        job.index_version,
+        job.model_version,
+        job.prompt_version,
+        job.provider,
+        job.target_type,
+        job.base_model,
+        job.base_model_version,
+        job.code_version,
+        job.training_run_id,
     )
 
 

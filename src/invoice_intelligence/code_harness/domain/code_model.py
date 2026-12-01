@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .errors import require_text, require_sha256
+from .errors import require_sha256, require_text
 from .versions import ExecutionVersionBinding
 
 

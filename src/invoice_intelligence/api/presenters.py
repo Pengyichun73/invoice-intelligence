@@ -7,6 +7,7 @@ from invoice_intelligence.api.schemas.memory import (
     EvaluationRunResponse,
     EvaluationVariantResultResponse,
     ExampleEvidenceReferenceResponse,
+    ExampleIndexHealthResponse,
     FieldAliasCandidateResponse,
     FieldAliasDecisionResponse,
     FieldAliasResponse,
@@ -30,6 +31,8 @@ from invoice_intelligence.api.schemas.memory import (
     MemoryAdmissionDetailResponse,
     MemoryAdmissionListResponse,
     MemoryAdmissionResponse,
+    MemoryConflictEvidenceSourceResponse,
+    MemoryConflictEvidenceSummaryResponse,
     MemoryConflictReevaluationTargetResponse,
     MemoryConflictResolutionDecisionResponse,
     MemoryConflictResolutionResultResponse,
@@ -46,6 +49,7 @@ from invoice_intelligence.api.schemas.memory import (
     OCRProviderVersionSummaryResponse,
     PromotionCandidateResponse,
     RetrievalMetricSummaryResponse,
+    SourceEvidenceSummaryResponse,
 )
 from invoice_intelligence.api.schemas.workflows import (
     ExtractionResultEnvelopeResponse,
@@ -60,6 +64,7 @@ from invoice_intelligence.application.ports.business_persistence import (
     ReviewTaskRecord,
 )
 from invoice_intelligence.application.ports.observability import OCRMetricsSummary
+from invoice_intelligence.application.services.example_index_projection import ExampleIndexHealth
 from invoice_intelligence.application.services.field_semantic_index_projection import (
     FieldSemanticIndexHealth,
 )
@@ -77,12 +82,14 @@ from invoice_intelligence.application.services.memory_governance import (
     MemoryAdmissionDetail,
     MemoryAdmissionGovernanceItem,
     MemoryAdmissionPage,
+    MemoryConflictEvidenceSummary,
     MemoryConflictResolutionResult,
     MemoryExamplePage,
     MemoryExampleProjectionPage,
     MemoryFeedbackResult,
     MemoryIndexView,
 )
+from invoice_intelligence.application.services.review_presentation import present_review_request
 from invoice_intelligence.domain.admission import (
     MemoryAdmissionDecision,
     MemoryConflictRecord,
@@ -132,7 +139,9 @@ def present_review(
     return ReviewTaskResponse(
         run_id=record.run_id,
         status=record.status,
-        request=ReviewRequestResponse.model_validate(record.request_payload),
+        request=ReviewRequestResponse.model_validate(
+            present_review_request(record.request_payload)
+        ),
         current_invoice=extraction.invoice,
         version=record.version,
         created_at=record.created_at,
@@ -235,6 +244,7 @@ def present_memory_admission(
         is_valid=example.is_valid,
         status=admission.status,
         current_decision_id=admission.current_decision_id,
+        source_evidence_status=item.source_evidence_status,
         policy_version=admission.policy_version,
         revision=admission.revision,
         created_at=admission.created_at,
@@ -251,7 +261,10 @@ def present_memory_admission_page(
     )
 
 
-def present_memory_conflict(conflict: MemoryConflictRecord) -> MemoryConflictResponse:
+def present_memory_conflict(
+    conflict: MemoryConflictRecord,
+    evidence_summary: MemoryConflictEvidenceSummary | None = None,
+) -> MemoryConflictResponse:
     return MemoryConflictResponse(
         conflict_id=conflict.conflict_id,
         example_ids=conflict.example_ids,
@@ -267,6 +280,52 @@ def present_memory_conflict(conflict: MemoryConflictRecord) -> MemoryConflictRes
         detected_at=conflict.detected_at,
         resolved_at=conflict.resolved_at,
         resolution_decision_id=conflict.resolution_decision_id,
+        evidence_summary=(
+            MemoryConflictEvidenceSummaryResponse(
+                conflict_id=evidence_summary.conflict_id,
+                sources=tuple(
+                    MemoryConflictEvidenceSourceResponse(
+                        candidate_id=item.candidate_id,
+                        canonical_field_path=item.canonical_field_path,
+                        run_id=item.run_id,
+                        document_id=item.document_id,
+                        example_id=item.example_id,
+                        evidence_id=item.evidence_id,
+                        binding_decision_id=item.binding_decision_id,
+                        source_snapshot_checksum=item.source_snapshot_checksum,
+                        observed_label=item.observed_label,
+                        semantic_path=item.semantic_path,
+                        page_number=item.page_number,
+                        label_box=item.label_box,
+                        value_box=item.value_box,
+                        value_summary=item.value_summary,
+                        top1_score=item.top1_score,
+                        top2_score=item.top2_score,
+                        score_margin=item.score_margin,
+                        candidate_field_paths=item.candidate_field_paths,
+                        candidate_scores=item.candidate_scores,
+                        role_support=item.role_support,
+                        role_conflicts=item.role_conflicts,
+                        reason_codes=item.reason_codes,
+                        binding_status=item.binding_status,
+                        document_checksum=item.document_checksum,
+                        source_scope=item.source_scope,
+                        structure_verified=item.structure_verified,
+                        qualification_status=item.qualification_status,
+                        observed_value_type=item.observed_value_type,
+                        original_ocr_label=item.original_ocr_label,
+                        candidate_status=item.candidate_status,
+                    )
+                    for item in evidence_summary.sources
+                ),
+                evidence_available=evidence_summary.evidence_available,
+                next_action=evidence_summary.next_action,
+                snapshot_checksum=evidence_summary.snapshot_checksum,
+                selectable_field_paths=evidence_summary.selectable_field_paths,
+            )
+            if evidence_summary is not None
+            else None
+        ),
     )
 
 
@@ -282,9 +341,7 @@ def present_memory_conflict_resolution(
             conflict_id=decision.conflict_id,
             previous_status=decision.previous_status,
             target_status=decision.target_status,
-            selected_canonical_field_path=(
-                decision.selected_canonical_field_path
-            ),
+            selected_canonical_field_path=(decision.selected_canonical_field_path),
             reviewer_id=decision.reviewer_id,
             reason=decision.reason,
             resolution_note=decision.resolution_note,
@@ -310,8 +367,19 @@ def present_memory_admission_detail(
     detail: MemoryAdmissionDetail,
 ) -> MemoryAdmissionDetailResponse:
     base = present_memory_admission(detail.item).model_dump()
+    from dataclasses import asdict
+
     return MemoryAdmissionDetailResponse(
         **base,
+        approval_policy_version=detail.approval_policy_version,
+        alias_candidate_submission=detail.alias_candidate_submission,
+        source_evidence_summary=(
+            SourceEvidenceSummaryResponse.model_validate(
+                asdict(detail.source_evidence_summary)
+            ).model_dump(mode="json")
+            if detail.source_evidence_summary is not None
+            else None
+        ),
         assessments=tuple(
             MemoryQualityAssessmentResponse(
                 assessment_id=assessment.assessment_id,
@@ -333,9 +401,7 @@ def present_memory_admission_detail(
                 reason_codes=assessment.reason_codes,
                 policy_version=assessment.policy_version,
                 model_version=(
-                    assessment.model_version.value
-                    if assessment.model_version is not None
-                    else None
+                    assessment.model_version.value if assessment.model_version is not None else None
                 ),
                 prompt_version=(
                     assessment.prompt_version.value
@@ -347,12 +413,8 @@ def present_memory_admission_detail(
             )
             for assessment in detail.assessments
         ),
-        decisions=tuple(
-            _present_admission_decision(decision) for decision in detail.decisions
-        ),
-        open_conflicts=tuple(
-            present_memory_conflict(conflict) for conflict in detail.conflicts
-        ),
+        decisions=tuple(_present_admission_decision(decision) for decision in detail.decisions),
+        open_conflicts=tuple(present_memory_conflict(conflict) for conflict in detail.conflicts),
     )
 
 
@@ -364,6 +426,7 @@ def present_memory_admission_decision_result(
         admission=present_memory_admission(result.item),
         decision=_present_admission_decision(result.decision),
         projection_reconciled=result.projection_reconciled,
+        alias_candidate_submission=result.alias_candidate_submission,
         audit_id=audit.audit_id if audit is not None else None,
         resource_version=audit.resource_version if audit is not None else None,
         trace_id=audit.trace_id if audit is not None else None,
@@ -434,9 +497,7 @@ def present_field_semantics(
     page: FieldSemanticGovernancePage,
 ) -> FieldSemanticListResponse:
     return FieldSemanticListResponse(
-        definitions=tuple(
-            _present_field_semantic_definition(item) for item in page.definitions
-        ),
+        definitions=tuple(_present_field_semantic_definition(item) for item in page.definitions),
         alias_candidates=tuple(
             _present_field_alias_candidate(item) for item in page.alias_candidates
         ),
@@ -447,8 +508,11 @@ def present_field_semantics(
 def present_field_semantic_conflicts(
     page: FieldSemanticConflictPage,
 ) -> FieldSemanticConflictListResponse:
+    summaries = {item.conflict_id: item for item in page.evidence_summaries}
     return FieldSemanticConflictListResponse(
-        items=tuple(present_memory_conflict(item) for item in page.items),
+        items=tuple(
+            present_memory_conflict(item, summaries.get(item.conflict_id)) for item in page.items
+        ),
         next_cursor=page.next_cursor,
     )
 
@@ -462,8 +526,7 @@ def present_field_alias_decision(
         alias=_present_field_alias_candidate(result.item),
         promoted_catalog_version=(promoted.value if promoted is not None else None),
         catalog_activation_required=(
-            result.item.candidate.status is FieldAliasStatus.APPROVED
-            and promoted is not None
+            result.item.candidate.status is FieldAliasStatus.APPROVED and promoted is not None
         ),
         audit_id=audit.audit_id if audit is not None else None,
         resource_version=audit.resource_version if audit is not None else None,
@@ -483,6 +546,9 @@ def _present_field_alias_candidate(
         canonical_field_path=candidate.canonical_field_path,
         alias_text=candidate.alias_text,
         normalized_alias=candidate.normalized_alias,
+        context_anchors=tuple(
+            present_field_context_anchor(anchor) for anchor in candidate.context_anchors
+        ),
         policy_version=candidate.policy_version,
         revision=candidate.revision,
         status=candidate.status,
@@ -522,11 +588,9 @@ def _present_field_semantic_definition(
         description=definition.description,
         value_type=definition.value_type,
         aliases=tuple(present_field_alias(item) for item in definition.aliases),
-        negative_aliases=tuple(
-            present_field_alias(item) for item in definition.negative_aliases
-        ),
+        negative_aliases=tuple(present_field_alias(item) for item in definition.negative_aliases),
         context_anchors=tuple(
-            _present_field_context_anchor(item) for item in definition.context_anchors
+            present_field_context_anchor(item) for item in definition.context_anchors
         ),
         catalog_version=definition.catalog_version.value,
         is_valid=definition.is_valid,
@@ -541,16 +605,14 @@ def present_field_alias(alias: FieldAlias) -> FieldAliasResponse:
         is_negative=alias.is_negative,
         status=alias.status,
         is_valid=alias.is_valid,
-        context_anchors=tuple(
-            _present_field_context_anchor(item) for item in alias.context_anchors
-        ),
+        context_anchors=tuple(present_field_context_anchor(item) for item in alias.context_anchors),
         reviewed_by=alias.reviewed_by,
         reviewed_at=alias.reviewed_at,
         review_reason=alias.review_reason,
     )
 
 
-def _present_field_context_anchor(
+def present_field_context_anchor(
     anchor: FieldContextAnchor,
 ) -> FieldContextAnchorResponse:
     return FieldContextAnchorResponse(
@@ -603,7 +665,11 @@ def present_memory_index(view: MemoryIndexView) -> MemoryIndexResponse:
     metrics = view.metrics
     audit = view.audit_event
     return MemoryIndexResponse(
+        effective_memory_mode=view.effective_memory_mode,
+        memory_release_status=view.memory_release_status,
+        source_preflight=view.source_preflight,
         index_version=index.index_version.value,
+        projection_contract=index.projection_contract.value,
         schema_version=index.schema_version,
         dense_model_version=index.dense_model_version.value,
         sparse_model_version=(
@@ -728,6 +794,15 @@ def present_field_semantic_index_health(
     )
 
 
+def present_example_index_health(health: ExampleIndexHealth) -> ExampleIndexHealthResponse:
+    return ExampleIndexHealthResponse(
+        index_version=health.index_version.value,
+        status=health.status,
+        reason_code=health.reason_code,
+        checked_at=health.checked_at,
+    )
+
+
 def present_field_semantic_projection_execution(
     result: FieldSemanticProjectionExecution,
 ) -> FieldSemanticProjectionExecutionResponse:
@@ -775,10 +850,7 @@ def present_evaluation_run(run: EvaluationRun) -> EvaluationRunResponse:
         ),
         variants=run.variants,
         status=run.status,
-        results=tuple(
-            EvaluationVariantResultResponse.model_validate(item)
-            for item in run.results
-        ),
+        results=tuple(EvaluationVariantResultResponse.model_validate(item) for item in run.results),
         promotion_candidates=tuple(
             PromotionCandidateResponse(
                 candidate_id=item.candidate_id,

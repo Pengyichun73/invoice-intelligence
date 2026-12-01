@@ -68,7 +68,11 @@ def _route_after_context(
             )
         )
     )
-    if state["correction_context"] or has_reviewed_examples:
+    if (
+        state["correction_context"]
+        or has_reviewed_examples
+        or state.get("controlled_text_review_requested", False)
+    ):
         return "extract_invoice"
     return "validate_extraction"
 
@@ -93,7 +97,7 @@ def _route_after_correction(
     return "validate_extraction"
 
 
-def build_invoice_workflow(
+def build_invoice_workflow[InvoiceT](
     dependencies: WorkflowDependencies[InvoiceT],
     checkpointer: BaseCheckpointSaver[str],
 ) -> CompiledStateGraph:

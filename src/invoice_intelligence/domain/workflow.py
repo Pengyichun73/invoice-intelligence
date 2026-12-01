@@ -233,10 +233,16 @@ class HumanCorrection:
     reviewer_id: str
     document_type: str | None
     field_bindings: tuple[FieldBindingReviewDecision, ...] = ()
+    review_revision_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.reviewer_id.strip():
             raise ValueError("reviewer_id must not be empty")
+        if self.review_revision_id is not None and (
+            len(self.review_revision_id) != 64
+            or any(c not in "0123456789abcdef" for c in self.review_revision_id)
+        ):
+            raise ValueError("Review revision identity is invalid")
         if self.document_type is not None and not self.document_type.strip():
             raise ValueError("document_type must not be blank")
         if not self.fields and not self.field_bindings:

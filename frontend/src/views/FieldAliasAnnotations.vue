@@ -5,6 +5,7 @@ import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { INVOICE_FIELDS, errorFeedback } from '../api/client.js'
 import { governanceApi } from '../api/governance.js'
+import { useTaskPage } from '../composables/useTaskPage.js'
 
 const sources = ref([])
 const offset = ref(0)
@@ -23,6 +24,7 @@ const error = ref('')
 const message = ref('')
 const canvas = ref(null)
 const draft = reactive({ box: null, observed_label: '', canonical_field_path: '', reason: '' })
+const task = useTaskPage('alias-annotations', () => ({ available: ['select', ...(source.value ? ['labels', 'aliases'] : [])], refs: { runId: source.value?.run_id || null }, blocked: source.value ? '' : '请先选择或查询已完成提取的原件，再读取字段标签与候选映射。' }), async refs => { if (refs.runId && refs.runId !== source.value?.run_id) await openRun(refs.runId) })
 const drawing = ref(null)
 let generation = 0
 let pageGeneration = 0
@@ -145,6 +147,7 @@ async function save() {
     draft.box = null
     draft.observed_label = ''
     draft.reason = ''
+    task.saved()
   } catch (cause) { error.value = errorFeedback(cause).message }
   finally { saving.value = false }
 }
@@ -191,7 +194,7 @@ onBeforeUnmount(() => { generation++; clearTimeout(pollTimer); clearPage() })
 
 <template>
   <div>
-    <PageHeader eyebrow="字段语义" title="字段同义名" description="按发票原件核对可见标签，提交独立的字段映射标注。" />
+    <PageHeader eyebrow="字段治理" title="原件字段标注" description="选择发票原件，核对可见标签及标准字段，再提交映射候选。候选审批后才可用于字段绑定。" />
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
     <div v-if="message" class="alert neutral" role="status">{{ message }}</div>
     <section class="surface alias-source-section">

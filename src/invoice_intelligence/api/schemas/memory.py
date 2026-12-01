@@ -174,6 +174,7 @@ class MemoryAdmissionResponse(BaseModel):
     revision: int
     created_at: datetime
     updated_at: datetime
+    source_evidence_status: str | None = None
 
 
 class MemoryAdmissionListResponse(BaseModel):
@@ -200,6 +201,53 @@ class MemoryConflictResponse(BaseModel):
     detected_at: datetime
     resolved_at: datetime | None
     resolution_decision_id: str | None
+    evidence_summary: "MemoryConflictEvidenceSummaryResponse | None" = None
+
+
+class MemoryConflictEvidenceSourceResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    candidate_id: str
+    canonical_field_path: str
+    run_id: str | None
+    document_id: str | None
+    example_id: str | None
+    evidence_id: str | None
+    binding_decision_id: str | None
+    source_snapshot_checksum: str | None
+    observed_label: str | None
+    semantic_path: str | None
+    page_number: int | None
+    label_box: tuple[int, int, int, int] | None
+    value_box: tuple[int, int, int, int] | None
+    value_summary: str | None
+    top1_score: float | None
+    top2_score: float | None
+    score_margin: float | None
+    candidate_field_paths: tuple[str, ...]
+    candidate_scores: tuple[tuple[str, float], ...]
+    role_support: tuple[str, ...]
+    role_conflicts: tuple[str, ...]
+    reason_codes: tuple[str, ...]
+    binding_status: str
+    document_checksum: str | None = None
+    source_scope: str | None = None
+    structure_verified: bool = False
+    qualification_status: str | None = None
+    observed_value_type: str | None = None
+    original_ocr_label: str | None = None
+    candidate_status: str | None = None
+
+
+class MemoryConflictEvidenceSummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    conflict_id: str
+    sources: tuple[MemoryConflictEvidenceSourceResponse, ...]
+    evidence_available: bool
+    next_action: str
+    snapshot_checksum: str = ""
+    selectable_field_paths: tuple[str, ...] = ()
 
 
 class MemoryConflictResolutionRequest(BaseModel):
@@ -207,6 +255,7 @@ class MemoryConflictResolutionRequest(BaseModel):
 
     reason: str = Field(min_length=1, max_length=2000)
     expected_status: MemoryConflictStatus
+    source_snapshot_checksum: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     selected_canonical_field_path: str | None = Field(
         default=None,
         min_length=1,
@@ -275,9 +324,116 @@ class MemoryConflictResolutionResultResponse(BaseModel):
 
 
 class MemoryAdmissionDetailResponse(MemoryAdmissionResponse):
+    approval_policy_version: str | None = None
     assessments: tuple[MemoryQualityAssessmentResponse, ...]
     decisions: tuple[MemoryAdmissionDecisionResponse, ...]
     open_conflicts: tuple[MemoryConflictResponse, ...]
+    source_evidence_summary: dict[str, PydanticJsonValue] | None = None
+    alias_candidate_submission: dict[str, PydanticJsonValue] | None = None
+
+
+class SourceObservationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evidence_id: str | None = None
+    observed_label: str | None = None
+    original_ocr_label: str | None = None
+    page_number: int | None = None
+    bounding_box: PydanticJsonValue = None
+    current_value_text: str | None = None
+    current_value_box: PydanticJsonValue = None
+    source_scope: str | None = None
+    candidate_field_paths: list[str] = Field(default_factory=list)
+    association_candidates: list[dict[str, PydanticJsonValue]] = Field(default_factory=list)
+    binding_decision: dict[str, PydanticJsonValue] | None = None
+    association_verified: bool = False
+    human_association_confirmed: bool = False
+    current_value_unique: bool = False
+    source_qualification: str | None = None
+    review_ocr_boxes: list[dict[str, PydanticJsonValue]] = Field(default_factory=list)
+    context_observations: list[dict[str, PydanticJsonValue]] = Field(default_factory=list)
+    semantic_context: dict[str, PydanticJsonValue] | None = None
+    role_support: list[str] = Field(default_factory=list)
+    role_conflicts: list[str] = Field(default_factory=list)
+    revision_eligible: bool = False
+    revision_value_references: list[str] = Field(default_factory=list)
+    qualification_status: Literal[
+        "eligible", "needs_source_revision", "blocked", "precheck_passed"
+    ] = "blocked"
+    reason_codes: list[str] = Field(default_factory=list)
+    missing_items: list[str] = Field(default_factory=list)
+    observation_kind: (
+        Literal["search_candidate", "label_only", "value_claim", "unverified_claim"] | None
+    ) = None
+    structure_verified: bool = False
+    structure_references: list[str] = Field(default_factory=list)
+
+
+class SourceEvidenceSummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["eligible", "needs_source_revision", "blocked", "precheck_passed"]
+    reason_codes: tuple[str, ...]
+    run_id: str
+    document_id: str
+    document_checksum: str | None
+    evidence_id: str | None
+    evidence: dict[str, PydanticJsonValue] | None
+    revision_checksum: str | None = None
+    revision_reference: dict[str, PydanticJsonValue] | None = None
+    source_catalog_version: str | None = None
+    validation_catalog_version: str | None = None
+    diagnostics: dict[str, PydanticJsonValue] | None = None
+    observations: tuple[SourceObservationResponse, ...] = ()
+    revision_options: dict[str, PydanticJsonValue] | None = None
+    source_snapshot_checksum: str | None = None
+    revalidation_reference: dict[str, PydanticJsonValue] | None = None
+    publication_status: dict[str, PydanticJsonValue] | None = None
+    qualification_reference: dict[str, PydanticJsonValue] | None = None
+    value_revision_reference: dict[str, PydanticJsonValue] | None = None
+    admission_gate: dict[str, PydanticJsonValue] | None = None
+    source_precheck: dict[str, PydanticJsonValue] | None = None
+
+
+class ValueRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    expected_revision: int = Field(gt=0)
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_snapshot_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    corrected_value: PydanticJsonValue
+    reason: str = Field(min_length=1, max_length=2000)
+    evidence_id: str | None = Field(default=None, min_length=1, max_length=128)
+    ocr_reference: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("reason must not be blank")
+        return value
+
+
+class SourceRevalidationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    expected_revision: int = Field(gt=0)
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_snapshot_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SourceEvidenceRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    expected_revision: int = Field(gt=0)
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence_id: str = Field(min_length=1, max_length=128)
+    target_field_path: str | None = Field(default=None, min_length=1, max_length=128)
+    label_ocr_reference: str | None = Field(default=None, min_length=1, max_length=128)
+    source_snapshot_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    ocr_reference: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class MemoryAdmissionDecisionResultResponse(BaseModel):
@@ -286,6 +442,7 @@ class MemoryAdmissionDecisionResultResponse(BaseModel):
     admission: MemoryAdmissionResponse
     decision: MemoryAdmissionDecisionResponse
     projection_reconciled: bool
+    alias_candidate_submission: dict[str, PydanticJsonValue] | None = None
     audit_id: str | None
     resource_version: str | None
     trace_id: str | None
@@ -372,6 +529,7 @@ class FieldAliasCandidateResponse(BaseModel):
     canonical_field_path: str
     alias_text: str
     normalized_alias: str
+    context_anchors: tuple[FieldContextAnchorResponse, ...] = ()
     policy_version: str
     revision: int = Field(gt=0)
     status: FieldAliasStatus
@@ -444,6 +602,209 @@ class IndexProjectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     limit: int | None = Field(default=None, ge=1, le=500)
+
+
+class AccuracyAcceptanceReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    object_id: str = Field(min_length=1, max_length=128)
+    checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CatalogAccuracyIssueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str = Field(min_length=1, max_length=64)
+    gold_document_id: str = Field(min_length=1, max_length=64)
+    targets: tuple[str, ...] = Field(min_length=1, max_length=18)
+
+
+class CatalogValidationPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    gold_document_id: str = Field(min_length=1, max_length=64)
+    targets: tuple[str, ...] = Field(min_length=1, max_length=18)
+    previous_run_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class CatalogValidationStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    preview_reference: AccuracyAcceptanceReference
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class CatalogValidationCheckResponse(BaseModel):
+    code: str
+    passed: bool
+
+
+class CatalogValidationRetryRequest(CatalogValidationStartRequest):
+    run_id: str = Field(min_length=1, max_length=64)
+    retry_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CatalogValidationFieldResponse(BaseModel):
+    field_path: str
+    display_name: str
+
+
+class ValidationRecoveryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: Literal["validation-baseline-reuse-v1"]
+    reason_code: Literal[
+        "local_postprocessing_failure",
+        "saved_visual_text_request_failure",
+        "saved_visual_retrieval_failure",
+        "reused_visual_text_request_failure",
+    ]
+    previous_run_id: str
+    previous_preview_reference: AccuracyAcceptanceReference
+    failure_evidence_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+    baseline_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+    available_stages: list[Literal["baseline"]]
+    missing_stages: list[Literal["suggestion", "memory"]]
+    reuse_baseline: Literal[True]
+    requires_cost_confirmation: Literal[True]
+
+
+class RepairedValidationStageChecksums(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    baseline: str = Field(pattern=r"^[a-f0-9]{64}$")
+    suggestion: str = Field(pattern=r"^[a-f0-9]{64}$")
+    memory: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RepairedValidationRecoveryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: Literal["validation-contract-repair-reuse-v1"]
+    reason_code: Literal["rejected_pattern_output_after_repair"]
+    repair_contract: Literal["field-pattern-batch-output-v2"]
+    previous_run_id: str
+    previous_preview_reference: AccuracyAcceptanceReference
+    failure_evidence_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+    baseline_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+    parent_stage_checksums: RepairedValidationStageChecksums
+    available_stages: tuple[Literal["baseline"], Literal["suggestion"], Literal["memory"]]
+    missing_stages: list[Literal["suggestion", "memory"]] = Field(max_length=0)
+    recompute_stages: tuple[Literal["suggestion"], Literal["memory"]]
+    reuse_baseline: Literal[True]
+    requires_cost_confirmation: Literal[True]
+
+
+class CatalogValidationResponse(BaseModel):
+    status: Literal[
+        "idle",
+        "ready",
+        "blocked",
+        "running",
+        "review_required",
+        "failed",
+        "acceptance_failed",
+        "ready_to_issue",
+        "issued",
+        "active",
+    ]
+    fields: list[CatalogValidationFieldResponse]
+    checks: list[CatalogValidationCheckResponse]
+    binding: dict[str, PydanticJsonValue] | None = None
+    gold: dict[str, str | None] | None = None
+    targets: list[str] = Field(default_factory=list)
+    preview_reference: AccuracyAcceptanceReference | None = None
+    run_id: str | None = None
+    run_status: str | None = None
+    acceptance_reference: AccuracyAcceptanceReference | None = None
+    failure_code: str | None = None
+    trace_id: str | None = None
+    send_count: int | None = None
+    retry_allowed: bool = False
+    retry_token: str | None = None
+    retry_block_reason: str | None = None
+    retry_failure_code: str | None = None
+    new_attempt_allowed: bool = False
+    previous_run_id: str | None = None
+    attempt_number: int = 1
+    recovery: ValidationRecoveryResponse | RepairedValidationRecoveryResponse | None = None
+    recovery_block_reason: str | None = None
+
+
+class FieldSemanticIndexActivationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evaluation_run_id: str | None = Field(default=None, min_length=1, max_length=256)
+    acceptance_reference: AccuracyAcceptanceReference | None = None
+    reason: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+class CatalogMergeSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_versions: tuple[str, ...] = Field(min_length=1, max_length=100)
+
+
+class CatalogMergeRequest(CatalogMergeSelection):
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class CatalogVersionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    catalog_version: str
+    is_active: bool
+    is_valid: bool
+    approved_alias_count: int
+    created_at: datetime
+    source_alias_ids: tuple[str, ...]
+    activated_at: datetime | None = None
+    publication_status: Literal[
+        "unknown",
+        "active",
+        "included",
+        "partial",
+        "pending",
+        "historical",
+        "empty",
+        "invalid",
+    ] = "unknown"
+    included_alias_count: int = 0
+    pending_alias_count: int = 0
+    active_catalog_version: str | None = None
+    active_index_version: str | None = None
+
+
+class CatalogAliasSourceResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    alias_id: str
+    decision_id: str
+    catalog_version: str
+    document_type: str
+    canonical_field_path: str
+    alias_text: str
+    is_negative: bool
+    normalized_alias: str | None = None
+    context_anchors: tuple[FieldContextAnchorResponse, ...] = ()
+    source_run_id: str | None = None
+    source_document_id: str | None = None
+    source_evidence_id: str | None = None
+
+
+class CatalogMergePreviewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    digest: str
+    sources: tuple[CatalogAliasSourceResponse, ...]
+    projected_alias_count: int
+    conflicts: tuple[str, ...]
+    effective_sources: tuple[CatalogAliasSourceResponse, ...] = ()
+
+
+class CatalogMergeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    catalog_version: str
+    source_digest: str
+    source_alias_ids: tuple[str, ...]
+    source_decision_ids: tuple[str, ...]
+    status: str
 
 
 class FieldSemanticIndexRebuildRequest(BaseModel):
@@ -607,8 +968,12 @@ class RetrievalMetricSummaryResponse(BaseModel):
 
 class MemoryIndexResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    effective_memory_mode: Literal["off", "shadow", "apply"] | None = "shadow"
+    memory_release_status: str = "acceptance_missing"
+    source_preflight: dict[str, PydanticJsonValue] | None = None
 
     index_version: str
+    projection_contract: Literal["legacy_values_v1", "field_pattern_v1"]
     schema_version: str
     dense_model_version: str
     sparse_model_version: str | None
@@ -626,6 +991,12 @@ class MemoryIndexResponse(BaseModel):
     audit_id: str | None = None
     resource_version: str | None = None
     trace_id: str | None = None
+
+
+class IndexVersionListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    versions: tuple[str, ...]
 
 
 class IndexProjectionExecutionResponse(BaseModel):
@@ -660,6 +1031,15 @@ class FieldSemanticIndexResponse(BaseModel):
 
 
 class FieldSemanticIndexHealthResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index_version: str
+    status: Literal["healthy", "inconsistent", "not_ready", "check_failed"]
+    reason_code: str
+    checked_at: datetime
+
+
+class ExampleIndexHealthResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     index_version: str

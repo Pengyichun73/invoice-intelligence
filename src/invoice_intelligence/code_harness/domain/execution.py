@@ -3,9 +3,15 @@
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from hashlib import sha256
 
 from .errors import HarnessErrorCode, require_text
 from .versions import ExecutionVersionBinding
+
+
+def harness_execution_id(task_id: str, attempt_count: int) -> str:
+    """共享历史执行编号规则，使执行事实与修复来源引用保持一致。"""
+    return sha256(f"{task_id}|{attempt_count}".encode()).hexdigest()
 
 
 class HarnessTaskStatus(StrEnum):
@@ -87,14 +93,18 @@ class HarnessTask:
             require_text("retry_reason_code", self.retry_reason_code.value, max_length=64)
         if self.updated_at < self.created_at:
             raise ValueError("updated_at cannot precede created_at")
-        if self.status in TERMINAL_TASK_STATUSES and self.failure_code is None and (
-            self.status is not HarnessTaskStatus.SUCCEEDED
+        if (
+            self.status in TERMINAL_TASK_STATUSES
+            and self.failure_code is None
+            and (self.status is not HarnessTaskStatus.SUCCEEDED)
         ):
             raise ValueError("failed or quarantined tasks require a failure code")
         if self.status is HarnessTaskStatus.SUCCEEDED and self.failure_code is not None:
             raise ValueError("successful tasks cannot carry a failure code")
         lease = (self.lease_token, self.lease_expires_at)
-        if any(value is not None for value in lease) and not all(value is not None for value in lease):
+        if any(value is not None for value in lease) and not all(
+            value is not None for value in lease
+        ):
             raise ValueError("lease fields must be set together")
 
 

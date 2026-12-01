@@ -22,7 +22,53 @@ class ExtractionWorkLease:
     attempt_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class FailedExtractionStart:
+    task_id: str
+    run_id: str
+    attempt_count: int
+    error_code: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FailedPostprocessingExecution:
+    run_id: str
+    evidence_checksum: str
+    reason_code: str = "local_postprocessing_failure"
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedPatternExecution:
+    run_id: str
+    evidence_checksum: str
+
+
 class ExtractionQueueRepository(Protocol):
+    async def completed_pattern_execution(
+        self, tenant_id: str, run_id: str,
+    ) -> CompletedPatternExecution | None:
+        ...
+
+    async def failed_postprocessing_execution(
+        self, tenant_id: str, run_id: str,
+    ) -> FailedPostprocessingExecution | None:
+        ...
+
+    async def failed_transient_execution(self, tenant_id: str, run_id: str) -> bool:
+        ...
+
+    async def failed_access_execution(self, tenant_id: str, run_id: str) -> bool:
+        ...
+
+    async def failed_start(self, tenant_id: str, run_id: str) -> FailedExtractionStart | None:
+        ...
+
+    async def requeue_failed_start(
+        self, tenant_id: str, snapshot: FailedExtractionStart, *, trace_id: str | None,
+    ) -> bool:
+        ...
+
     async def enqueue_start(
         self,
         identity: WorkflowIdentity,

@@ -1,0 +1,3 @@
+# 普通应用层由部署后定向清理；保留pip cache mount，不使用默认全局GC。
+[worker.oci]
+  gc = false
