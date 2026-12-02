@@ -613,6 +613,37 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.batch-upload input[type='file'] {
+  min-width: 0;
+  max-width: min(100%, 320px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  color: var(--muted);
+  background: var(--input-bg);
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.batch-upload input[type='file']::file-selector-button {
+  min-height: 44px;
+  margin-inline-end: 12px;
+  padding: 10px 14px;
+  border: 0;
+  border-inline-end: 1px solid var(--line-strong);
+  border-radius: 7px 0 0 7px;
+  color: var(--text);
+  background: var(--surface-raised);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.batch-upload input[type='file']:hover::file-selector-button {
+  color: var(--accent);
+  background: var(--selected-bg);
+}
 .batch-page-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}
 .batch-page-tabs button{background:transparent;color:inherit;border:0;border-bottom:2px solid transparent;padding:8px 12px;cursor:pointer}
 .batch-page-tabs button.active{border-bottom-color:var(--accent,#20867b);font-weight:600}

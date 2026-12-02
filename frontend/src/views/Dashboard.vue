@@ -194,11 +194,11 @@ onDeactivated(() => loadController?.abort())
       <div class="task-hero-copy">
         <span class="hero-date">{{ today }} · 工作概览</span>
         <h1>发票处理与治理总览</h1>
-        <p>从原件提取到人工审核，集中跟进冲突、准入和案例。以下数量来自当前已读取的记录页，有后续记录时以“+”标记。</p>
-        <div class="hero-actions">
-          <button class="primary-btn hero-primary" @click="go('extraction')"><FileSearch :size="17" />上传并提取发票</button>
-          <button class="text-btn" @click="go('admissions')">查看全部治理任务 <ArrowRight :size="15" /></button>
-        </div>
+        <p>从原件提取到人工审核，集中跟进冲突、准入和案例。</p>
+      </div>
+      <div class="hero-actions">
+        <button class="primary-btn hero-primary" @click="go('extraction')"><FileSearch :size="17" />上传并提取发票</button>
+        <button class="text-btn" @click="go('admissions')">查看全部治理任务 <ArrowRight :size="15" /></button>
       </div>
       <div class="hero-assurance" aria-label="可信处理原则">
         <Sparkles :size="18" />
@@ -230,6 +230,7 @@ onDeactivated(() => loadController?.abort())
         <small>字段语义与证据绑定冲突</small>
       </button>
     </section>
+    <p class="metric-scope">数量来自当前已读取的记录页，有后续记录时以“+”标记。</p>
 
     <section class="dashboard-workspace">
       <div class="surface priority-panel">
@@ -267,6 +268,9 @@ onDeactivated(() => loadController?.abort())
         </footer>
       </aside>
     </section>
-    <section class="task-launcher" aria-label="开始一项任务"><a v-for="[key, task] in tasks" :key="key" :href="workspaceHref({ page: task.page, flow: key, step: task.steps[0].key })" @click="openTask($event, key, task)"><strong>{{ task.label }} <ArrowRight :size="16" aria-hidden="true" /></strong><span>{{ task.description }}</span></a></section>
+    <section class="task-launcher" aria-label="开始一项任务">
+      <h2>开始一项任务</h2>
+      <a v-for="[key, task] in tasks" :key="key" :href="workspaceHref({ page: task.page, flow: key, step: task.steps[0].key })" @click="openTask($event, key, task)"><strong>{{ task.label }} <ArrowRight :size="16" aria-hidden="true" /></strong><span>{{ task.description }}</span></a>
+    </section>
   </div>
 </template>

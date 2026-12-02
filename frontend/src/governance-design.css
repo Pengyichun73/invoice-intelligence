@@ -13,6 +13,27 @@
   border-radius: 8px;
 }
 
+:root[data-theme] .dashboard-page[data-workspace-page='dashboard'] .surface {
+  padding: 24px;
+  border-radius: 12px;
+}
+
+:root[data-theme] [data-workspace-page] .table-wrap th,
+:root[data-theme] [data-workspace-page] .table-scroll th {
+  background: var(--surface-soft);
+  font-weight: 600;
+}
+
+:root[data-theme] [data-workspace-page] tbody tr:hover > td {
+  background: var(--surface-soft);
+}
+
+@media (max-width: 600px) {
+  :root[data-theme] .dashboard-page[data-workspace-page='dashboard'] .surface {
+    padding: 16px;
+  }
+}
+
 :root[data-theme] [data-workspace-page]:not([data-workspace-page='extraction']) > .surface + .surface {
   margin-top: 16px;
 }
@@ -293,25 +314,6 @@
   min-width: 0;
 }
 
-:root[data-theme] [data-workspace-page='dashboard'] .task-hero {
-  margin-bottom: 20px;
-  padding: 24px;
-}
-
-:root[data-theme] [data-workspace-page='dashboard'] .dashboard-workspace {
-  grid-template-columns: minmax(0, 730fr) minmax(0, 398fr);
-  gap: 16px;
-}
-
-:root[data-theme] [data-workspace-page='dashboard'] .task-launcher {
-  margin-top: 24px;
-}
-
-:root[data-theme] [data-workspace-page='dashboard'] .task-metric {
-  padding: 16px;
-  border-radius: 8px;
-}
-
 @media (min-width: 1101px) {
   :root[data-theme] :is([data-workspace-page='alias-annotations'] .alias-document-section, [data-workspace-page='gold'] .gold-preview) {
     position: sticky;
@@ -343,9 +345,6 @@
   }
   :root[data-theme] [data-workspace-page='alias-list'] .alias-row {
     grid-template-columns: minmax(0, 1fr) auto;
-  }
-  :root[data-theme] [data-workspace-page='dashboard'] .task-hero {
-    padding: 16px;
   }
   :root[data-theme] [data-workspace-page='frozen-gold'] .frozen-layout {
     grid-template-columns: minmax(0, 1fr);
