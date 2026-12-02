@@ -9,7 +9,6 @@ import {
   BookOpenCheck,
   Database,
   FileSearch,
-  FileText,
   GitCompareArrows,
   Home,
   Menu,
@@ -375,7 +374,7 @@ function handleAuthExpired() {
     <RequestProgress />
     <aside class="workspace-sidebar" aria-label="工作台侧栏">
       <a class="product-brand" href="#dashboard" aria-label="返回总览" @click="follow($event, 'dashboard')">
-        <span class="brand-symbol"><FileText :size="19" /></span>
+        <img class="brand-symbol" src="/invoice-intelligence.png" alt="" width="34" height="34" />
         <span><strong>发票智能中枢</strong><small>Invoice Intelligence</small></span>
       </a>
       <WorkspaceNavigation :groups="groups" :pages="accessiblePages" :active-key="activeKey" :collapsed="collapsed" @follow="follow" />

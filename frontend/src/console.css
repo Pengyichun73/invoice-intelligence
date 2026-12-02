@@ -53,7 +53,7 @@
 .skip-link { position: fixed; top: -100px; left: 16px; z-index: 300; padding: 12px; background: var(--surface); color: var(--text); }
 .skip-link:focus { top: 12px; }
 :root[data-theme] .global-header { background: var(--surface); border-color: var(--line); backdrop-filter: none; gap: 18px; }
-:root[data-theme] .brand-symbol { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
+:root[data-theme] .brand-symbol { background: transparent; object-fit: contain; box-shadow: none; }
 :root[data-theme] .product-brand { min-width: 210px; }
 :root[data-theme] .product-brand small { color: var(--muted); font-size: 10px; letter-spacing: .08em; }
 :root[data-theme] .primary-navigation button { color: var(--muted); }

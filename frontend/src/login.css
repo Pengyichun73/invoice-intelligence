@@ -7,7 +7,7 @@
 .login-brand strong, .login-brand small { display: block; }
 .login-brand strong { font-size: 15px; font-weight: 650; }
 .login-brand small { margin-top: 2px; color: var(--muted); font-size: 12px; }
-.login-mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; color: var(--accent-ink); background: var(--accent); }
+.login-mark { display: block; flex: 0 0 auto; width: 40px; height: 40px; border-radius: 12px; object-fit: contain; }
 :root[data-theme] .login-theme { width: 44px; height: 44px; padding: 0; flex: 0 0 auto; border-radius: 10px; border-color: var(--line-strong); background: transparent; color: var(--text); }
 .login-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(340px, .85fr); grid-template-areas: 'introduction entry' 'product entry'; gap: 32px 72px; align-items: center; width: 100%; margin: auto 0; padding-block: 24px 32px; animation: login-arrive 500ms var(--login-ease) both; }
 .login-introduction { min-width: 0; grid-area: introduction; }

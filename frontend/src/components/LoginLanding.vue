@@ -13,7 +13,7 @@ defineEmits(['sign-in', 'toggle-theme'])
   <main class="login-page">
     <a class="skip-link" href="#login-entry-title">跳到登录入口</a>
     <header class="login-header">
-      <div class="login-brand"><span class="login-mark"><FileText :size="22" aria-hidden="true" /></span><span><strong>发票智能中枢</strong><small>Invoice Intelligence</small></span></div>
+      <div class="login-brand"><img class="login-mark" src="/invoice-intelligence.png" alt="" width="40" height="40" /><span><strong>发票智能中枢</strong><small>Invoice Intelligence</small></span></div>
       <button class="login-theme" type="button" :aria-label="theme === 'dark' ? '切换浅色主题' : '切换深色主题'" @click="$emit('toggle-theme')"><Sun v-if="theme === 'dark'" :size="19" /><Moon v-else :size="19" /></button>
     </header>
 
