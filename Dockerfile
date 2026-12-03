@@ -12,6 +12,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && python -m pip check
 COPY migrations ./migrations
 COPY alembic.ini ./
+COPY scripts/rebuild-siliconflow-indexes.py ./scripts/rebuild-siliconflow-indexes.py
 COPY docker/entrypoint.sh /usr/local/bin/invoice-entrypoint
 RUN chmod 0755 /usr/local/bin/invoice-entrypoint
 ENTRYPOINT ["invoice-entrypoint"]

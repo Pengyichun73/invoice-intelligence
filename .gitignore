@@ -5,6 +5,8 @@
 !.env.compose.example
 !frontend/.env.acceptance.example
 secrets/*.txt
+secrets/invoice_storage_*
+secrets/invoice_public_*
 deploy/nginx/certs/*.key
 deploy/nginx/certs/*.crt
 deploy/nginx/certs/*.pfx

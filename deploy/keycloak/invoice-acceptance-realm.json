@@ -1,6 +1,10 @@
 {
   "realm": "invoice-acceptance",
   "enabled": true,
+  "loginTheme": "invoice-intelligence",
+  "internationalizationEnabled": true,
+  "supportedLocales": ["zh-Hans", "en"],
+  "defaultLocale": "zh-Hans",
   "registrationAllowed": false,
   "loginWithEmailAllowed": false,
   "roles": {
@@ -19,8 +23,16 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "implicitFlowEnabled": false,
-      "redirectUris": ["http://127.0.0.1:15173/*"],
-      "webOrigins": ["http://127.0.0.1:15173"],
+      "redirectUris": [
+        "http://127.0.0.1:15173/*",
+        "https://invoice.takagihub.online/*",
+        "https://invoice-intelligence-psi.vercel.app/*"
+      ],
+      "webOrigins": [
+        "http://127.0.0.1:15173",
+        "https://invoice.takagihub.online",
+        "https://invoice-intelligence-psi.vercel.app"
+      ],
       "attributes": { "pkce.code.challenge.method": "S256" },
       "protocolMappers": [
         {

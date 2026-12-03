@@ -23,6 +23,7 @@ from invoice_intelligence.infrastructure.qwen.query_rewrite import QwenQueryRewr
 from invoice_intelligence.infrastructure.qwen.reranking import QwenRerankingProvider
 from invoice_intelligence.infrastructure.qwen.vision import QwenVisionExtractionProvider
 from invoice_intelligence.infrastructure.reranking.local_bge import LocalBGERerankingProvider
+from invoice_intelligence.infrastructure.siliconflow import SiliconFlowProvider
 from invoice_intelligence.infrastructure.vision.openai import OpenAIVisionExtractionProvider
 
 
@@ -74,6 +75,11 @@ BUILTIN_PROVIDER_CAPABILITIES = MappingProxyType(
         QwenDenseEmbeddingProvider: _manifest(
             "qwen_embedding",
             ProviderCapability.DENSE_EMBEDDING,
+        ),
+        SiliconFlowProvider: _manifest(
+            "siliconflow",
+            ProviderCapability.DENSE_EMBEDDING,
+            ProviderCapability.RERANKING,
         ),
         QwenRerankingProvider: _manifest(
             "qwen_reranking",

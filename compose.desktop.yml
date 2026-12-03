@@ -1,0 +1,8 @@
+name: invoice-intelligence
+
+include:
+  - path:
+      - docker-compose.yml
+      - compose.local-oidc.yml
+      - compose.desktop.override.yml
+    env_file: .env.compose

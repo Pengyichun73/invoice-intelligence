@@ -1,0 +1,127 @@
+x-remote-application: &remote-application
+  environment: &remote-database-environment
+    INVOICE_INTELLIGENCE_BUSINESS_DATABASE_URL: postgresql+psycopg://${POSTGRES_BUSINESS_USER:?required}@database-tunnel:5432/${POSTGRES_BUSINESS_DB:?required}
+    INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_DSN: postgresql://${POSTGRES_CHECKPOINT_USER:?required}@database-tunnel:5433/${POSTGRES_CHECKPOINT_DB:?required}
+    INVOICE_INTELLIGENCE_POSTGRES_CHECKPOINT_PASSWORD_FILE: /run/secrets/postgres_checkpoint_password
+  secrets: [postgres_checkpoint_password]
+
+services:
+  database-tunnel:
+    image: invoice-intelligence-database-tunnel:local
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/database-tunnel.Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_SSH_HOST: 8.155.138.111
+      DATABASE_SSH_USER: root
+    secrets: [database_tunnel_key, database_known_hosts]
+    healthcheck:
+      test: [CMD-SHELL, 'nc -z 127.0.0.1 5432 && nc -z 127.0.0.1 5433 && nc -z 127.0.0.1 5434']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    deploy: {resources: {limits: {cpus: "0.25", memory: 64M}}}
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+  api:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      postgres-checkpoint: !reset null
+      database-tunnel: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "1.5", memory: 768M}}}
+  extraction-worker:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      postgres-checkpoint: !reset null
+      database-tunnel: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "2.0", memory: 1G}}}
+  invoice-segmentation-worker:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      postgres-checkpoint: !reset null
+      database-tunnel: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "1.0", memory: 768M}}}
+  memory-admission:
+    <<: *remote-application
+    environment:
+      <<: *remote-database-environment
+      INVOICE_INTELLIGENCE_MEMORY_ADMISSION_WORKER_MAX_CONCURRENCY: "1"
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "1.0", memory: 512M}}}
+  index-rebuild:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  evaluation-worker:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  conflict-reevaluation:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  transaction-analysis-worker:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  storage-lifecycle-worker:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  migration:
+    <<: *remote-application
+    depends_on:
+      postgres: !reset null
+      database-tunnel: {condition: service_healthy}
+  keycloak:
+    environment:
+      KC_DB_URL: jdbc:postgresql://database-tunnel:5434/${POSTGRES_AUTH_DB:?required}
+      KC_DB_POOL_INITIAL_SIZE: "1"
+      KC_DB_POOL_MIN_SIZE: "1"
+      KC_DB_POOL_MAX_SIZE: "8"
+    depends_on:
+      postgres-auth: !reset null
+      database-tunnel: {condition: service_healthy}
+  postgres:
+    profiles: !override [local-database]
+  postgres-checkpoint:
+    profiles: !override [local-database]
+  postgres-auth:
+    profiles: !override [local-database]
+  object-storage:
+    ports: !reset []
+    deploy: {resources: {limits: {cpus: "1.0", memory: 512M}}}
+  frontend:
+    image: invoice-intelligence-frontend:local
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
+    ports: ["127.0.0.1:15173:8080"]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, 'curl --fail --silent http://127.0.0.1:8080/ >/dev/null']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy: {resources: {limits: {cpus: "0.5", memory: 128M}}}
+
+secrets:
+  database_tunnel_key:
+    file: ./secrets/invoice_storage_ed25519
+  database_known_hosts:
+    file: ./secrets/invoice_storage_known_hosts

@@ -1,3 +1,59 @@
+## 本机应用与服务器数据库
+
+默认本地入口为 `docker compose -f compose.local.yml up -d --no-build`：前端、API、Keycloak、
+Worker、OCR 及文件／向量存储在本机，三套 PostgreSQL 在阿里云服务器，通过受限 SSH 隧道连接。
+原件保留本机，不公开数据库端口。服务器项目位于 `/opt/invoice-intelligence-storage`，
+停止命令及数据边界见[双机 Docker 说明](docs/hybrid-docker.md)。
+
+## 应用镜像与本机文件
+
+API、迁移及 Worker 共用 `invoice-intelligence-api:latest`，默认通过
+`docker compose -f compose.local.yml up -d --no-build` 启动，无须重复运行 PowerShell 部署脚本。
+源码更新后构建一次镜像再执行 `up`；OCR 继续使用宿主机服务。
+原件及派生文件固定保存在本机共享命名卷，API／Worker 与清理服务统一使用本地文件适配器；
+MinIO 留在本机支持 Milvus／Gold，服务器承载数据库，不迁移原件。
+Embedding／Reranker 独立接入硅基流动 Qwen3 0.6B、1024维，BGE文件和原配置保留且不强制启动。
+新旧模型不混用索引，候选重建入口默认只读、不激活；详见[本机 Docker 说明](docs/desktop-docker.md)。
+数据库迁移不等于新模型索引重建或业务效果验收完成。
+
+镜像按“共用应用＋单份回退＋离线依赖底座”保留，前端和两类隧道各自独立。
+2026-12-03已删除22个历史标签／15个无引用镜像，Docker全局镜像统计减少约12.10GB；
+容器和数据卷未改动。未启用的BGE镜像已删除，宿主机模型文件及显式本地配置保留。
+清理入口默认只预览，删除须加`--apply`，详见[镜像保留与清理](docs/docker-image-maintenance.md)。
+
+## Vercel 前端与本机后端
+
+2026-12-03起默认仅本地开发：打开`http://127.0.0.1:15173`，登录使用`http://127.0.0.1:18080`。
+公网域名受备案拦截，当前不部署Vercel、不启用公网反向通道；数据库继续使用已有SSH内网连接。
+运行`pwsh -NoProfile -File scripts/manage-intelligence.ps1 -Action start`不再默认开启公网。
+原件／预览经本地同源`/api/`代理，仍执行租户和权限校验，不改写数据库对象地址。
+项目没有封面媒体业务，不添加任意URL代理或绕过认证。配置与更新方法见[本地开发](docs/local-only-development.md)。
+下列公网入口说明仅保留为显式可选的历史部署方式。
+
+前端地址：<https://invoice.takagihub.online>。Vercel 同源转发 API、OIDC Realm 与登录静态资源，
+经阿里云 Caddy 与 SSH 反向通道连接本机受限网关。固定源站为
+`https://origin-invoice.takagihub.online`。公网模式启动命令：
+
+```powershell
+pwsh -NoProfile -File scripts/manage-intelligence.ps1 -Action start -PublicAccess
+```
+
+本机、服务器、Docker 与 SSH 通道必须持续运行；通道重启自动复用服务器回环端口，
+不需要重新同步 Vercel 转发目标。
+公网 API 健康接口、OIDC Discovery／JWKS 和授权表单已检查通过；管理端点不通过网关公开。
+域名配置及检查边界见[公网入口说明](docs/public-access.md)。
+登录使用现有 Keycloak 账号与角色；完整配置、运行条件和验证边界见[公网接入说明](docs/vercel-local-backend.md)。
+
+OIDC 登录页使用 `invoice-intelligence` 品牌主题，沿用工作台的深色、黄绿和青色配色，
+支持简体中文／英文及手机布局。主题继承 Keycloak 原生表单与认证行为，见[登录主题说明](docs/oidc-login-theme.md)。
+
+工作区已完成 Stitch → Figma → Vue 的布局精修并部署到上述正式域名：总览标题与操作分区、
+四项指标、待办动作、处理链路和任务入口统一排版；全站导航、表头与悬停态复用双主题语义变量。
+247项单元测试、224个全站隔离场景及18个布局与状态场景通过，详见[布局精修记录](docs/workspace-layout-polish.md)。
+
+多张发票的原生文件选择按钮使用双主题配色、悬停和键盘焦点样式；保留多选与拖放。
+构建及深浅主题下三种宽度的6个隔离选择场景通过，无真实上传请求。
+
 2026-12-01 设计到前端同步补齐：15页面板统一16px内边距／8px圆角，发布绑定三卡布局、冻结页加载／失败重读与原件字段对照已落地。
 构建、247项单元测试、224个全站场景及17个专项场景通过；未启动服务或部署。见[同步记录](docs/governance-figma-implementation-2026-12-01.md)。
 
@@ -266,7 +322,8 @@ Worker执行前仍完整校验，见[数据流与限制](docs/review-submission-
 2026-10-14 日常部署使用 `scripts/manage-intelligence.ps1 -Action update -Build`，
 默认只更新API／提取Worker，共用一次构建且不启动或拉取依赖；GPU镜像、模型及OCR缓存保留。
 构建使用独立应用Builder，部署成功后清理无标签且无容器引用的旧应用镜像；
-普通应用构建缓存以2GB为清理目标，pip下载缓存保留。可用 `-Action cleanup` 单独执行。
+普通应用构建缓存以2GB为清理目标，独立Builder不可用时清理当前内置构建器的同类缓存，
+pip下载缓存保留。可用 `-Action cleanup` 单独执行。
 全套启动仍用 `-Action start`，详见[部署范围与缓存](docs/docker-deployment.md)。
 
 2026-10-14 字段／案例验收新增模型调用前失败的“重试同一个验收Run”入口，

@@ -1,0 +1,101 @@
+x-application: &application
+  image: invoice-intelligence-api:latest
+  pull_policy: never
+  build:
+    context: .
+    dockerfile: Dockerfile.application-update
+    args:
+      BASE_IMAGE: invoice-intelligence-application-base:local
+    labels:
+      io.invoice-intelligence.image-role: application
+  environment:
+    INVOICE_INTELLIGENCE_FILE_STORAGE_BACKEND: local
+    INVOICE_INTELLIGENCE_FILE_STORAGE_ROOT: /var/lib/invoice-intelligence/documents
+    INVOICE_INTELLIGENCE_OBJECT_STORAGE_ENDPOINT_URL: http://object-storage:9000
+    INVOICE_INTELLIGENCE_EMBEDDING_PROVIDER: siliconflow
+    INVOICE_INTELLIGENCE_RERANKING_PROVIDER: siliconflow
+    INVOICE_INTELLIGENCE_SILICONFLOW_API_KEY_FILE: /run/secrets/siliconflow_api_key
+    INVOICE_INTELLIGENCE_SILICONFLOW_BASE_URL: https://api.siliconflow.cn/v1
+    INVOICE_INTELLIGENCE_SILICONFLOW_EMBEDDING_MODEL: Qwen/Qwen3-Embedding-0.6B
+    INVOICE_INTELLIGENCE_SILICONFLOW_RERANK_MODEL: Qwen/Qwen3-Reranker-0.6B
+    INVOICE_INTELLIGENCE_SILICONFLOW_DIMENSIONS: "1024"
+  secrets:
+    - siliconflow_api_key
+  volumes:
+    - invoice_documents:/var/lib/invoice-intelligence/documents
+    - ./logs:/app/logs
+
+services:
+  api:
+    <<: *application
+    profiles: !reset []
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  extraction-worker:
+    <<: *application
+    profiles: !reset []
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  invoice-segmentation-worker:
+    <<: *application
+    profiles: !reset []
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  memory-admission:
+    <<: *application
+    profiles: !reset []
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  index-rebuild:
+    <<: *application
+    profiles: !override [maintenance]
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  evaluation-worker:
+    <<: *application
+    profiles: !override [maintenance]
+    depends_on:
+      local-bge-embedding: !reset null
+      local-bge-rerank: !reset null
+  conflict-reevaluation:
+    <<: *application
+    profiles: !reset []
+  transaction-analysis-worker:
+    <<: *application
+    profiles: !reset []
+  storage-lifecycle-worker:
+    <<: *application
+    profiles: !reset []
+  migration:
+    <<: *application
+    profiles: !reset []
+  postgres:
+    profiles: !reset []
+  postgres-checkpoint:
+    profiles: !reset []
+  postgres-auth:
+    profiles: !reset []
+  keycloak:
+    profiles: !reset []
+  etcd:
+    profiles: !reset []
+  object-storage:
+    profiles: !reset []
+    ports: !override
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+  milvus:
+    profiles: !reset []
+  local-bge-embedding:
+    profiles: !override [local-bge]
+  local-bge-rerank:
+    profiles: !override [local-bge]
+
+secrets:
+  siliconflow_api_key:
+    file: ./secrets/siliconflow_api_key.txt

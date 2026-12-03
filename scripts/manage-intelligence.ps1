@@ -5,6 +5,8 @@ param(
     [switch]$Build,
     [switch]$RebuildDependencies,
     [switch]$IncludeFrontend,
+    [switch]$PublicAccess,
+    [switch]$LocalBge,
     [ValidateSet('migration', 'api', 'extraction-worker', 'invoice-segmentation-worker',
         'memory-admission', 'index-rebuild', 'conflict-reevaluation',
         'transaction-analysis-worker', 'storage-lifecycle-worker', 'evaluation-worker')]
@@ -26,15 +28,31 @@ $compose = @(
     '-f', (Join-Path $ProjectRoot 'docker-compose.yml'),
     '-f', (Join-Path $ProjectRoot 'compose.local-oidc.yml')
 )
+if ($LocalBge) {
+    if ($PublicAccess) {
+        $compose += @('-f', (Join-Path $ProjectRoot 'compose.vercel.yml'))
+    }
+} else {
+    $desktopCompose = if ($PublicAccess) { 'compose.local-public.yml' } else { 'compose.local.yml' }
+    $compose = @('compose', '-p', 'invoice-intelligence', '-f', (Join-Path $ProjectRoot $desktopCompose))
+}
 $services = @(
     'postgres', 'postgres-checkpoint', 'postgres-auth', 'keycloak',
-    'etcd', 'object-storage', 'milvus', 'local-bge-embedding',
-    'local-bge-rerank', 'api', 'extraction-worker',
+    'etcd', 'object-storage', 'milvus', 'api', 'extraction-worker',
     'invoice-segmentation-worker',
-    'memory-admission', 'index-rebuild', 'conflict-reevaluation',
-    'transaction-analysis-worker', 'storage-lifecycle-worker',
-    'evaluation-worker'
+    'memory-admission', 'conflict-reevaluation',
+    'transaction-analysis-worker', 'storage-lifecycle-worker'
 )
+if ($LocalBge) {
+    $services += @('local-bge-embedding', 'local-bge-rerank')
+} else {
+    $services = @($services | Where-Object { $_ -notin @(
+        'postgres', 'postgres-checkpoint', 'postgres-auth'
+    ) }) + @('database-tunnel', 'frontend')
+}
+if ($PublicAccess) {
+    $services += @('vercel-gateway', 'public-tunnel')
+}
 $applicationBuildServices = @(
     'migration', 'api', 'extraction-worker', 'invoice-segmentation-worker',
     'memory-admission', 'index-rebuild', 'conflict-reevaluation',
@@ -61,7 +79,10 @@ function Test-HostOcr {
 function Test-Frontend {
     try {
         $response = Invoke-WebRequest -Uri 'http://127.0.0.1:15173/' -TimeoutSec 3 -UseBasicParsing
-        return $response.StatusCode -eq 200 -and $response.Content.Contains('/src/main.js')
+            return $response.StatusCode -eq 200 -and (
+                $response.Content.Contains('/src/main.js') -or
+                $response.Content.Contains('/assets/index-')
+            )
     } catch {
         return $false
     }
@@ -298,11 +319,25 @@ function Get-ApplicationDependencyBase {
 }
 
 function Build-ApplicationImage([string[]]$Targets) {
+    $imageServices = if ($LocalBge) { $applicationBuildServices } else { @('api') }
     $script:PreviousApplicationImages = @(
-        foreach ($service in $applicationBuildServices) {
+        foreach ($service in $imageServices) {
             Invoke-Docker @('image', 'ls', '--no-trunc', '--quiet', '--filter', "reference=invoice-intelligence-${service}:latest")
         }
     ) | Select-Object -Unique
+    $apiContainers = @(Invoke-Docker @('ps', '-aq', '--filter', 'label=com.docker.compose.project=invoice-intelligence',
+        '--filter', 'label=com.docker.compose.service=api'))
+    $current = if ($apiContainers.Count -gt 0) {
+        @(Invoke-Docker (@('container', 'inspect', '--format', '{{.Image}}') + $apiContainers)) |
+            Select-Object -Unique
+    } else {
+        @(Invoke-Docker @('image', 'ls', '--no-trunc', '--quiet', '--filter', 'reference=invoice-intelligence-api:latest'))
+    }
+    if (@($current).Count -gt 1) { throw 'API containers use different images; rollback selection stopped.' }
+    $current = @($current)
+    if ($current.Count -gt 0) {
+        Invoke-Docker @('image', 'tag', $current[0], 'invoice-intelligence-api:rollback')
+    }
     $builder = Get-ApplicationBuildBuilder
     $buildArguments = @('--label', $ApplicationImageLabel)
     $dockerfile = 'Dockerfile'
@@ -317,9 +352,12 @@ function Build-ApplicationImage([string[]]$Targets) {
     if ($RebuildDependencies) {
         Invoke-Docker @('image', 'tag', 'invoice-intelligence-api', $ApplicationDependencyBase)
     }
-    foreach ($service in ($Targets | Select-Object -Unique)) {
-        if ($service -ne 'api') {
-            Invoke-Docker @('image', 'tag', 'invoice-intelligence-api', "invoice-intelligence-$service")
+    # 默认Compose已共享API镜像；仅旧本地BGE入口仍需按服务名兼容标签。
+    if ($LocalBge) {
+        foreach ($service in ($Targets | Select-Object -Unique)) {
+            if ($service -ne 'api') {
+                Invoke-Docker @('image', 'tag', 'invoice-intelligence-api', "invoice-intelligence-$service")
+            }
         }
     }
 }
@@ -331,6 +369,7 @@ function Test-ApplicationImageExists([string]$ImageId) {
 
 function Clear-ApplicationArtifacts {
     $allowedTags = @($applicationBuildServices | ForEach-Object { "invoice-intelligence-${_}:latest" })
+    $allowedRepositories = @($allowedTags | ForEach-Object { $_ -replace ':latest$', '' })
     $usedImages = @(
         foreach ($containerId in @(Invoke-Docker @('ps', '-aq', '--no-trunc'))) {
             if ($containerId) {
@@ -348,17 +387,33 @@ function Clear-ApplicationArtifacts {
         $details = (@(Invoke-Docker @('image', 'inspect', $imageId)) -join "`n") | ConvertFrom-Json
         $image = @($details)[0]
         $tags = @($image.RepoTags | Where-Object { $_ -and $_ -ne '<none>:<none>' })
-        if (@($tags | Where-Object { $_ -notin $allowedTags }).Count -gt 0 -or @($image.RepoDigests).Count -gt 0) {
+        $foreignDigests = @($image.RepoDigests | Where-Object {
+            $_ -and ($_.Split('@')[0] -notin $allowedRepositories)
+        })
+        if (@($tags | Where-Object { $_ -notin $allowedTags }).Count -gt 0 -or $foreignDigests.Count -gt 0) {
             continue
         }
         # 当前标签及所有运行/停止容器均保护；删除不使用force，避免并发启动时误删。
         if ($tags.Count -gt 0) { continue }
         Invoke-Docker @('image', 'rm', $imageId)
     }
-    $builder = Get-ApplicationBuilder
-    if ($null -ne $builder -and @($builder.Nodes).Count -gt 0 -and
-        @($builder.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
-        Invoke-Docker @('buildx', 'prune', '--builder', $ApplicationBuilder, '--force',
+    $builders = @()
+    $dedicated = Get-ApplicationBuilder
+    if ($null -ne $dedicated -and @($dedicated.Nodes).Count -gt 0 -and
+        @($dedicated.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
+        $builders += $ApplicationBuilder
+    }
+    $context = (@(Invoke-Docker @('context', 'show')) -join '').Trim()
+    foreach ($line in @(Invoke-Docker @('buildx', 'ls', '--format', '{{json .}}'))) {
+        $record = $line | ConvertFrom-Json
+        if ($record.Name.TrimEnd('*') -eq $context -and $record.Driver -eq 'docker' -and
+            @($record.Nodes).Count -gt 0 -and
+            @($record.Nodes | Where-Object { $_.Status -ne 'running' }).Count -eq 0) {
+            $builders += $context
+        }
+    }
+    foreach ($builder in ($builders | Select-Object -Unique)) {
+        Invoke-Docker @('buildx', 'prune', '--builder', $builder, '--force',
             '--filter', 'type!=exec.cachemount', '--max-used-space', '2GB')
     }
 }
@@ -401,14 +456,17 @@ try {
             Write-Host "Host OCR ${OcrPort}: ready"
         }
         'start' {
-            Assert-LocalModelImages
+            if ($LocalBge) { Assert-LocalModelImages }
             Start-HostOcr
             if ($Build) {
                 Build-ApplicationImage $applicationBuildServices
             }
             Invoke-Compose (@('up', '-d', '--no-build', '--pull', 'never') + $services)
+            if ($PublicAccess) {
+                Invoke-Compose @('exec', '-T', 'vercel-gateway', 'nginx', '-s', 'reload')
+            }
             if ($Build) { Complete-ApplicationBuild }
-            if ($IncludeFrontend) { Start-Frontend }
+            if ($IncludeFrontend -and $LocalBge) { Start-Frontend }
             Write-Host "OCR mode: host 127.0.0.1:$OcrPort"
             Invoke-Compose @('ps', 'api', 'extraction-worker', 'memory-admission')
         }
@@ -418,7 +476,7 @@ try {
             if ($Build) { Build-ApplicationImage $targets }
             Invoke-Compose (@('up', '-d', '--no-deps', '--no-build', '--pull', 'never') + $targets)
             if ($Build) { Complete-ApplicationBuild }
-            if ($IncludeFrontend) { Start-Frontend }
+            if ($IncludeFrontend -and $LocalBge) { Start-Frontend }
             Invoke-Compose (@('ps') + $targets)
         }
         'status' {

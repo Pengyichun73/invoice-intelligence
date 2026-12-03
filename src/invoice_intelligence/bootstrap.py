@@ -418,6 +418,7 @@ from invoice_intelligence.infrastructure.serialization.pydantic import (
     PydanticExtractionStateCodec,
     PydanticInvoiceSchemaInspector,
 )
+from invoice_intelligence.infrastructure.siliconflow import SiliconFlowProvider
 from invoice_intelligence.infrastructure.storage.download_access import LocalDownloadAccessIssuer
 from invoice_intelligence.infrastructure.storage.local import LocalFileStorage
 from invoice_intelligence.infrastructure.storage.memory_gold import S3GoldObjectStore
@@ -1038,6 +1039,27 @@ def build_container(
             prompt_version=(resolved_settings.qwen_memory_quality_assessment_prompt_version),
         )
     vector_store = None
+    siliconflow_provider = None
+    if "siliconflow" in (
+        resolved_settings.embedding_provider, resolved_settings.reranking_provider,
+    ):
+        if resolved_settings.siliconflow_api_key is None:
+            raise ValueError("SiliconFlow API key is required")
+        siliconflow_provider = SiliconFlowProvider(
+            api_key=resolved_settings.siliconflow_api_key.get_secret_value(),
+            base_url=resolved_settings.siliconflow_base_url,
+            embedding_model=resolved_settings.siliconflow_embedding_model,
+            rerank_model=resolved_settings.siliconflow_rerank_model,
+            dimensions=resolved_settings.siliconflow_dimensions,
+            batch_size=resolved_settings.siliconflow_batch_size,
+            max_documents=resolved_settings.siliconflow_max_documents,
+            instruction=resolved_settings.siliconflow_instruction,
+            timeout_seconds=resolved_settings.siliconflow_timeout_seconds,
+            max_retries=resolved_settings.siliconflow_max_retries,
+            max_concurrency=resolved_settings.siliconflow_max_concurrency,
+            requests_per_minute=resolved_settings.siliconflow_requests_per_minute,
+            model_calls=model_call_recorder,
+        )
     embedding_provider: DenseEmbeddingProvider | None = None
     if (
         resolved_settings.embedding_provider == "openai"
@@ -1067,6 +1089,8 @@ def build_container(
             dimensions=resolved_settings.qwen_embedding_dimensions,
             batch_size=resolved_settings.qwen_embedding_batch_size,
         )
+    elif resolved_settings.embedding_provider == "siliconflow":
+        embedding_provider = siliconflow_provider
     elif resolved_settings.embedding_provider == "local":
         embedding_provider = LocalBGEEmbeddingProvider(
             base_url=resolved_settings.local_embedding_base_url,
@@ -1358,6 +1382,9 @@ def build_container(
     )
 
     resolved_reranking_provider = reranking_provider
+    if (resolved_reranking_provider is None
+            and resolved_settings.reranking_provider == "siliconflow"):
+        resolved_reranking_provider = siliconflow_provider
     if (
         resolved_reranking_provider is None
         and resolved_settings.reranking_provider == "qwen"
@@ -1407,6 +1434,10 @@ def build_container(
     if resolved_dense_model_version is None and resolved_dense_provider is not None:
         if resolved_settings.embedding_provider == "qwen":
             resolved_dense_model_version = ModelVersion(resolved_settings.qwen_embedding_model)
+        elif resolved_settings.embedding_provider == "siliconflow":
+            resolved_dense_model_version = ModelVersion(
+                resolved_settings.siliconflow_embedding_model
+            )
         elif resolved_settings.embedding_provider == "local":
             resolved_dense_model_version = ModelVersion(
                 resolved_settings.local_embedding_model_version
@@ -1424,6 +1455,9 @@ def build_container(
     ):
         resolved_sparse_model_version = ModelVersion("milvus-bm25")
     resolved_rerank_model_version = rerank_model_version
+    if (resolved_rerank_model_version is None
+            and resolved_settings.reranking_provider == "siliconflow"):
+        resolved_rerank_model_version = ModelVersion(resolved_settings.siliconflow_rerank_model)
     if (
         resolved_rerank_model_version is None
         and resolved_reranking_provider is not None
@@ -2371,6 +2405,8 @@ async def close_application_container(container: ApplicationContainer) -> None:
         container.example_index_store,
         container.field_semantic_index_store,
         container.qwen_client,
+        container.dense_embedding_provider,
+        container.reranking_provider,
         container.auth_context_provider,
         container.training_provider,
         container.training_artifact_reader,

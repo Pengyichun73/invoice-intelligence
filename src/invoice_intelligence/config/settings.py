@@ -576,8 +576,21 @@ class Settings(BaseSettings):
     openai_circuit_recovery_seconds: float = Field(default=30.0, gt=0)
     openai_image_detail: Literal["auto", "high", "low", "original"] = "original"
     vision_provider: Literal["openai", "qwen", "disabled"] = "openai"
-    embedding_provider: Literal["openai", "qwen", "local", "disabled"] = "openai"
-    reranking_provider: Literal["qwen", "local", "disabled"] = "disabled"
+    embedding_provider: Literal["openai", "qwen", "local", "siliconflow", "disabled"] = "openai"
+    reranking_provider: Literal["qwen", "local", "siliconflow", "disabled"] = "disabled"
+    siliconflow_api_key: SecretStr | None = Field(default=None, repr=False)
+    siliconflow_api_key_file: Path | None = None
+    siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
+    siliconflow_embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
+    siliconflow_rerank_model: str = "Qwen/Qwen3-Reranker-0.6B"
+    siliconflow_dimensions: int = Field(default=1024, ge=1024, le=1024)
+    siliconflow_batch_size: int = Field(default=10, ge=1, le=64)
+    siliconflow_max_documents: int = Field(default=64, ge=1, le=500)
+    siliconflow_instruction: str = "Retrieve semantically similar text."
+    siliconflow_timeout_seconds: float = Field(default=30, gt=0)
+    siliconflow_max_retries: int = Field(default=2, ge=0, le=5)
+    siliconflow_max_concurrency: int = Field(default=2, ge=1, le=32)
+    siliconflow_requests_per_minute: int = Field(default=60, gt=0)
     local_embedding_model_version: str = "BAAI/bge-large-zh-v1.5"
     local_rerank_model_version: str = "BAAI/bge-reranker-base"
     local_embedding_base_url: str = "http://local-bge-embedding:8078"
@@ -1205,6 +1218,38 @@ class Settings(BaseSettings):
             raise ValueError("Field semantic binding requires a reranking provider")
         if self.milvus_dense_dimension != 1024:
             raise ValueError("Milvus dense dimension must be 1024")
+        if "siliconflow" in (self.embedding_provider, self.reranking_provider):
+            if self.siliconflow_api_key_file is not None:
+                if self.siliconflow_api_key is not None:
+                    raise ValueError("Set SiliconFlow API key or key file, not both")
+                try:
+                    with self.siliconflow_api_key_file.open(encoding="utf-8") as source:
+                        content = source.read(4097)
+                except (OSError, UnicodeError):
+                    raise ValueError("SiliconFlow key file is unreadable") from None
+                key = content.rstrip("\r\n")
+                if (len(content) > 4096 or not key.strip()
+                        or any(char in key for char in "\r\n\x00")):
+                    raise ValueError("SiliconFlow key file is invalid")
+                object.__setattr__(self, "siliconflow_api_key", SecretStr(key))
+            endpoint = urlsplit(self.siliconflow_base_url)
+            if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username
+                    or endpoint.password or endpoint.query or endpoint.fragment):
+                raise ValueError("SiliconFlow requires an HTTPS endpoint without credentials")
+            if (self.siliconflow_api_key is None
+                    or not self.siliconflow_api_key.get_secret_value().strip()):
+                raise ValueError("SiliconFlow API key is required")
+            if not all(value.strip() for value in (
+                self.siliconflow_embedding_model, self.siliconflow_rerank_model,
+                self.siliconflow_instruction,
+            )):
+                raise ValueError("SiliconFlow models and instruction are required")
+            if (self.embedding_provider == "siliconflow"
+                    and self.siliconflow_dimensions != self.correction_memory_vector_dimensions):
+                raise ValueError("SiliconFlow dimensions must match correction memory")
+            if (self.reranking_provider == "siliconflow"
+                    and self.field_semantic_binding_candidate_k > self.siliconflow_max_documents):
+                raise ValueError("Field semantic candidates exceed SiliconFlow rerank limit")
         if self.reranking_provider == "local":
             if self.field_semantic_binding_candidate_k > self.local_rerank_max_documents:
                 raise ValueError("Field semantic candidates exceed local rerank limit")
@@ -1280,6 +1325,9 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"example retrieval top_k exceeds candidate_k for {field_path}:{label}"
                     )
+                if (self.reranking_provider == "siliconflow"
+                        and candidate_k > self.siliconflow_max_documents):
+                    raise ValueError("Example candidates exceed SiliconFlow rerank limit")
                 dense_weight = (
                     override.dense_weight
                     if override.dense_weight is not None

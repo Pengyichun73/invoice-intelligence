@@ -1,0 +1,62 @@
+services:
+  api:
+    environment:
+      INVOICE_INTELLIGENCE_OIDC_ISSUER: https://invoice.takagihub.online/realms/invoice-acceptance
+      INVOICE_INTELLIGENCE_OIDC_JWKS_URL: http://keycloak:8080/realms/invoice-acceptance/protocol/openid-connect/certs
+      INVOICE_INTELLIGENCE_OIDC_TLS_VERIFY: "true"
+  keycloak:
+    environment:
+      KC_HOSTNAME: https://invoice.takagihub.online
+      KC_HOSTNAME_STRICT: "true"
+      KC_PROXY_HEADERS: xforwarded
+  vercel-gateway:
+    image: nginx:latest
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18081:8080"
+    volumes:
+      - ./deploy/nginx/vercel.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api: {condition: service_healthy}
+      keycloak: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, nginx, -t]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+  vercel-tunnel:
+    image: cloudflare/cloudflared:2026.11.2
+    pull_policy: never
+    restart: unless-stopped
+    profiles: [temporary-tunnel]
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --protocol
+      - http2
+      - --url
+      - http://vercel-gateway:8080
+    depends_on:
+      vercel-gateway: {condition: service_healthy}
+  public-tunnel:
+    image: invoice-intelligence-public-tunnel:local
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/public-tunnel.Dockerfile
+    restart: unless-stopped
+    environment:
+      PUBLIC_SSH_HOST: 8.155.138.111
+      PUBLIC_SSH_USER: root
+    secrets: [public_tunnel_key, public_known_hosts]
+    depends_on:
+      vercel-gateway: {condition: service_healthy}
+    deploy: {resources: {limits: {cpus: "0.25", memory: 64M}}}
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+secrets:
+  public_tunnel_key:
+    file: ./secrets/invoice_public_ed25519
+  public_known_hosts:
+    file: ./secrets/invoice_storage_known_hosts

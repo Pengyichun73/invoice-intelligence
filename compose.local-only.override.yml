@@ -1,0 +1,15 @@
+# 本地浏览器入口；数据库继续走既有受限SSH通道，不使用备案域名。
+services:
+  api:
+    environment:
+      INVOICE_INTELLIGENCE_OIDC_ISSUER: http://127.0.0.1:18080/realms/invoice-acceptance
+      INVOICE_INTELLIGENCE_OIDC_JWKS_URL: http://keycloak:8080/realms/invoice-acceptance/protocol/openid-connect/certs
+  keycloak:
+    environment:
+      KC_HOSTNAME: http://127.0.0.1:18080
+      KC_HOSTNAME_STRICT: "true"
+      KC_PROXY_HEADERS: !reset null
+  frontend:
+    build:
+      args:
+        VITE_OIDC_AUTHORITY: http://127.0.0.1:18080/realms/invoice-acceptance
