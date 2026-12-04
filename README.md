@@ -1,5 +1,62 @@
 ## 本机应用与服务器数据库
 
+2026-12-04已配置发票专属Cloudflare Access／Worker／Named Tunnel，入口为
+https://invoice.takagihub.online 。首阶段仅允许当前Cloudflare账户邮箱；业务账号、角色和租户权限保持原状。
+Access日志已确认本人邮箱放行；针对后续Worker拒绝，已补入官方ctx.access身份及应用AUD校验，保留JWT完整验证。
+新Worker已发布，仍待本人刷新浏览器确认页面及业务读取，不能据此宣布全部打通。
+随后收到Keycloak cookie_not_found反馈；已补齐26.4版KC_AUTH_SESSION_HASH的双向传递，
+登录代理增加仅含Cookie名称／存在性的日志，仍需新登录请求确认实际故障边界。
+2026-12-04再次修复两处真实故障：Worker上游原用cacheTtl:0，可能使带Set-Cookie的认证响应被缓存并丢弃Cookie，
+改为cache:'no-store'；Named Tunnel连接器因本机到边缘7844间歇超时而退出，导致回源530与公开503，
+已恢复连接器并为启动流程加入有界自恢复与真实回源校验。
+登录、受邀开通与权限设计见下方“登录、受邀开通与权限模型”。
+Vercel复用与当前前端53份产物逐一哈希一致的既有READY部署，源站及默认域名已加限制。
+默认开发命令仍使用本地入口，公网需显式启动；操作、证据及剩余门禁见[受邀入口说明](docs/invited-public-access.md)。
+
+## 登录、受邀开通与权限模型
+
+三层准入互相独立，不能互相替代：
+
+| 层 | 作用 | 持有者 | 当前状态 |
+|---|---|---|---|
+| 入口准入 | 决定谁能打开入口 | Cloudflare Access 邮箱白名单 | 已用，仅当前账户邮箱 |
+| 业务身份 | 决定登录者是谁、有哪些角色 | Keycloak Realm | 已有账号，无开通流程 |
+| 资源授权 | 决定能操作哪些租户数据 | 后端 `AuthorizationPolicy` | 已实现且按租户隔离 |
+
+Keycloak Realm `invoice-acceptance` 与 `invoice-intelligence` 均关闭自助注册
+（`registrationAllowed=false`、`loginWithEmailAllowed=false`）。当前不存在匿名注册，
+这是安全设计而非缺陷：自助注册会产生没有 `tenant_id`、没有 `reviewer_id`、
+没有明确角色归属的账号，违反可信租户上下文与确定性 Policy 约束。
+
+受邀用户开通流程（待实现，需授权后执行）：
+
+1. 管理员先在 Cloudflare Access 添加受邀邮箱，解决“能不能进入口”。
+2. 管理员在业务侧创建账号并写入 `tenant_id`、`reviewer_id` 与初始角色。
+3. 用户通过邮箱验证码进入入口后，再用业务账号登录。
+4. 后端按 `realm_access.roles` 映射权限，并按 `tenant_id` 校验资源归属。
+
+邀请人不等于授权人：Access 放行不产生任何业务权限。撤销时先禁用业务账号或移除角色，
+再从 Access 移除邮箱，避免出现“能进门但无权操作”的窗口。
+
+现有角色与权限映射保持不变，前端不得决定权限：
+
+| 角色 | 主要权限 |
+|---|---|
+| `invoice-reader` | `document:read`、`review:read` |
+| `invoice-extractor` | 上者 + `document:extract`、`transaction:analyze` |
+| `invoice-reviewer` | 上者 + `review:submit`、`transaction:review` |
+| `memory-governor` | `memory:read`、`memory:admit` |
+| `index-operator` | `memory:read`、`index:rebuild`、`index:activate` |
+| `evaluator` | `memory:read`、`evaluation:run` |
+| `trainer` | `training:submit` |
+| `model-governor` | `model:promote` |
+| `accounting-reader` / `accounting-reviewer` / `accounting-poster` | 财务只读／复核／入账 |
+| `invoice-admin` | 全部权限 |
+
+后端已定义 `ADMIN_MANAGE` 权限与 `invoice-admin` 角色，但当前没有任何路由使用它，
+即账号开通能力尚未实现。实现时应由管理员显式授予租户、审核人身份与最小角色集合，
+禁止直接授予 `invoice-admin`，并保证账号创建与角色分配原子生效、写入现有安全审计。
+
 默认本地入口为 `docker compose -f compose.local.yml up -d --no-build`：前端、API、Keycloak、
 Worker、OCR 及文件／向量存储在本机，三套 PostgreSQL 在阿里云服务器，通过受限 SSH 隧道连接。
 原件保留本机，不公开数据库端口。服务器项目位于 `/opt/invoice-intelligence-storage`，

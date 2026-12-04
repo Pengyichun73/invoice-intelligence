@@ -1,0 +1,22 @@
+# 仅显式受邀启动使用；不包含旧公网网关、SSH反向代理或临时Tunnel。
+services:
+  database-tunnel:
+    environment:
+      DATABASE_SSH_HOST: ${INVOICE_ECS_HOST:?run Resolve-InvoiceEcsConnection first}
+      DATABASE_SSH_HOST_KEY_ALIAS: ${INVOICE_ECS_HOST_KEY_ALIAS:?trusted alias required}
+    secrets:
+      - source: invited_known_hosts
+        target: database_known_hosts
+  api:
+    environment:
+      INVOICE_INTELLIGENCE_OIDC_ISSUER: https://invoice.takagihub.online/realms/invoice-acceptance
+      INVOICE_INTELLIGENCE_OIDC_JWKS_URL: http://keycloak:8080/realms/invoice-acceptance/protocol/openid-connect/certs
+  keycloak:
+    environment:
+      KC_HOSTNAME: https://invoice.takagihub.online
+      KC_HOSTNAME_STRICT: "true"
+      KC_PROXY_HEADERS: xforwarded
+
+secrets:
+  invited_known_hosts:
+    file: ./.data/invited-public/known_hosts

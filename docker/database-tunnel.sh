@@ -3,7 +3,13 @@ set -eu
 umask 077
 cp /run/secrets/database_tunnel_key /tmp/database_tunnel_key
 chmod 600 /tmp/database_tunnel_key
+if [ -n "${DATABASE_SSH_HOST_KEY_ALIAS:-}" ]; then
+  set -- -o "HostKeyAlias=${DATABASE_SSH_HOST_KEY_ALIAS}"
+else
+  set --
+fi
 exec ssh -C -N -T -i /tmp/database_tunnel_key \
+  "$@" \
   -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile=/run/secrets/database_known_hosts \
   -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \

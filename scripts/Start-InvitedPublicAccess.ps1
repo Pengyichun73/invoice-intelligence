@@ -1,0 +1,111 @@
+param([switch]$VerifySetup, [ValidateRange(30, 600)][int]$TimeoutSeconds = 300)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'public-access/processes.ps1')
+$configurationPath = Join-Path $InvoicePublicRoot 'cloud-config.json'
+$config = Get-Content -LiteralPath $configurationPath -Raw -Encoding utf8 | ConvertFrom-Json
+if (-not $config.infrastructureConfigured -or (-not $config.ready -and -not $VerifySetup)) { throw '入口资源或验收尚未完成，拒绝启动。' }
+& (Join-Path $InvoiceProjectRoot '.venv/Scripts/python.exe') (Join-Path $PSScriptRoot 'public-access/preflight.py')
+if ($LASTEXITCODE -ne 0) { throw '当前源码与已验证部署不同，拒绝启动旧版本入口。' }
+$composePath = Join-Path $InvoiceProjectRoot 'compose.invited-public.yml'
+$createdProcesses = [Collections.Generic.List[object]]::new()
+$beforeRunning = @(docker ps --filter 'label=com.docker.compose.project=invoice-intelligence' --format '{{.Label "com.docker.compose.service"}}')
+if ($LASTEXITCODE -ne 0) { throw '不能读取项目容器基线。' }
+if (@($beforeRunning | Where-Object { -not $_ }).Count) { throw '项目容器缺少服务归属，未继续。' }
+$connection = & (Join-Path $PSScriptRoot 'Resolve-InvoiceEcsConnection.ps1') -StartIfStopped -TimeoutSeconds $TimeoutSeconds
+& (Join-Path $PSScriptRoot 'Prepare-InvoiceSshIdentity.ps1') | Out-Null
+$connection = Get-Content -LiteralPath (Join-Path $InvoicePublicRoot 'connection.json') -Raw | ConvertFrom-Json
+if ($connection.hostKeyAlias -notmatch '^invoice-intelligence-i-[a-zA-Z0-9]+$') { throw '不接受未经绑定的SSH别名。' }
+Save-InvoicePrivateText (Join-Path $InvoicePublicRoot 'connection.env') "INVOICE_ECS_HOST=$($connection.serverAddress)`nINVOICE_ECS_HOST_KEY_ALIAS=$($connection.hostKeyAlias)`n"
+$tool = Find-InvoiceManagedTool 'AlibabaCloud___CallCLI'
+$command = 'docker compose --env-file /opt/invoice-intelligence-storage/.env -f /opt/invoice-intelligence-storage/compose.yml start postgres postgres-checkpoint postgres-auth'
+$request = "aliyun ecs RunCommand --RegionId $($connection.region) --region $($connection.region) --InstanceId.1 $($connection.instanceId) --Type RunShellScript --ContentEncoding PlainText --Name invoice-storage-manual-start --CommandContent '$command' --Timeout 90"
+$invocation = Invoke-InvoiceManagedTool $tool @{ command = $request }
+if (-not $invocation.InvokeId) { throw '云端中间件启动未登记，未继续。' }
+$deadline = [DateTime]::UtcNow.AddSeconds(110)
+do {
+    $results = @(Invoke-InvoiceManagedTool $tool @{ command = "aliyun ecs DescribeInvocationResults --RegionId $($connection.region) --region $($connection.region) --InvokeId $($invocation.InvokeId)"; x_output_jmespath_filter = 'Invocation.InvocationResults.InvocationResult[].{Status:InvocationStatus,ExitCode:ExitCode}' })
+    if ($results.Count -eq 1 -and $results[0].Status -eq 'Success' -and $results[0].ExitCode -eq 0) { break }
+    if ($results.Count -and $results[0].Status -in @('Failed','Timeout','Error','Cancelled','Terminated')) { throw '云端本项目中间件未启动。' }
+    Start-Sleep -Seconds 2
+} while ([DateTime]::UtcNow -lt $deadline)
+if (-not $results.Count -or $results[0].Status -ne 'Success' -or $results[0].ExitCode -ne 0) { throw '云端本项目中间件启动超时。' }
+
+function Invoke-InvitedCompose([string[]]$Arguments) {
+    & docker compose -f $composePath @Arguments
+    if ($LASTEXITCODE -ne 0) { throw '发票受邀Compose操作失败。' }
+}
+function Wait-InvitedHttp([string]$Uri, [int]$Seconds) {
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        try { if ((Invoke-WebRequest $Uri -TimeoutSec 3).StatusCode -eq 200) { return } } catch { }
+        Start-Sleep -Seconds 1
+    } while ([DateTime]::UtcNow -lt $until)
+    throw '本项目依赖未在规定时间内就绪。'
+}
+
+$oldKey = $env:LOCAL_CODEX_API_KEY
+try {
+    $managedKey = [Environment]::GetEnvironmentVariable('LOCAL_CODEX_API_KEY','User')
+    if ($managedKey) { $env:LOCAL_CODEX_API_KEY = $managedKey }
+    Invoke-InvitedCompose @('up','-d','--no-build','--pull','never','--wait','--wait-timeout','120','database-tunnel','etcd','object-storage','milvus','keycloak')
+    Invoke-InvitedCompose @('up','-d','--no-deps','--no-build','--pull','never','--wait','--wait-timeout','120','api','extraction-worker','invoice-segmentation-worker','memory-admission','conflict-reevaluation','transaction-analysis-worker','storage-lifecycle-worker')
+    Wait-InvitedHttp 'http://127.0.0.1:8200/api/v1/health' 60
+    Wait-InvitedHttp 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' 60
+    $discovery = Invoke-RestMethod 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' -TimeoutSec 5
+    if ($discovery.issuer -ne 'https://invoice.takagihub.online/realms/invoice-acceptance') { throw 'OIDC入口未切换到受邀域名。' }
+    # 只启动既有OCR服务，不执行识别。已运行的外部服务不由失败回收逻辑停止。
+    $ocrExecutable = Join-Path $InvoiceProjectRoot '.venv-ocr/Scripts/paddlex.exe'
+    $ocrMarkers = @((Join-Path $InvoiceProjectRoot 'conf/ocr/ppocrv6_small_v1.yaml'),'--port','8277')
+    $hadOcr = @(Get-InvoiceOwnedProcess $ocrExecutable $ocrMarkers).Count -gt 0
+    & (Join-Path $PSScriptRoot 'manage-intelligence.ps1') -Action start-ocr
+    if (-not $hadOcr -and @(Get-InvoiceOwnedProcess $ocrExecutable $ocrMarkers).Count) {
+        $createdProcesses.Add(@{ executable = $ocrExecutable; markers = $ocrMarkers })
+    }
+    $node = (Get-Command node.exe).Source
+    $originScript = Join-Path $PSScriptRoot 'public-access/origin.mjs'
+    $expectedOrigin = (& $node (Join-Path $PSScriptRoot 'public-access/inspect-origin.mjs') $configurationPath | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $expectedOrigin -notmatch '^[a-f0-9]{64}$') { throw '不能建立当前源站配置摘要。' }
+    $existingOrigin = @(Get-InvoiceOwnedProcess $node @($originScript,$configurationPath))
+    $listeners = @(Get-NetTCPConnection -LocalPort 18860 -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count -and (-not $existingOrigin.Count -or @($listeners | Where-Object { $_.OwningProcess -ne $existingOrigin[0].ProcessId }).Count)) {
+        throw '源站端口被非项目进程占用，未启动Tunnel。'
+    }
+    $origin = Start-InvoiceOwnedProcess 'origin' $node @($originScript,$configurationPath) @($originScript,$configurationPath)
+    if ($origin.created) { $createdProcesses.Add(@{ executable = $node; markers = @($originScript,$configurationPath) }) }
+    Wait-InvitedHttp 'http://127.0.0.1:18860/__invoice_origin/ready' 15
+    $originState = Invoke-RestMethod 'http://127.0.0.1:18860/__invoice_origin/ready' -TimeoutSec 3
+    if ($originState.service -ne 'invoice-invited-origin-v1' -or $originState.fingerprint -ne $expectedOrigin) {
+        throw '复用的源站版本或配置已过期；请显式关闭本项目源站后重新启动。'
+    }
+    $cloudflared = Join-Path $InvoicePublicRoot 'cloudflared.exe'
+    if (-not (Test-Path -LiteralPath $cloudflared)) { throw '缺少项目连接器，先准备已有cloudflared可执行文件。' }
+    $token = Join-Path $InvoicePublicRoot 'tunnel-token.txt'
+    $markers = @('--token-file',$token,'--metrics','127.0.0.1:18861')
+    $existingConnector = @(Get-InvoiceOwnedProcess $cloudflared $markers)
+    $metrics = @(Get-NetTCPConnection -LocalPort 18861 -State Listen -ErrorAction SilentlyContinue)
+    if ($metrics.Count -and (-not $existingConnector.Count -or @($metrics | Where-Object { $_.OwningProcess -ne $existingConnector[0].ProcessId }).Count)) {
+        throw '连接器就绪端口被其他进程占用。'
+    }
+    $connector = Start-InvoiceOwnedProcess 'cloudflared' $cloudflared @('tunnel','--no-autoupdate','--protocol','http2','--metrics','127.0.0.1:18861','run','--token-file',$token) $markers
+    if ($connector.created) { $createdProcesses.Add(@{ executable = $cloudflared; markers = $markers }) }
+    # 连接器可能被边缘超时中断；有界自恢复后再继续。
+    Wait-InvoiceOwnedProcessReady $cloudflared $markers 'http://127.0.0.1:18861/ready' 180 | Out-Null
+    # 远端到本机回环的真实链路校验，避免仅凭本地metrics就判定就绪。
+    Wait-InvitedHttp 'https://origin-invoice.takagihub.online/api/v1/health' 60
+    Write-Output '发票Named Tunnel已连接。入口：https://invoice.takagihub.online；Access资格与原业务账号权限均需通过。'
+} catch {
+    foreach ($process in @($createdProcesses)) { Stop-InvoiceOwnedProcess $process.executable $process.markers }
+    # 按服务保存运行基线：Compose替换原运行容器后，新ID仍属于原运行服务，不能回收。
+    $nowRunning = @(docker ps --no-trunc --filter 'label=com.docker.compose.project=invoice-intelligence' --format '{{.ID}} {{.Label "com.docker.compose.service"}}')
+    if ($LASTEXITCODE -ne 0) { throw '不能确认失败回收的容器归属，未停止容器。' }
+    $started = @(foreach ($row in $nowRunning) {
+        $parts = $row -split ' ', 2
+        if ($parts.Count -ne 2 -or -not $parts[1]) { throw '项目服务归属不完整，未停止容器。' }
+        if ($parts[1] -notin $beforeRunning) { $parts[0] }
+    })
+    if ($started.Count) {
+        & docker stop @started | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw '本次新增项目服务未能完全回收，请检查容器状态。' }
+    }
+    throw
+} finally { $env:LOCAL_CODEX_API_KEY = $oldKey; $managedKey = $null }
