@@ -1,4 +1,8 @@
-param([switch]$VerifySetup, [ValidateRange(30, 600)][int]$TimeoutSeconds = 300)
+param(
+    [switch]$VerifySetup,
+    [ValidateRange(30, 600)][int]$TimeoutSeconds = 300,
+    [ValidateSet('http2', 'quic', 'auto')][string]$TunnelProtocol = 'auto'
+)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'public-access/processes.ps1')
 $configurationPath = Join-Path $InvoicePublicRoot 'cloud-config.json'
@@ -37,10 +41,10 @@ function Invoke-InvitedCompose([string[]]$Arguments) {
 function Wait-InvitedHttp([string]$Uri, [int]$Seconds) {
     $until = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
-        try { if ((Invoke-WebRequest $Uri -TimeoutSec 3).StatusCode -eq 200) { return } } catch { }
+        try { if ((Invoke-WebRequest $Uri -TimeoutSec 10).StatusCode -eq 200) { return } } catch { }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $until)
-    throw '本项目依赖未在规定时间内就绪。'
+    throw "本项目依赖未在规定时间内就绪：$Uri"
 }
 
 $oldKey = $env:LOCAL_CODEX_API_KEY
@@ -70,9 +74,11 @@ try {
     if ($listeners.Count -and (-not $existingOrigin.Count -or @($listeners | Where-Object { $_.OwningProcess -ne $existingOrigin[0].ProcessId }).Count)) {
         throw '源站端口被非项目进程占用，未启动Tunnel。'
     }
-    $origin = Start-InvoiceOwnedProcess 'origin' $node @($originScript,$configurationPath) @($originScript,$configurationPath)
-    if ($origin.created) { $createdProcesses.Add(@{ executable = $node; markers = @($originScript,$configurationPath) }) }
-    Wait-InvitedHttp 'http://127.0.0.1:18860/__invoice_origin/ready' 15
+    $originMarkers = @($originScript, $configurationPath)
+    $origin = Start-InvoiceOwnedProcess 'origin' $node @($originScript, $configurationPath) $originMarkers
+    if ($origin.created) { $createdProcesses.Add(@{ executable = $node; markers = $originMarkers }) }
+    # 源站代理启动后需要读取私有配置并绑定回环端口，给出更宽的有界等待。
+    Wait-InvitedHttp 'http://127.0.0.1:18860/__invoice_origin/ready' 45
     $originState = Invoke-RestMethod 'http://127.0.0.1:18860/__invoice_origin/ready' -TimeoutSec 3
     if ($originState.service -ne 'invoice-invited-origin-v1' -or $originState.fingerprint -ne $expectedOrigin) {
         throw '复用的源站版本或配置已过期；请显式关闭本项目源站后重新启动。'
@@ -86,15 +92,49 @@ try {
     if ($metrics.Count -and (-not $existingConnector.Count -or @($metrics | Where-Object { $_.OwningProcess -ne $existingConnector[0].ProcessId }).Count)) {
         throw '连接器就绪端口被其他进程占用。'
     }
-    $connector = Start-InvoiceOwnedProcess 'cloudflared' $cloudflared @('tunnel','--no-autoupdate','--protocol','http2','--metrics','127.0.0.1:18861','run','--token-file',$token) $markers
-    if ($connector.created) { $createdProcesses.Add(@{ executable = $cloudflared; markers = $markers }) }
-    # 连接器可能被边缘超时中断；有界自恢复后再继续。
-    Wait-InvoiceOwnedProcessReady $cloudflared $markers 'http://127.0.0.1:18861/ready' 180 | Out-Null
-    # 远端到本机回环的真实链路校验，避免仅凭本地metrics就判定就绪。
-    Wait-InvitedHttp 'https://origin-invoice.takagihub.online/api/v1/health' 60
+    $protocols = if ($TunnelProtocol -eq 'auto') { @('http2', 'quic') } else { @($TunnelProtocol) }
+    $connector = $null
+    foreach ($protocol in $protocols) {
+        # 协议不同即属不同进程，避免复用上一协议的连接器。
+        $protocolMarkers = $markers + @('--protocol',$protocol)
+        $connector = Start-InvoiceOwnedProcess 'cloudflared' $cloudflared @('tunnel','--no-autoupdate','--protocol',$protocol,'--metrics','127.0.0.1:18861','run','--token-file',$token) $protocolMarkers
+        if ($connector.created) { $createdProcesses.Add(@{ executable = $cloudflared; markers = $protocolMarkers }) }
+        # 连接器可能被边缘超时中断；有界自恢复后再继续。
+        $protocolReady = $false
+        try { Wait-InvoiceOwnedProcessReady $cloudflared $protocolMarkers 'http://127.0.0.1:18861/ready' 90 $protocol | Out-Null; $protocolReady = $true } catch { }
+        if ($protocolReady) { break }
+        if ($connector.created) {
+            Stop-InvoiceOwnedProcess $cloudflared $protocolMarkers
+            $createdProcesses.Remove(@{ executable = $cloudflared; markers = $protocolMarkers })
+        }
+        Write-Output "连接器协议${protocol}未就绪，尝试下一协议。"
+    }
+    if (-not $connector) { throw '连接器未能建立。' }
+    # 远端到本机回环的真实链路校验。源站要求Service Token与回源键，
+    # 未带凭据返回403属于正确行为，不能作为就绪判据。
+    $serviceToken = Get-Content (Join-Path $InvoicePublicRoot 'service-token.json') -Raw | ConvertFrom-Json
+    $originKey = (Get-Content (Join-Path $InvoicePublicRoot 'origin-key.txt') -Raw).Trim()
+    $sourceHeaders = @{
+        'CF-Access-Client-Id' = $serviceToken.client_id
+        'CF-Access-Client-Secret' = $serviceToken.client_secret
+        'x-invoice-origin-key' = $originKey
+    }
+    $sourceReady = $false
+    $sourceDeadline = [DateTime]::UtcNow.AddSeconds(90)
+    do {
+        try {
+            $probe = Invoke-WebRequest 'https://origin-invoice.takagihub.online/api/v1/health' -Headers $sourceHeaders -TimeoutSec 10 -UseBasicParsing
+            if ($probe.StatusCode -eq 200) { $sourceReady = $true; break }
+        } catch { }
+        Start-Sleep -Seconds 2
+    } while ([DateTime]::UtcNow -lt $sourceDeadline)
+    if (-not $sourceReady) { throw '公网源站回环未在规定时间内就绪。' }
     Write-Output '发票Named Tunnel已连接。入口：https://invoice.takagihub.online；Access资格与原业务账号权限均需通过。'
 } catch {
-    foreach ($process in @($createdProcesses)) { Stop-InvoiceOwnedProcess $process.executable $process.markers }
+    foreach ($process in @($createdProcesses)) {
+        # 只回收本次创建且仍存活的进程；已被系统回收的不再重复处理。
+        try { Stop-InvoiceOwnedProcess $process.executable $process.markers } catch { Write-Warning "回收进程失败：$($_.Exception.Message)" }
+    }
     # 按服务保存运行基线：Compose替换原运行容器后，新ID仍属于原运行服务，不能回收。
     $nowRunning = @(docker ps --no-trunc --filter 'label=com.docker.compose.project=invoice-intelligence' --format '{{.ID}} {{.Label "com.docker.compose.service"}}')
     if ($LASTEXITCODE -ne 0) { throw '不能确认失败回收的容器归属，未停止容器。' }

@@ -83,7 +83,7 @@ function Start-InvoiceOwnedProcess([string]$Name, [string]$Executable, [string[]
     return [pscustomobject]@{ id = $process.Id; created = $true }
 }
 
-function Wait-InvoiceOwnedProcessReady([string]$Executable, [string[]]$Markers, [string]$Uri, [int]$Seconds) {
+function Wait-InvoiceOwnedProcessReady([string]$Executable, [string[]]$Markers, [string]$Uri, [int]$Seconds, [string]$Protocol = 'http2') {
     # 有限次自恢复：本机到Cloudflare边缘的7844可能间歇超时，连接器会退出。
     # 只重启本项目自己的进程，不引入常驻轮询、计划任务或开机启动。
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -93,7 +93,7 @@ function Wait-InvoiceOwnedProcessReady([string]$Executable, [string[]]$Markers, 
         $owned = @(Get-InvoiceOwnedProcess $Executable $Markers)
         if (-not $owned.Count) {
             Write-Output "连接器未在运行，第${attempt}次按项目参数恢复。"
-            Start-InvoiceOwnedProcess 'cloudflared' $Executable @('tunnel','--no-autoupdate','--protocol','http2','--metrics','127.0.0.1:18861','run','--token-file',(Join-Path $InvoicePublicRoot 'tunnel-token.txt')) $Markers | Out-Null
+            Start-InvoiceOwnedProcess 'cloudflared' $Executable @('tunnel','--no-autoupdate','--protocol',$Protocol,'--metrics','127.0.0.1:18861','run','--token-file',(Join-Path $InvoicePublicRoot 'tunnel-token.txt')) $Markers | Out-Null
         }
         try {
             $response = Invoke-WebRequest $Uri -TimeoutSec 5 -UseBasicParsing
