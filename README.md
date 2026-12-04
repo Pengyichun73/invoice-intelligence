@@ -9,6 +9,11 @@ Access日志已确认本人邮箱放行；针对后续Worker拒绝，已补入�
 2026-12-04再次修复两处真实故障：Worker上游原用cacheTtl:0，可能使带Set-Cookie的认证响应被缓存并丢弃Cookie，
 改为cache:'no-store'；Named Tunnel连接器因本机到边缘7844间歇超时而退出，导致回源530与公开503，
 已恢复连接器并为启动流程加入有界自恢复与真实回源校验。
+2026-12-04补充验证：可信源站health与OIDC Discovery连续三次200；完整Keycloak授权码流程已跑通
+（认证页下发AUTH_SESSION_ID／KC_AUTH_SESSION_HASH／KC_RESTART，凭据提交302、state校验通过、
+令牌交换200），access_token携带tenant_id=demo-tenant、reviewer_id=admin、角色invoice-admin、
+aud含invoice-intelligence-api，业务/api/v1/ready与/api/v1/runs均200，cookie_not_found已消除。
+公网网页应用拒绝Service Token返回403、源站无凭据返回403，均为正确隔离；本人浏览器Access会话仍待人工确认。
 登录、受邀开通与权限设计见下方“登录、受邀开通与权限模型”。
 Vercel复用与当前前端53份产物逐一哈希一致的既有READY部署，源站及默认域名已加限制。
 默认开发命令仍使用本地入口，公网需显式启动；操作、证据及剩余门禁见[受邀入口说明](docs/invited-public-access.md)。
