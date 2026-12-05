@@ -12,7 +12,7 @@ services:
   vercel-gateway:
     image: nginx:latest
     pull_policy: never
-    restart: unless-stopped
+    restart: "no"
     ports:
       - "127.0.0.1:18081:8080"
     volumes:
@@ -28,7 +28,7 @@ services:
   vercel-tunnel:
     image: cloudflare/cloudflared:2026.11.2
     pull_policy: never
-    restart: unless-stopped
+    restart: "no"
     profiles: [temporary-tunnel]
     command:
       - tunnel
@@ -45,7 +45,7 @@ services:
     build:
       context: .
       dockerfile: docker/public-tunnel.Dockerfile
-    restart: unless-stopped
+    restart: "no"
     environment:
       PUBLIC_SSH_HOST: 8.155.138.111
       PUBLIC_SSH_USER: root

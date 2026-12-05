@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from pathlib import Path
 
 from managed import PRIVATE, ROOT, load
+from deployment_sources import worker_sources
 
 
 def main():
@@ -17,13 +17,15 @@ def main():
         path = (ROOT / relative).resolve()
         if not path.is_relative_to((ROOT / "frontend").resolve()) or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise RuntimeError("FrontendSourceChangedRebuildBeforePublicStartup")
-    directory = Path(__file__).resolve().parent
-    files = {name: (directory / name).read_text(encoding="utf-8") for name in ("worker.mjs", "access.mjs", "routes.mjs", "api-routes.mjs")}
+    files = worker_sources()
     fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
     if fingerprint != worker["fingerprint"] or frontend["fingerprint"] != worker["frontend_fingerprint"]:
         raise RuntimeError("WorkerSourceChangedPublishBeforePublicStartup")
     if config["publicOrigin"] != "https://invoice.takagihub.online" or config["origin"] != "origin-invoice.takagihub.online":
         raise RuntimeError("UnexpectedProjectDomainBinding")
+    challenge = load(PRIVATE / "turnstile-widget.json")
+    if not config.get("turnstile_required") or not challenge or challenge.get("domains") != [config["public"]] or not challenge.get("secret"):
+        raise RuntimeError("TurnstileConfigurationMissingOrWrongHost")
     print("Current frontend and Worker source fingerprints match verified deployments.")
 
 

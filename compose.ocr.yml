@@ -1,0 +1,48 @@
+# OCR仅加入专用内部网络；不映射宿主端口，不挂载业务.env、数据库凭据或原件目录。
+name: invoice-intelligence
+services:
+  ocr:
+    image: invoice-intelligence-ocr:local
+    pull_policy: never
+    build:
+      context: ./deploy/ocr
+      dockerfile: Dockerfile.runtime
+      args:
+        OCR_RUNTIME_IMAGE: invoice-intelligence-ocr-runtime:cpu
+    command: [paddlex, --serve, --pipeline, /opt/ocr/pipeline.yaml, --host, 0.0.0.0, --port, "8080", --device, cpu]
+    profiles: [ocr]
+    restart: "no"
+    read_only: true
+    cpus: 2
+    mem_limit: 2g
+    pids_limit: 256
+    environment:
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    volumes:
+      - type: bind
+        source: ${INVOICE_OCR_MODEL_HOST_DIR:-./.data/paddlex-cache/official_models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; c=json.load(urllib.request.urlopen('http://127.0.0.1:8080/openapi.json',timeout=3)); raise SystemExit(0 if 'post' in c.get('paths',{}).get('/ocr',{}) else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 120s
+      retries: 6
+    networks: [ocr-private]
+    depends_on: {}
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  ocr-private:
+    name: invoice-intelligence_ocr-private
+    internal: true

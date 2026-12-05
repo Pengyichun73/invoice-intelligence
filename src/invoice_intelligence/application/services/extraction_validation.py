@@ -60,20 +60,6 @@ _IDENTIFIER_FIELDS = frozenset(
         "voucher_number",
     }
 )
-_CORROBORATION_REQUIRED_FIELDS = frozenset(
-    {
-        "invoice_date",
-        "bookkeeping_datetime",
-        "buyer_name",
-        "company_name",
-        "seller_name",
-        "invoice_total_amount",
-        "invoice_total_tax_amount",
-        "invoice_total_tax_price",
-    }
-)
-
-
 def current_field_link_message(status: str) -> str:
     messages = {
         "unique_link": "当前字段归属与值框关联已核实",
@@ -515,11 +501,28 @@ class EvidenceBasedExtractionValidator:
             and amount_evidence.readability is Readability.READABLE
             and not amount_evidence.ambiguous
             and single_amount(amount_evidence.candidate_values) == python_values[path]
-            and current_field_link_status(result, path) == "unique_link"
-            and (comparison := comparisons_by_path.get(path)) is not None
-            and comparison.outcome is OCRComparisonOutcome.CORROBORATED
-            and not comparison.review_required
-            and not comparison.conflicting_sources
+            and (
+                not any(
+                    item.binding_status is FieldBindingStatus.ACCEPTED
+                    for item in ocr_by_path.get(path, ())
+                )
+                or current_field_link_status(result, path) == "unique_link"
+            )
+            and (
+                (comparison := comparisons_by_path.get(path)) is None
+                or (
+                    comparison.outcome
+                    in {
+                        OCRComparisonOutcome.CORROBORATED,
+                        OCRComparisonOutcome.CONSISTENT,
+                        OCRComparisonOutcome.VISION_ONLY,
+                        OCRComparisonOutcome.UNAVAILABLE,
+                        OCRComparisonOutcome.UNRESOLVED,
+                    }
+                    and not comparison.review_required
+                    and not comparison.conflicting_sources
+                )
+            )
             and not anomalies_by_path.get(path)
             for path in AMOUNT_FIELDS
         )
@@ -535,12 +538,12 @@ class EvidenceBasedExtractionValidator:
                     passed=amount_group_verified,
                     failure_route=ValidationRoute.REVIEW_REQUIRED,
                     message=(
-                        "三项金额均有当前关联及多源印证"
+                        "三项金额均有当前视觉证据且无辅助来源冲突"
                         if amount_group_verified
-                        else "金额组的当前独立证据不完整"
+                        else "金额组的当前视觉证据不完整或存在辅助来源冲突"
                     ),
                     observed=None,
-                    expected="三个金额均独立定位、无冲突，再进行勾稽",
+                    expected="三个金额均有可读视觉候选且无辅助来源冲突，再进行勾稽",
                 ),
             )
         paths = (
@@ -707,17 +710,26 @@ class EvidenceBasedExtractionValidator:
                 comparison_signal = self._ocr_comparison_signal(ocr_comparison)
                 if comparison_signal is not None:
                     signals.append(comparison_signal)
-            elif ocr:
+            elif accepted_ocr := tuple(
+                item for item in ocr if item.binding_status is FieldBindingStatus.ACCEPTED
+            ):
                 signals.append(
                     self._ocr_signal(
                         field_path,
                         current_json,
                         evidence,
-                        ocr,
+                        accepted_ocr,
                         thresholds.ocr_match_threshold,
                     )
                 )
-            if field_path is not None:
+            # 关联检查只评估已取得的OCR定位证据。OCR完全离线时，
+            # 不能把“没有辅助定位”误报为“视觉字段位置冲突”。
+            if field_path is not None and any(
+                item.bounding_box is not None
+                and item.provider_name != "pdf_text_layer"
+                and item.binding_status is FieldBindingStatus.ACCEPTED
+                for item in ocr
+            ):
                 signals.append(
                     self._signal(
                         field_path,
@@ -729,72 +741,8 @@ class EvidenceBasedExtractionValidator:
                         expected="当前标签关联、字段竞争、值框竞争及角色排除通过",
                     )
                 )
-            if field_path in _CORROBORATION_REQUIRED_FIELDS:
-                corroborated = (
-                    evidence is not None
-                    and evidence.source is EvidenceSource.VISUAL
-                    and evidence.readability is Readability.READABLE
-                    and not evidence.ambiguous
-                    and (
-                        len(evidence.candidate_values) == 1
-                        or field_path in AMOUNT_FIELDS
-                        and single_amount(evidence.candidate_values) is not None
-                    )
-                    and bool(ocr)
-                    and (
-                        len(ocr) == 1
-                        or (
-                            (
-                                field_path in {"invoice_date", "bookkeeping_datetime"}
-                                or field_path in AMOUNT_FIELDS
-                            )
-                            and current_link_status == "unique_link"
-                        )
-                    )
-                    and all(
-                        item.binding_status is FieldBindingStatus.ACCEPTED
-                        and item.bounding_box is not None
-                        and item.page_number == evidence.page_number
-                        and len(item.candidate_values) == 1
-                        and not item.anomalies
-                        for item in ocr
-                    )
-                    and ocr_comparison is not None
-                    and ocr_comparison.outcome is OCRComparisonOutcome.CORROBORATED
-                    and not ocr_comparison.review_required
-                    and not ocr_comparison.conflicting_sources
-                )
-                signals.append(
-                    self._signal(
-                        field_path,
-                        "current_evidence_corroboration",
-                        passed=corroborated,
-                        failure_route=ValidationRoute.REVIEW_REQUIRED,
-                        message=(
-                            "当前图片证据已交叉确认"
-                            if corroborated
-                            else "当前图片证据不足以自动通过"
-                        ),
-                        observed=None,
-                        expected="视觉与已定位 OCR 对同一字段独立印证",
-                    )
-                )
-                current_alignment_verified = corroborated and current_link_status == "unique_link"
-                signals.append(
-                    self._signal(
-                        field_path,
-                        "field_label_value_alignment_unverified",
-                        passed=current_alignment_verified,
-                        failure_route=ValidationRoute.REVIEW_REQUIRED,
-                        message=(
-                            "当前图片标签、取值区域与多源证据一致"
-                            if current_alignment_verified
-                            else "当前证据未证明字段标签与取值区域的唯一关联"
-                        ),
-                        observed=None,
-                        expected="可验证的当前图片标签与取值区域关联",
-                    )
-                )
+            # OCR比较是正向辅助信号。只有实际存在可比较的OCR来源时才加审核信号；
+            # OCR离线、低分、空结果不得把可读的视觉候选变成强制阻断。
         else:
             signals.append(
                 ValidationSignal(
@@ -951,6 +899,7 @@ class EvidenceBasedExtractionValidator:
             in {
                 OCRComparisonOutcome.UNAVAILABLE,
                 OCRComparisonOutcome.VISION_ONLY,
+                OCRComparisonOutcome.UNRESOLVED,
             }
             and not comparison.review_required
         ):

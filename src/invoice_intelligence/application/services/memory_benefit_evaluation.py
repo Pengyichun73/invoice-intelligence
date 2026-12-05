@@ -473,8 +473,6 @@ class MemoryBenefitEvaluationService:
                 vision_ocr = self._codec.load(
                     cast(dict[str, JsonValue], payload["vision_ocr"]), InvoiceExtraction
                 )
-                if not vision_ocr.raw_ocr_observations:
-                    raise ValueError("Evaluation baseline OCR source evidence is missing")
                 vision_ms, ocr_ms = cast(tuple[float, float], durations)
             except Exception as exc:
                 raise ResourceConflictError("Evaluation baseline cannot be restored") from exc
@@ -515,7 +513,14 @@ class MemoryBenefitEvaluationService:
             job_id=job_id,
             variant="vision_ocr",
         ):
-            self._require_ocr(vision_ocr)
+            _LOGGER.info(
+                "evaluation_optional_ocr",
+                extra={
+                    "job_id": job_id,
+                    "document_id": document_id,
+                    "observation_count": len(vision_ocr.raw_ocr_observations),
+                },
+            )
 
         if (
             saved is None
@@ -806,21 +811,6 @@ class MemoryBenefitEvaluationService:
             },
         )
 
-    @staticmethod
-    def _require_ocr(result: ExtractionResult[InvoiceExtraction]) -> None:
-        if (
-            not result.raw_ocr_observations
-            or not result.ocr_comparisons
-            or any(
-                item.outcome is OCRComparisonOutcome.UNAVAILABLE
-                or "ocr_comparison.provider_partial_unavailable" in item.reason_codes
-                for item in result.ocr_comparisons
-            )
-        ):
-            raise PairedEvaluationOCRUnavailableError(
-                "OCR is unavailable; paired benefit evaluation is invalid"
-            )
-
     def _focus_paths(
         self,
         baseline: ExtractionResult[InvoiceExtraction],
@@ -951,8 +941,15 @@ class MemoryBenefitEvaluationService:
             "template_group": gold.template_group,
             **gold.versions,
             **runtime_bindings,
-            "ocr_healthy": variant == "vision" or bool(result.raw_ocr_observations),
-            "ocr_status": "available" if result.raw_ocr_observations else "unavailable",
+            "ocr_healthy": variant == "vision" or any(
+                item.provider_name != "pdf_text_layer" for item in result.raw_ocr_observations
+            ),
+            "ocr_status": "available" if any(
+                item.provider_name != "pdf_text_layer" for item in result.raw_ocr_observations
+            ) else "unavailable",
+            "pdf_text_available": any(
+                item.provider_name == "pdf_text_layer" for item in result.raw_ocr_observations
+            ),
             "image_quality": image_quality,
             "error_category": error_category,
             "elapsed_ms": round(elapsed_ms, 3),

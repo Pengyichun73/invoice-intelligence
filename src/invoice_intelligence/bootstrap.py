@@ -309,6 +309,7 @@ from invoice_intelligence.infrastructure.observability.trace import (
     current_trace_fields,
 )
 from invoice_intelligence.infrastructure.ocr.paddlex_http import PaddleXOCRHttpAdapter
+from invoice_intelligence.infrastructure.ocr.pdf_text import PdfTextLayerOCRProvider
 from invoice_intelligence.infrastructure.persistence.database import (
     create_business_engine,
 )
@@ -603,31 +604,38 @@ def build_container(
     privacy_telemetry = ContextVarPrivacyTelemetry()
     ocr_telemetry = SQLAlchemyOCRTelemetry(business_engine)
     resolved_raw_ocr_providers: list[RawOCRProvider] = []
+    paddle_ocr_provider: RawOCRProvider | None = None
+    if resolved_settings.pdf_text_layer_enabled:
+        resolved_raw_ocr_providers.append(PdfTextLayerOCRProvider())
     if raw_ocr_provider is not None:
+        paddle_ocr_provider = raw_ocr_provider
         resolved_raw_ocr_providers.append(raw_ocr_provider)
     elif resolved_settings.ocr_enabled:
-        resolved_raw_ocr_providers.append(
-            PaddleXOCRHttpAdapter(
-                base_url=resolved_settings.ocr_base_url,
-                endpoint_path=resolved_settings.ocr_endpoint_path,
-                provider_version=resolved_settings.ocr_provider_version,
-                model_version=resolved_settings.ocr_model_version,
-                config_version=resolved_settings.ocr_pipeline_config_version,
-                connect_timeout_seconds=resolved_settings.ocr_connect_timeout_seconds,
-                read_timeout_seconds=resolved_settings.ocr_read_timeout_seconds,
-                write_timeout_seconds=resolved_settings.ocr_write_timeout_seconds,
-                pool_timeout_seconds=resolved_settings.ocr_pool_timeout_seconds,
-                max_retries=resolved_settings.ocr_max_retries,
-                max_concurrency=resolved_settings.ocr_max_concurrency,
-                requests_per_minute=resolved_settings.ocr_requests_per_minute,
-                backoff_base_seconds=resolved_settings.ocr_backoff_base_seconds,
-                backoff_max_seconds=resolved_settings.ocr_backoff_max_seconds,
-                circuit_failure_threshold=resolved_settings.ocr_circuit_failure_threshold,
-                circuit_recovery_seconds=resolved_settings.ocr_circuit_recovery_seconds,
-                max_input_bytes=resolved_settings.ocr_max_input_bytes,
-                telemetry=ocr_telemetry,
-            )
+        paddle_ocr_provider = PaddleXOCRHttpAdapter(
+            base_url=resolved_settings.ocr_base_url,
+            endpoint_path=resolved_settings.ocr_endpoint_path,
+            provider_version=resolved_settings.ocr_provider_version,
+            model_version=resolved_settings.ocr_model_version,
+            config_version=resolved_settings.ocr_pipeline_config_version,
+            connect_timeout_seconds=resolved_settings.ocr_connect_timeout_seconds,
+            read_timeout_seconds=resolved_settings.ocr_read_timeout_seconds,
+            write_timeout_seconds=resolved_settings.ocr_write_timeout_seconds,
+            pool_timeout_seconds=resolved_settings.ocr_pool_timeout_seconds,
+            max_retries=resolved_settings.ocr_max_retries,
+            max_concurrency=resolved_settings.ocr_max_concurrency,
+            requests_per_minute=resolved_settings.ocr_requests_per_minute,
+            backoff_base_seconds=resolved_settings.ocr_backoff_base_seconds,
+            backoff_max_seconds=resolved_settings.ocr_backoff_max_seconds,
+            circuit_failure_threshold=resolved_settings.ocr_circuit_failure_threshold,
+            circuit_recovery_seconds=resolved_settings.ocr_circuit_recovery_seconds,
+            max_input_bytes=resolved_settings.ocr_max_input_bytes,
+            min_score=resolved_settings.ocr_comparison_provider_score_thresholds.get(
+                "paddlex_ocr_http",
+                resolved_settings.ocr_comparison_default_provider_score_threshold,
+            ),
+            telemetry=ocr_telemetry,
         )
+        resolved_raw_ocr_providers.append(paddle_ocr_provider)
     for remote in sorted(
         (item for item in resolved_settings.ocr_remote_providers if item.enabled),
         key=lambda item: item.provider_name,
@@ -635,6 +643,10 @@ def build_container(
         resolved_raw_ocr_providers.append(
             PaddleXOCRHttpAdapter(
                 base_url=remote.base_url,
+                min_score=resolved_settings.ocr_comparison_provider_score_thresholds.get(
+                    remote.provider_name,
+                    resolved_settings.ocr_comparison_default_provider_score_threshold,
+                ),
                 endpoint_path=remote.endpoint_path,
                 provider_name=remote.provider_name,
                 provider_version=remote.provider_version,
@@ -656,8 +668,18 @@ def build_container(
             )
         )
     resolved_raw_ocr_providers_tuple = tuple(resolved_raw_ocr_providers)
+    # readiness和OCR框接口应指向真正的PaddleX服务，而不是PDF文本层。
     resolved_raw_ocr_provider = (
-        resolved_raw_ocr_providers_tuple[0] if resolved_raw_ocr_providers_tuple else None
+        paddle_ocr_provider
+        if paddle_ocr_provider is not None
+        else next(
+            (
+                provider
+                for provider in resolved_raw_ocr_providers_tuple
+                if not isinstance(provider, PdfTextLayerOCRProvider)
+            ),
+            None,
+        )
     )
     resolved_example_index_store = example_index_store
     if resolved_example_index_store is None and resolved_settings.milvus_enabled:

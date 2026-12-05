@@ -1,0 +1,18 @@
+origin-invoice.takagihub.online {
+    header Cache-Control "private, no-store"
+
+    @invoice_paths path /api/* /realms/invoice-acceptance/* /resources/*
+    handle @invoice_paths {
+        reverse_proxy 127.0.0.1:18082 {
+            header_up Host invoice.takagihub.online
+            header_up X-Forwarded-Host invoice.takagihub.online
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Port 443
+            flush_interval -1
+        }
+    }
+
+    handle {
+        respond "Not found" 404
+    }
+}

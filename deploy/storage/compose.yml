@@ -1,7 +1,7 @@
 name: invoice-intelligence-storage
 
 x-postgres: &postgres
-  restart: unless-stopped
+  restart: "no"
   stop_grace_period: 60s
   logging:
     driver: json-file

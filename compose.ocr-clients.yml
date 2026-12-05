@@ -1,0 +1,10 @@
+# 仅需要原件识取的客户端加入OCR网络；业务连接继续使用原default网络。
+services:
+  api:
+    networks: [default, ocr-private]
+  extraction-worker:
+    networks: [default, ocr-private]
+  invoice-segmentation-worker:
+    networks: [default, ocr-private]
+  evaluation-worker:
+    networks: [default, ocr-private]

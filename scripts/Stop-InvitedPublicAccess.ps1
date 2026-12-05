@@ -16,9 +16,6 @@ if ($Full) {
         & docker stop @owned
         if ($LASTEXITCODE -ne 0) { throw '项目容器停止失败。' }
     }
-    $ocr = Join-Path $InvoiceProjectRoot '.venv-ocr/Scripts/paddlex.exe'
-    if (Test-Path -LiteralPath $ocr) {
-        Stop-InvoiceOwnedProcess $ocr @((Join-Path $InvoiceProjectRoot 'conf/ocr/ppocrv6_small_v1.yaml'),'--port','8277')
-    }
+    & docker compose --env-file .env.compose -f compose.ocr.yml --profile ocr stop ocr | Out-Null
 }
 Write-Output $(if ($Full) { '发票公网、本机业务及通道已停止；数据保留，ECS未停机。' } else { '仅发票Tunnel已关闭；业务、数据库和ECS保持原状。' })

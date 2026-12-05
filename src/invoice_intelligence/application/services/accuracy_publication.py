@@ -784,8 +784,6 @@ class AccuracyPublicationService:
             if any(not accepted_sets[0] <= accepted for accepted in accepted_sets[1:]):
                 raise ResourceConflictError("Accuracy publication baseline regressed")
             if any(not set(targets) <= accepted for accepted in accepted_sets[1:]):
-                if not results[0].raw_ocr_observations and not results[0].ocr_observations:
-                    raise ResourceConflictError("Accuracy publication OCR evidence unavailable")
                 raise ResourceConflictError("Accuracy publication automatic target missing")
         if not accepted_sets[0] <= accepted_sets[1] or not set(targets) <= accepted_sets[1]:
             raise ResourceConflictError("Accuracy publication target or baseline regressed")

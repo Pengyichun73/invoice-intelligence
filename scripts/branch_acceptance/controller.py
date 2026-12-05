@@ -168,9 +168,32 @@ def baseline_matches(before, after):
 def restore(folder):
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     validate_project(manifest["project"])
+    cleanup_error = None
+    run_image = manifest.get("image")
+    run_images = []
+    if run_image:
+        run_images.append(run_image)
+        identity = run_image.rsplit(":", 1)[-1]
+        run_images.append("invoice-branch-base:" + identity)
+    try:
+        if manifest.get("original_pause_started"):
+            compose(folder, "down", "--volumes", "--remove-orphans", timeout=120)
+    except BaseException as error:
+        cleanup_error = error
+    for image in run_images:
+        try:
+            command(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+        except BaseException:
+            # 镜像已不存在时 inspect 失败是幂等场景，不改变清理结果。
+            continue
+        try:
+            command(["docker", "image", "rm", image])
+        except BaseException as error:
+            cleanup_error = cleanup_error or error
     if not manifest.get("original_pause_started"):
+        if cleanup_error is not None:
+            raise cleanup_error
         return
-    compose(folder, "stop", timeout=120)
     rows = manifest["original"]
     verify_original_inventory(rows)
     for row in rows:
@@ -217,6 +240,8 @@ def restore(folder):
     manifest["restored"] = True
     write_json(folder / "manifest.json", manifest)
     print(json.dumps({"stage": "original-restored", "business_unchanged": True}), flush=True)
+    if cleanup_error is not None:
+        raise cleanup_error
 
 
 def prepare():

@@ -634,6 +634,7 @@ class CatalogValidationStartRequest(BaseModel):
 class CatalogValidationCheckResponse(BaseModel):
     code: str
     passed: bool
+    available: bool | None = None
 
 
 class CatalogValidationRetryRequest(CatalogValidationStartRequest):

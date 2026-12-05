@@ -1,5 +1,7 @@
 import { classify, MAX_REQUEST_BYTES, proxyHeaders, isIdentityCookie } from './routes.mjs'
 import { verifyAccess } from './access.mjs'
+import { AUTHENTICATE_PATH, SCRIPT_PATH, turnstileConfigured, verifyLoginChallenge, challengeFailure, injectLoginChallenge } from './turnstile.mjs'
+import turnstileClient from './turnstile-client.js'
 
 const failure = (status, message) => new Response(JSON.stringify({ message }), {
   status, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' },
@@ -36,6 +38,12 @@ export async function handleRequest(request, env, fetcher = fetch, accessContext
     response.headers.set('x-invoice-access-error', accessFailure)
     return response
   }
+  if (url.pathname === SCRIPT_PATH && ['GET', 'HEAD'].includes(request.method)) {
+    return new Response(request.method === 'HEAD' ? null : turnstileClient, { headers: {
+      'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store',
+      'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin',
+    } })
+  }
   const route = classify(request.method, url.pathname)
   if (!route) return failure(404, '此路径或方法不公开')
   if (route.kind === 'identity' && request.method === 'POST') {
@@ -48,6 +56,16 @@ export async function handleRequest(request, env, fetcher = fetch, accessContext
   if (request.headers.has('upgrade')) return failure(400, '项目未开放WebSocket')
   const length = request.headers.get('content-length')
   if (length && (!/^\d+$/.test(length) || Number(length) > MAX_REQUEST_BYTES)) return failure(413, '请求超过原上传入口上限')
+  if (route.kind === 'identity' && (route.path.endsWith('/auth') || route.path === AUTHENTICATE_PATH)
+    && !turnstileConfigured(env)) return challengeFailure(503, 'configuration_missing')
+  let verifiedLoginBody
+  if (route.kind === 'identity' && route.path === AUTHENTICATE_PATH && request.method === 'POST') {
+    if (request.headers.get('origin') && request.headers.get('origin') !== publicOrigin) return failure(403, '认证来源不匹配')
+    // 未验证时绝不向Keycloak提交；验证只发送Token和IP，不发送账号／密码。
+    const check = await verifyLoginChallenge(request, env, fetcher)
+    if (!check.ok) return challengeFailure(check.status, check.reason)
+    verifiedLoginBody = check.body
+  }
   const headers = proxyHeaders(request.headers, route.kind)
   const frontend = route.kind === 'frontend'
   const destination = new URL(route.path, frontend ? frontendOrigin : sourceOrigin)
@@ -69,7 +87,8 @@ export async function handleRequest(request, env, fetcher = fetch, accessContext
   }
   let body
   let bodyTooLarge = false
-  if (!['GET', 'HEAD'].includes(request.method) && request.body) {
+  if (verifiedLoginBody !== undefined) body = verifiedLoginBody
+  else if (!['GET', 'HEAD'].includes(request.method) && request.body) {
     let total = 0
     body = request.body.pipeThrough(new TransformStream({ transform(chunk, controller) {
       total += chunk.byteLength
@@ -105,7 +124,9 @@ export async function handleRequest(request, env, fetcher = fetch, accessContext
     outgoing.set('pragma', 'no-cache')
     outgoing.set('x-content-type-options', 'nosniff')
     outgoing.set('referrer-policy', 'same-origin')
-    return new Response(upstream.body, { status: upstream.status, headers: outgoing })
+    const response = new Response(upstream.body, { status: upstream.status, headers: outgoing })
+    // restart／required-action也可能直接呈现登录表单；注入器自身按固定action筛选。
+    return route.kind === 'identity' ? injectLoginChallenge(response, env) : response
   } catch {
     return bodyTooLarge ? failure(413, '请求超过原上传入口上限')
       : failure(503, '本机服务暂不可用，请联系维护者启动项目')

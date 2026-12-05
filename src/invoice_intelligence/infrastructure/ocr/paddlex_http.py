@@ -176,6 +176,7 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
         circuit_failure_threshold: int = 5,
         circuit_recovery_seconds: float = 30.0,
         max_input_bytes: int = 26_214_400,
+        min_score: float = 0.5,
         telemetry: OCRTelemetry | None = None,
     ) -> None:
         parsed = urlsplit(base_url)
@@ -205,6 +206,8 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
             raise ValueError("OCR retry, concurrency and rate-limit values are invalid")
         if circuit_failure_threshold <= 0 or max_input_bytes <= 0:
             raise ValueError("OCR circuit threshold and max_input_bytes must be positive")
+        if not math.isfinite(min_score) or not 0 <= min_score <= 1:
+            raise ValueError("OCR min_score must be finite and between zero and one")
 
         self._url = f"{base_url.rstrip('/')}{endpoint_path}"
         self._readiness_url = f"{base_url.rstrip('/')}/openapi.json"
@@ -223,10 +226,13 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
         self._backoff_base_seconds = backoff_base_seconds
         self._backoff_max_seconds = backoff_max_seconds
         self._max_input_bytes = max_input_bytes
+        self._min_score = min_score
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._rate_limiter = _RateLimiter(requests_per_minute)
         self._circuit = _CircuitBreaker(circuit_failure_threshold, circuit_recovery_seconds)
-        self._client = httpx.AsyncClient(timeout=self._timeouts)
+        self._client = httpx.AsyncClient(
+            timeout=self._timeouts, trust_env=False, follow_redirects=False
+        )
         self._telemetry = telemetry
 
     async def aclose(self) -> None:
@@ -490,6 +496,7 @@ class PaddleXOCRHttpAdapter(RawOCRProvider):
                 parsed.rec_boxes,
                 strict=True,
             )
+            if score >= self._min_score
         )
 
     @staticmethod

@@ -10,10 +10,19 @@ export const accuracyStatusLabels = Object.freeze({
 
 const pollingStatuses = new Set(['running', 'review_required'])
 
+export function accuracyCheckResult(check) {
+  if (check.code === 'ocr_optional') {
+    return check.available === true ? '可用，作为辅助证据'
+      : check.available === false ? '不可用，继续使用视觉证据' : '状态未确认，不作为前置条件'
+  }
+  return check.passed ? '通过' : '阻断'
+}
+
 export function accuracyCheckLabel(code) {
   return { index_complete: '索引完整性', index_inactive: '目标索引尚未激活',
     catalog_governed: '目录治理状态', schema_matches: '数据结构版本一致',
-    ocr_ready: '本地 OCR 服务可用（不调用识别）',
+    ocr_ready: '历史 OCR 就绪检查（不调用识别；当前 OCR 为可选辅助）',
+    ocr_optional: 'OCR 为可选辅助来源（离线不阻断视觉提取）',
     saved_ocr_reusable: '已保存 OCR 证据可复用（无需 OCR 在线）',
     case_index_ready: '案例索引已封存且投影完整',
     active_semantic_complete: '活动字段目录与语义索引完整',
@@ -31,7 +40,7 @@ export function accuracyFailureMessage(code) {
     target_or_baseline_regressed: '目标字段或 baseline 准确性退化，当前不能签发。',
     target_not_automatic: '目标字段未自动通过；人工审核可完成提取，但不能替代自动准确性证明。',
     memory_application_missing: '未取得目标字段实际应用案例模式的证据，不能签发记忆验收记录。',
-    ocr_evidence_unavailable: '本次验收未保存可核验的 OCR 来源，无法证明自动准确性；人工审批不能补齐该次自动验收证据。',
+    ocr_evidence_unavailable: '历史验收未保存可核验的 OCR 来源；当前 OCR 已改为可选辅助，请按当前视觉证据与自动准确性门禁重新检查。',
     validation_evidence_changed: '验收证据已变化，当前不能签发；请核对服务端证据。' }
   const prefix = 'wrong_automatic_field.'
   const field = typeof code === 'string' && code.startsWith(prefix) ? code.slice(prefix.length) : ''

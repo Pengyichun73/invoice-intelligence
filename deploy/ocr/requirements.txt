@@ -1,0 +1,1 @@
+paddlex[ocr-core,serving]==3.7.2

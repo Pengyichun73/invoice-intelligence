@@ -1,5 +1,29 @@
 ## 本机应用与服务器数据库
 
+2026-12-06：OCR调整为可选辅助来源，大模型当前视觉证据优先。OCR离线、空结果、低分及纯OCR绑定未决
+不再单独阻断提取、字段／案例准确性验收或记忆效果评估；真实异值冲突、视觉歧义、业务规则及来源完整性仍保留门禁。
+默认丢弃低于0.5分的OCR行；PDF文本层只作辅助文字，不伪造定位框或统计为OCR可用。
+OCR已提供独立Docker配置，普通启动不开启OCR；显式`-IncludeOcr`或`-Action start-ocr`才启动，
+auto在启动阶段尝试GPU并最多回退一次CPU，`restart: "no"`。本轮不执行GPU／CPU推理成功性测试，
+应用代码尚未部署，详情与启停入口见[可选OCR与多源证据适配](docs/optional-ocr-sources-2026-12-06.md)。
+下方旧日期中“必须OCR就绪／多源印证”的记录为历史行为，以本段及最新适配说明为准。
+
+2026-12-05公网登录增加Turnstile：保留Access邮箱邀请、Keycloak账号／角色／租户权限；
+发票专属widget只允许invoice.takagihub.online，managed模式、no_clearance，不启用五秒盾。
+Worker改写Keycloak认证表单显示组件，并在POST authenticate前验证Siteverify的success、hostname、action=login及有效期；
+缺失、过期／重复、错域名／action、配置或网络异常均不转发登录，返回安全追溯号。账号密码不发送至Siteverify，验证码不传往Keycloak。
+组件支持过期／失败重验、防重复提交及页面返回恢复；保留原Cookie与CSP，只添加必要组件来源。
+新增模块已纳入部署摘要，Secret仅在Worker私有绑定及本机忽略目录内；不改Vue账号系统或新增注册。
+免费托管WAF已覆盖两个发票域名：同Zone只能执行同一managed ruleset一次，因此在原匹配条件外以OR加入发票主机，
+原听书匹配、动作和参数保持。HTTPS／禁缓存、源站Service Auth及Vercel防绕过继续保留；登录限速仍为20次／60秒／边缘IP。
+已发布Worker并完成云配置读回；当前Docker引擎未运行，没有启动容器或执行自动化测试，真实验证码与完整浏览器登录仍待验收。
+配置入口：`scripts/Configure-InvitedPublicAccess.ps1 -Stage Turnstile`、`-Stage Worker`、`-Stage Security`；
+没有账号白名单时仍须先在Access邀请邮箱；Turnstile不是用户权限凭证。详见[接入与验收边界](docs/invoice-turnstile.md)。
+
+容器统一为手动启动：本地发票项目和服务器三个PostgreSQL容器的重启策略均为`restart: "no"`。
+Docker／服务器重启及进程异常退出后不会自动拉起，需手动运行既有启动命令。
+这不会停止当前运行服务；共享网关的常驻策略独立保留，显式启动流程仍可按原依赖顺序启动本项目。
+
 2026-12-04已配置发票专属Cloudflare Access／Worker／Named Tunnel，入口为
 https://invoice.takagihub.online 。首阶段仅允许当前Cloudflare账户邮箱；业务账号、角色和租户权限保持原状。
 Access日志已确认本人邮箱放行；针对后续Worker拒绝，已补入官方ctx.access身份及应用AUD校验，保留JWT完整验证。
@@ -71,7 +95,7 @@ Worker、OCR 及文件／向量存储在本机，三套 PostgreSQL 在阿里云�
 
 API、迁移及 Worker 共用 `invoice-intelligence-api:latest`，默认通过
 `docker compose -f compose.local.yml up -d --no-build` 启动，无须重复运行 PowerShell 部署脚本。
-源码更新后构建一次镜像再执行 `up`；OCR 继续使用宿主机服务。
+源码更新后构建一次镜像再执行 `up`；OCR使用独立可选容器，通过`http://ocr:8080`内网访问。
 原件及派生文件固定保存在本机共享命名卷，API／Worker 与清理服务统一使用本地文件适配器；
 MinIO 留在本机支持 Milvus／Gold，服务器承载数据库，不迁移原件。
 Embedding／Reranker 独立接入硅基流动 Qwen3 0.6B、1024维，BGE文件和原配置保留且不强制启动。

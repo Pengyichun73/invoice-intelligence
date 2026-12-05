@@ -37,13 +37,14 @@ class InspectedDocument:
 
 @dataclass(frozen=True, slots=True)
 class VisionImage:
-    """Transient normalized image supplied to a vision provider."""
+    """Transient normalized image; PDF text layer is an optional auxiliary source."""
 
     content: bytes
     mime_type: str
     page_number: int
     width: int
     height: int
+    text_layer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

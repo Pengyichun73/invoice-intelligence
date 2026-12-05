@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from invoice_intelligence.application.errors import (
     DocumentIntegrityError,
     ResourceConflictError,
-    ServiceUnavailableError,
 )
 from invoice_intelligence.application.ports.catalog_publication import CatalogReleaseReader
 from invoice_intelligence.application.ports.document_processor import DocumentProcessor
@@ -68,6 +67,7 @@ from invoice_intelligence.application.services.memory_benefit_summary import (
 from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.application.services.multi_source_ocr_comparison import (
     DeterministicMultiSourceOCRComparisonService,
+    OCRComparisonPolicy,
     normalize_ocr_text,
 )
 from invoice_intelligence.domain.document import (
@@ -240,16 +240,6 @@ class VisionExtractionService[InvoiceT]:
     ) -> ExtractionResult[InvoiceT]:
         """Verify stored bytes, normalize pages, and request structured extraction."""
 
-        binding = current_isolated_binding(tenant_id)
-        if (
-            binding
-            and (
-                binding.get("catalog_validation_version") == "catalog-validation-v1"
-                or binding.get("memory_validation_version") == "memory-validation-v1"
-            )
-            and (self._ocr_readiness is None or not await self._ocr_readiness.check_ready())
-        ):
-            raise ServiceUnavailableError("Catalog validation OCR dependency unavailable")
         if targeted_reread_mode not in {None, "off", "shadow", "apply"}:
             raise ValueError("targeted_reread_mode must be off, shadow, or apply")
         label_matching_budget = FieldLabelMatchingBudget(self._label_matching_max_calls_per_run)
@@ -743,6 +733,17 @@ class VisionExtractionService[InvoiceT]:
                 *legacy_observations,
                 *await legacy_ocr_task,
             )
+        comparison_service = self._ocr_comparison_service
+        policy = (
+            comparison_service.quality_policy
+            if isinstance(comparison_service, DeterministicMultiSourceOCRComparisonService)
+            else OCRComparisonPolicy(version="optional-ocr-quality-v1")
+        )
+        # 旧Provider未提供分数时保持兼容；一旦提供分数必须通过同一质量门槛。
+        legacy_observations = tuple(
+            item for item in legacy_observations
+            if item.provider_score is None or policy.accepts_provider_score(item)
+        )
         result = replace(result, ocr_observations=legacy_observations)
 
         if not raw_ocr_tasks and source_ocr_task is None:
@@ -752,6 +753,16 @@ class VisionExtractionService[InvoiceT]:
             source_result = await source_ocr_task
             if source_result.status is OCRProviderStatus.AVAILABLE:
                 raw_results = (*raw_results, source_result)
+        if isinstance(comparison_service, DeterministicMultiSourceOCRComparisonService):
+            raw_results = tuple(comparison_service.filter_result(item) for item in raw_results)
+        else:
+            raw_results = tuple(
+                replace(item, observations=tuple(
+                    observation for observation in item.observations
+                    if policy.accepts_provider_score(observation)
+                ))
+                for item in raw_results
+            )
         if persist_artifacts and self._artifact_service is not None:
             try:
                 await self._artifact_service.store_ocr(
@@ -765,7 +776,6 @@ class VisionExtractionService[InvoiceT]:
                     "ocr_artifact_storage_degraded",
                     extra={"error_type": type(exc).__name__},
                 )
-        comparison_service = self._ocr_comparison_service
         facts = self._correction_scope_resolver.current_facts(result.invoice)
         if comparison_service is None:
             return replace(

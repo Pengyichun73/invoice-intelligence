@@ -21,6 +21,7 @@ from invoice_intelligence.application.ports.extraction_queue import (
 from invoice_intelligence.application.ports.validation import OCRReadinessProbe
 from invoice_intelligence.application.services.idempotency import normalize_idempotency_key
 from invoice_intelligence.application.services.memory_governance import MemoryGovernanceService
+from invoice_intelligence.application.services.ocr_readiness import optional_ocr_available
 from invoice_intelligence.application.services.validation_recovery import (
     load_recovery_baseline,
     recovery_plan,
@@ -145,11 +146,9 @@ class CatalogAccuracyValidationService:
         governed = next(
             (item for item in catalogs if item.catalog_version == index.catalog_version.value), None
         )
+        ocr_available = await optional_ocr_available(self._ocr_readiness)
         checks = [
-            {
-                "code": "ocr_ready",
-                "passed": bool(self._ocr_readiness and await self._ocr_readiness.check_ready()),
-            },
+            {"code": "ocr_optional", "passed": True, "available": ocr_available},
             {"code": "index_complete", "passed": bool(index.is_valid and digest)},
             {"code": "index_inactive", "passed": not index.is_active},
             {
@@ -412,10 +411,6 @@ class CatalogAccuracyValidationService:
             )
         ):
             raise ResourceConflictError("Independent validation attempt is not permitted")
-        if recovery is None and (
-            self._ocr_readiness is None or not await self._ocr_readiness.check_ready()
-        ):
-            raise ServiceUnavailableError("Validation OCR dependency unavailable")
         payload = {
             **prior,
             "previous_run_id": previous_run_id,
@@ -460,7 +455,7 @@ class CatalogAccuracyValidationService:
                 "recovery": recovery,
                 "checks": [
                     {"code": "saved_ocr_reusable", "passed": True}
-                    if check["code"] == "ocr_ready"
+                    if check["code"] in {"ocr_ready", "ocr_optional"}
                     else check
                     for check in prior["checks"]
                 ],
@@ -616,12 +611,6 @@ class CatalogAccuracyValidationService:
             )
         ):
             raise ResourceConflictError("Previous validation execution evidence changed")
-        if (
-            not recovering
-            and (existing is None or existing.status is not IdempotencyStatus.COMPLETED)
-            and (self._ocr_readiness is None or not await self._ocr_readiness.check_ready())
-        ):
-            raise ServiceUnavailableError("Catalog validation OCR dependency unavailable")
         candidate_run_id = "run_" + uuid5(NAMESPACE_URL, f"{operation}:{checksum}").hex
         request_operation = self._scope(context, index_version, "request")
         request_key = sha256(normalize_idempotency_key(idempotency_key).encode()).hexdigest()
@@ -799,8 +788,6 @@ class CatalogAccuracyValidationService:
         if not state.get("retry_allowed") or state.get("retry_token") != retry_token:
             raise ResourceConflictError("Validation retry state changed or is not recoverable")
         await self._verify(context, payload)
-        if self._ocr_readiness is None or not await self._ocr_readiness.check_ready():
-            raise ServiceUnavailableError("Validation retry OCR dependency unavailable")
         run = await self._queries.get_run(run_id, context.tenant_id)
         snapshot = await self._retry_queue.failed_start(context.tenant_id, run_id)
         if run is None or snapshot is None or self._retry_token(snapshot) != retry_token:

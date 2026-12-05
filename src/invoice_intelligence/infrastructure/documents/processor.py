@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import unicodedata
 import warnings
 from io import BytesIO
 from pathlib import Path
@@ -45,6 +46,7 @@ _MIME_BY_PIL_FORMAT = {
     "PNG": "image/png",
     "WEBP": "image/webp",
 }
+_MIN_TEXT_LAYER_CHARACTERS = 30
 
 
 class PillowMuPdfDocumentProcessor:
@@ -451,6 +453,7 @@ class PillowMuPdfDocumentProcessor:
                     raise InvalidDocumentError("PDF page count changed during processing")
                 for index in range(expected_page_count):
                     page = document.load_page(index)
+                    text_layer = PillowMuPdfDocumentProcessor._pdf_text_layer(page)
                     rect = page.rect
                     area = rect.width * rect.height
                     scale = min(
@@ -505,6 +508,7 @@ class PillowMuPdfDocumentProcessor:
                             page_number=index + 1,
                             width=pixmap.width,
                             height=pixmap.height,
+                            text_layer=text_layer,
                         )
                     )
         except InvalidDocumentError:
@@ -512,3 +516,17 @@ class PillowMuPdfDocumentProcessor:
         except Exception as exc:
             raise InvalidDocumentError("PDF failed during page rendering") from exc
         return tuple(rendered)
+
+    @staticmethod
+    def _pdf_text_layer(page: pymupdf.Page) -> str | None:
+        """Return bounded text only when the embedded layer is useful."""
+        try:
+            text = page.get_text("text", sort=True).replace("\x00", "").strip()
+        except Exception:
+            return None
+        meaningful = sum(character.isalnum() for character in text)
+        if meaningful < _MIN_TEXT_LAYER_CHARACTERS:
+            return None
+        normalized = unicodedata.normalize("NFKC", text)
+        # 保留换行供标签/值关联；限制单页文本，避免异常PDF放大状态。
+        return normalized[:200_000]

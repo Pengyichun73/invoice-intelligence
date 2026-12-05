@@ -7,6 +7,11 @@ param(
     [switch]$IncludeFrontend,
     [switch]$PublicAccess,
     [switch]$LocalBge,
+    [switch]$IncludeOcr,
+    [ValidateSet('compose.local.yml', 'compose.local-public.yml', 'compose.desktop.yml',
+        'compose.desktop-public.yml', 'compose.invited-public.yml')]
+    [string]$ComposeFile,
+    [ValidateSet('auto', 'gpu', 'cpu')][string]$OcrDevice = 'auto',
     [ValidateSet('migration', 'api', 'extraction-worker', 'invoice-segmentation-worker',
         'memory-admission', 'index-rebuild', 'conflict-reevaluation',
         'transaction-analysis-worker', 'storage-lifecycle-worker', 'evaluation-worker')]
@@ -17,9 +22,6 @@ $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $RunRoot = Join-Path $ProjectRoot '.data\run'
 $LogRoot = Join-Path $ProjectRoot '.data\logs'
-$OcrExecutable = Join-Path $ProjectRoot '.venv-ocr\Scripts\paddlex.exe'
-$OcrPipeline = Join-Path $ProjectRoot 'conf\ocr\ppocrv6_small_v1.yaml'
-$OcrPort = 8277
 $FrontendRoot = Join-Path $ProjectRoot 'frontend'
 $ViteEntry = Join-Path $FrontendRoot 'node_modules\vite\bin\vite.js'
 $compose = @(
@@ -29,12 +31,21 @@ $compose = @(
     '-f', (Join-Path $ProjectRoot 'compose.local-oidc.yml')
 )
 if ($LocalBge) {
+    $compose += @('-f', (Join-Path $ProjectRoot 'compose.ocr.yml'),
+        '-f', (Join-Path $ProjectRoot 'compose.ocr-clients.yml'))
     if ($PublicAccess) {
         $compose += @('-f', (Join-Path $ProjectRoot 'compose.vercel.yml'))
     }
 } else {
     $desktopCompose = if ($PublicAccess) { 'compose.local-public.yml' } else { 'compose.local.yml' }
     $compose = @('compose', '-p', 'invoice-intelligence', '-f', (Join-Path $ProjectRoot $desktopCompose))
+}
+if ($ComposeFile) {
+    if ($LocalBge -or $PublicAccess) {
+        throw '-ComposeFile cannot be combined with -LocalBge or -PublicAccess.'
+    }
+    $compose = @('compose', '-p', 'invoice-intelligence', '-f',
+        (Join-Path $ProjectRoot $ComposeFile))
 }
 $services = @(
     'postgres', 'postgres-checkpoint', 'postgres-auth', 'keycloak',
@@ -67,12 +78,12 @@ if ($RebuildDependencies -and -not $Build) {
     throw '-RebuildDependencies requires -Build.'
 }
 
-function Test-HostOcr {
+function Start-ContainerOcr {
     try {
-        $response = Invoke-RestMethod -Uri "http://127.0.0.1:$OcrPort/openapi.json" -TimeoutSec 3
-        return $null -ne $response.paths.'/ocr'
+        $selected = & (Join-Path $PSScriptRoot 'ensure-invoice-ocr.ps1') -Device $OcrDevice -Build:$Build
+        Write-Host "Container OCR: ready ($selected)"
     } catch {
-        return $false
+        Write-Warning "OCR辅助容器未就绪；继续使用视觉与PDF文本层。$($_.Exception.Message)"
     }
 }
 
@@ -170,45 +181,6 @@ function Wait-ForService([scriptblock]$Probe, [string]$Name, [string]$Marker, [i
         Start-Sleep -Seconds 2
     }
     throw "$Name did not become ready within $Seconds seconds; inspect .data/logs/$Name.stderr.log"
-}
-
-function Start-HostOcr {
-    $managed = Get-ManagedProcess 'intelligence-ocr' $OcrExecutable
-    if (Test-HostOcr) { return }
-    if ($null -ne $managed) {
-        Wait-ForService { Test-HostOcr } 'intelligence-ocr' $OcrExecutable 180
-        return
-    }
-    if (Test-PortOpen $OcrPort) { throw "Port $OcrPort is occupied by a service without the /ocr contract." }
-    Assert-LoopbackPortAvailable $OcrPort
-    if (-not (Test-Path -LiteralPath $OcrExecutable -PathType Leaf)) {
-        throw "Missing OCR executable: $OcrExecutable"
-    }
-    if (-not (Test-Path -LiteralPath $OcrPipeline -PathType Leaf)) {
-        throw "Missing OCR pipeline: $OcrPipeline"
-    }
-    New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-    $previousCache = $env:PADDLE_PDX_CACHE_HOME
-    try {
-        $env:PADDLE_PDX_CACHE_HOME = Join-Path $ProjectRoot '.data\paddlex-cache'
-        $process = Start-Process -FilePath $OcrExecutable -ArgumentList @(
-            '--serve', '--pipeline', "`"$OcrPipeline`"", '--host', '127.0.0.1',
-            '--port', "$OcrPort", '--device', 'gpu:0'
-        ) -WorkingDirectory $ProjectRoot -RedirectStandardOutput (
-            Join-Path $LogRoot 'intelligence-ocr.stdout.log'
-        ) -RedirectStandardError (
-            Join-Path $LogRoot 'intelligence-ocr.stderr.log'
-        ) -WindowStyle Hidden -PassThru
-    } finally {
-        $env:PADDLE_PDX_CACHE_HOME = $previousCache
-    }
-    Save-ManagedProcess 'intelligence-ocr' $process
-    try {
-        Wait-ForService { Test-HostOcr } 'intelligence-ocr' $OcrExecutable 180
-    } catch {
-        Stop-ManagedService 'intelligence-ocr' $OcrExecutable
-        throw
-    }
 }
 
 function Start-Frontend {
@@ -452,12 +424,11 @@ Push-Location $ProjectRoot
 try {
     switch ($Action) {
         'start-ocr' {
-            Start-HostOcr
-            Write-Host "Host OCR ${OcrPort}: ready"
+            Start-ContainerOcr
         }
         'start' {
             if ($LocalBge) { Assert-LocalModelImages }
-            Start-HostOcr
+            if ($IncludeOcr) { Start-ContainerOcr }
             if ($Build) {
                 Build-ApplicationImage $applicationBuildServices
             }
@@ -467,7 +438,7 @@ try {
             }
             if ($Build) { Complete-ApplicationBuild }
             if ($IncludeFrontend -and $LocalBge) { Start-Frontend }
-            Write-Host "OCR mode: host 127.0.0.1:$OcrPort"
+            Write-Host "OCR: $(if ($IncludeOcr) { 'container auxiliary' } else { 'not started; PDF text/vision continue' })"
             Invoke-Compose @('ps', 'api', 'extraction-worker', 'memory-admission')
         }
         'update' {
@@ -481,7 +452,8 @@ try {
         }
         'status' {
             Invoke-Compose @('ps')
-            Write-Host "Host OCR ${OcrPort}: $(if (Test-HostOcr) { 'ready' } else { 'unavailable' })"
+            $ocrContainer = @(& docker compose --env-file .env.compose -f compose.ocr.yml --profile ocr ps --format '{{.Status}}' ocr 2>$null)
+            Write-Host "Container OCR: $(if ($ocrContainer -match 'healthy') { 'ready' } else { 'optional/unavailable' })"
             Write-Host "Frontend 15173: $(if (Test-Frontend) { 'ready' } else { 'unavailable' })"
         }
         'cleanup' {
@@ -490,7 +462,7 @@ try {
         'stop' {
             Invoke-Compose @('stop')
             Stop-ManagedService 'intelligence-frontend' $ViteEntry
-            Stop-ManagedService 'intelligence-ocr' $OcrExecutable
+            & docker compose --env-file .env.compose -f compose.ocr.yml --profile ocr stop ocr | Out-Null
         }
     }
 } finally {

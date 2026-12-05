@@ -1,0 +1,12 @@
+services:
+  ocr:
+    image: invoice-intelligence-ocr:gpu
+    build:
+      context: ./deploy/ocr
+      dockerfile: Dockerfile.runtime
+      args:
+        OCR_RUNTIME_IMAGE: invoice-intelligence-ocr-runtime:gpu
+    command: [paddlex, --serve, --pipeline, /opt/ocr/pipeline.yaml, --host, 0.0.0.0, --port, "8080", --device, "gpu:0"]
+    gpus: all
+    cpus: 2
+    mem_limit: 3g

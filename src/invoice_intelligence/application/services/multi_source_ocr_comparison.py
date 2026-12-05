@@ -140,7 +140,7 @@ class OCRComparisonPolicy:
 
     version: str
     provider_score_thresholds: Mapping[str, float] = field(default_factory=dict)
-    default_provider_score_threshold: float = 0.0
+    default_provider_score_threshold: float = 0.5
     covered_field_paths: frozenset[str] = frozenset()
     field_risk_levels: Mapping[str, OCRComparisonRiskLevel] = field(default_factory=dict)
     default_field_risk_level: OCRComparisonRiskLevel = OCRComparisonRiskLevel.STANDARD
@@ -203,7 +203,10 @@ class OCRComparisonPolicy:
         )
         return risk in self.review_risk_levels
 
-    def accepts_provider_score(self, observation: RawOCRObservation) -> bool:
+    def accepts_provider_score(self, observation: RawOCRObservation | OCRFieldObservation) -> bool:
+        # PDF文本层不是模型置信度输出；它可补充文字，但不能被伪造成视觉定位证据。
+        if observation.provider_name == "pdf_text_layer":
+            return True
         threshold = self.provider_score_thresholds.get(
             observation.provider_name,
             self.default_provider_score_threshold,
@@ -278,7 +281,10 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
         )
         definitions = self._runtime_definitions(definition_templates, result)
         definition_by_path = {item.canonical_field_path: item for item in definitions}
-        available_raw = self._available_observations(raw_results)
+        available_raw = tuple(
+            item for item in self._available_observations(raw_results)
+            if item.provider_name != "pdf_text_layer"
+        )
         bound, unresolved, new_bindings = await self._bind_raw_observations(
             tenant_id=tenant_id,
             document_id=document_id,
@@ -313,6 +319,9 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             observations=bound,
             definitions=definition_by_path,
             unresolved=unresolved,
+            visual_unresolved=self._visual_unresolved_paths(
+                result.field_binding_evidence, definition_by_path, bound, all_raw,
+            ),
             unavailable=unavailable,
             partial_unavailable=partial_unavailable,
             provider_anomalies=tuple(
@@ -320,6 +329,7 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             ),
         )
         comparisons = self._with_disambiguation(comparisons, disambiguation)
+        comparisons = self._with_pdf_text_support(comparisons, all_raw, definition_by_path)
         self._record_telemetry(raw_results, bound, comparisons)
         return replace(
             result,
@@ -365,6 +375,10 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             observations=result.ocr_observations,
             definitions=by_path,
             unresolved=unresolved,
+            visual_unresolved=self._visual_unresolved_paths(
+                result.field_binding_evidence, by_path,
+                result.ocr_observations, result.raw_ocr_observations,
+            ),
             unavailable=not result.raw_ocr_observations,
             partial_unavailable=any(
                 "ocr_comparison.provider_partial_unavailable" in item.reason_codes
@@ -607,12 +621,13 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
                 supporting_sources=(),
                 conflicting_sources=(),
                 outcome=(
-                    OCRComparisonOutcome.UNAVAILABLE
-                    if unavailable
-                    else OCRComparisonOutcome.UNRESOLVED
+                    OCRComparisonOutcome.VISION_ONLY
+                    if vision.get(field_path, ()) and not unavailable
+                    else OCRComparisonOutcome.UNAVAILABLE
                 ),
                 reason_codes=tuple(sorted(provider_reasons)),
-                review_required=not unavailable,
+                # 降级只记录辅助来源缺失；不把OCR在线与否变成视觉字段的硬门禁。
+                review_required=False,
             )
             for field_path in sorted(set(vision) | set(ocr_by_path))
         )
@@ -1824,6 +1839,7 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
         unavailable: bool,
         partial_unavailable: bool,
         provider_anomalies: tuple[str, ...],
+        visual_unresolved: frozenset[str] | None = None,
     ) -> tuple[OCRVisionComparison, ...]:
         by_path: dict[str, list[OCRFieldObservation]] = {}
         for observation in observations:
@@ -1847,7 +1863,8 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             if field_path in unresolved:
                 outcome = OCRComparisonOutcome.UNRESOLVED
                 reasons.add("ocr_comparison.field_binding_unresolved")
-                review_required = True
+                # OCR自身的绑定未决只保留候选；视觉字段歧义和已确认异值仍需审核。
+                review_required = visual_unresolved is None or field_path in visual_unresolved
                 supporting: tuple[str, ...] = ()
                 conflicting: tuple[str, ...] = ()
                 # 绑定未决不能掩盖已接受OCR与Vision之间的实际异值。
@@ -1860,7 +1877,14 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
                     )
                     if compared is OCRComparisonOutcome.CONFLICTING:
                         outcome, supporting, conflicting = compared, support, conflict
+                        review_required = True
                         reasons.update(value_reasons)
+                if not review_required:
+                    outcome = (
+                        OCRComparisonOutcome.VISION_ONLY if vision_values
+                        else OCRComparisonOutcome.UNAVAILABLE
+                    )
+                    reasons.add("ocr_comparison.auxiliary_binding_unresolved")
             elif unavailable and not ocr_values:
                 outcome = OCRComparisonOutcome.UNAVAILABLE
                 reasons.update(
@@ -1875,9 +1899,9 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             elif vision_values and not ocr_values:
                 outcome = OCRComparisonOutcome.VISION_ONLY
                 reasons.add("ocr_comparison.vision_only")
-                review_required = self._policy.requires_vision_only_review(field_path)
-                if review_required:
-                    reasons.add("ocr_comparison.field_risk_requires_review")
+                # 视觉结果具有更高权重。缺少OCR辅助本身不阻断，
+                # 除非视觉侧已存在字段级冲突或不可读证据。
+                review_required = False
                 supporting = (EvidenceSource.VISUAL.value,)
                 conflicting = ()
             elif ocr_values and not vision_values:
@@ -2583,6 +2607,30 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
         return anchor, None
 
     @classmethod
+    def _visual_unresolved_paths(
+        cls,
+        evidence: Sequence[FieldBindingEvidence],
+        definitions: Mapping[str, FieldSemanticDefinition],
+        observations: Sequence[OCRFieldObservation],
+        raw_observations: tuple[RawOCRObservation, ...],
+    ) -> frozenset[str]:
+        # 新旧OCR观察均可复算身份，避免把辅助标签歧义当成视觉模型自身歧义。
+        visual_links = tuple(
+            item for item in evidence
+            if not (item.current_value_source or "").startswith("ocr:")
+            and item.evidence_id not in {
+                ocr_binding_evidence_id(item.document_id, observation)
+                for observation in raw_observations
+            }
+        )
+        unresolved: dict[str, set[str]] = {}
+        cls._merge_visual_binding_uncertainty(
+            visual_links, definitions, unresolved,
+            observations=observations, raw_observations=raw_observations,
+        )
+        return frozenset(unresolved)
+
+    @classmethod
     def _merge_visual_binding_uncertainty(
         cls,
         evidence: Sequence[FieldBindingEvidence],
@@ -2738,12 +2786,63 @@ class DeterministicMultiSourceOCRComparisonService[InvoiceT]:
             if self._policy.accepts_provider_score(observation)
         )
 
+    def filter_result(self, result: RawOCRResult) -> RawOCRResult:
+        """在存储、复核及字段绑定前丢弃低质量辅助文字。"""
+        return replace(
+            result,
+            observations=tuple(
+                item for item in result.observations if self._policy.accepts_provider_score(item)
+            ),
+        )
+
+    @property
+    def quality_policy(self) -> OCRComparisonPolicy:
+        return self._policy
+
+    def _with_pdf_text_support(
+        self,
+        comparisons: tuple[OCRVisionComparison, ...],
+        observations: tuple[RawOCRObservation, ...],
+        definitions: Mapping[str, FieldSemanticDefinition],
+    ) -> tuple[OCRVisionComparison, ...]:
+        # 只确认已存在的视觉候选；不生成字段值、坐标、冲突或自动通过结论。
+        support: dict[str, set[str]] = {}
+        for item in observations:
+            if item.provider_name != "pdf_text_layer":
+                continue
+            match = self._match_label(item.observed_text, tuple(definitions.values()))
+            if match is not None and match.inline_value and len(match.candidate_paths) == 1:
+                support.setdefault(match.candidate_paths[0], set()).add(match.inline_value)
+        enriched = []
+        for comparison in comparisons:
+            path = comparison.canonical_field_path
+            definition = definitions.get(path)
+            values = support.get(path, ())
+            kind = self._value_kind(path, definition.value_type) if definition else _ValueKind.TEXT
+            if len(comparison.vision_candidates) == 1 and any(
+                (candidate := self._normalize_comparable(value, kind)) is not None
+                and candidate == self._normalize_comparable(comparison.vision_candidates[0], kind)
+                for value in values
+            ):
+                comparison = replace(
+                    comparison,
+                    supporting_sources=tuple(
+                        sorted({*comparison.supporting_sources, "pdf_text_layer"})
+                    ),
+                    reason_codes=tuple(
+                        sorted({*comparison.reason_codes, "pdf_text_layer.supports_vision"})
+                    ),
+                )
+            enriched.append(comparison)
+        return tuple(enriched)
+
     def _raw_observations(
         self,
         results: Sequence[RawOCRResult],
     ) -> tuple[RawOCRObservation, ...]:
         return self._sort_raw(
             observation for result in results for observation in result.observations
+            if self._policy.accepts_provider_score(observation)
         )
 
     @classmethod

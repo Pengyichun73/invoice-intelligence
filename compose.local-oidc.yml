@@ -21,7 +21,7 @@ services:
       INVOICE_INTELLIGENCE_MEMORY_PATTERN_ISOLATED_BINDINGS: ${INVOICE_MEMORY_PATTERN_ISOLATED_BINDINGS:-{}}
       INVOICE_INTELLIGENCE_MEMORY_ACCURACY_VALIDATION_BINDINGS: ${INVOICE_MEMORY_ACCURACY_VALIDATION_BINDINGS:-{}}
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://ocr:8080
     depends_on:
       local-bge-embedding: {condition: service_healthy}
       local-bge-rerank: {condition: service_healthy}
@@ -35,7 +35,7 @@ services:
       INVOICE_INTELLIGENCE_RERANKING_PROVIDER: local
       INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://ocr:8080
       INVOICE_INTELLIGENCE_EXAMPLE_RETRIEVAL_MAX_FIELDS: "19"
       INVOICE_INTELLIGENCE_MEMORY_PATTERN_MODE: ${INVOICE_MEMORY_PATTERN_MODE:-shadow}
       INVOICE_INTELLIGENCE_MEMORY_PATTERN_VALIDATION_TENANTS: ${INVOICE_MEMORY_PATTERN_VALIDATION_TENANTS:-[]}
@@ -56,7 +56,7 @@ services:
       INVOICE_INTELLIGENCE_QUERY_REWRITE_PROVIDER: disabled
       INVOICE_INTELLIGENCE_MILVUS_DENSE_DIMENSION: "1024"
       INVOICE_INTELLIGENCE_MILVUS_URI: http://milvus:19530
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://ocr:8080
     depends_on:
       local-bge-embedding: {condition: service_healthy}
       local-bge-rerank: {condition: service_healthy}
@@ -73,7 +73,7 @@ services:
       INVOICE_INTELLIGENCE_MEMORY_PATTERN_RELEASE_OBJECTS: ${INVOICE_MEMORY_PATTERN_RELEASE_OBJECTS:-{}}
       INVOICE_INTELLIGENCE_MEMORY_PATTERN_ISOLATED_BINDINGS: ${INVOICE_MEMORY_PATTERN_ISOLATED_BINDINGS:-{}}
       INVOICE_INTELLIGENCE_MEMORY_ACCURACY_VALIDATION_BINDINGS: ${INVOICE_MEMORY_ACCURACY_VALIDATION_BINDINGS:-{}}
-      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://host.docker.internal:8277
+      INVOICE_INTELLIGENCE_OCR_BASE_URL: http://ocr:8080
     depends_on:
       local-bge-embedding: {condition: service_healthy}
       local-bge-rerank: {condition: service_healthy}
@@ -99,7 +99,7 @@ services:
     image: invoice-intelligence-local-bge-embedding:latest
     pull_policy: never
     profiles: [core]
-    restart: unless-stopped
+    restart: "no"
     environment:
       LOCAL_BGE_KIND: embedding
       LOCAL_BGE_DEVICE: cuda
@@ -121,7 +121,7 @@ services:
     image: invoice-intelligence-local-bge-rerank:latest
     pull_policy: never
     profiles: [core]
-    restart: unless-stopped
+    restart: "no"
     environment:
       LOCAL_BGE_KIND: rerank
       LOCAL_BGE_DEVICE: cuda

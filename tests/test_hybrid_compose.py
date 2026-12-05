@@ -68,5 +68,5 @@ def test_server_storage_is_isolated_and_only_binds_loopback():
     for service in config["services"].values():
         assert all(port["host_ip"] == "127.0.0.1" for port in service["ports"])
         assert service["secrets"] and service["volumes"]
-        assert service["restart"] == "unless-stopped"
+        assert service["restart"] == "no"
         assert int(service["mem_limit"]) <= 1024 ** 3

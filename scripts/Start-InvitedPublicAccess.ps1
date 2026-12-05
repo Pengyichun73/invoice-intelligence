@@ -1,5 +1,6 @@
 param(
     [switch]$VerifySetup,
+    [switch]$IncludeOcr,
     [ValidateRange(30, 600)][int]$TimeoutSeconds = 300,
     [ValidateSet('http2', 'quic', 'auto')][string]$TunnelProtocol = 'auto'
 )
@@ -52,18 +53,18 @@ try {
     $managedKey = [Environment]::GetEnvironmentVariable('LOCAL_CODEX_API_KEY','User')
     if ($managedKey) { $env:LOCAL_CODEX_API_KEY = $managedKey }
     Invoke-InvitedCompose @('up','-d','--no-build','--pull','never','--wait','--wait-timeout','120','database-tunnel','etcd','object-storage','milvus','keycloak')
+    $projectNetwork = 'invoice-intelligence_default'
+    $networkExists = @(& docker network inspect $projectNetwork --format '{{.Id}}' 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $networkExists.Count -ne 1) { throw '发票Compose网络尚未建立，未启动OCR。' }
     Invoke-InvitedCompose @('up','-d','--no-deps','--no-build','--pull','never','--wait','--wait-timeout','120','api','extraction-worker','invoice-segmentation-worker','memory-admission','conflict-reevaluation','transaction-analysis-worker','storage-lifecycle-worker')
     Wait-InvitedHttp 'http://127.0.0.1:8200/api/v1/health' 60
     Wait-InvitedHttp 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' 60
     $discovery = Invoke-RestMethod 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' -TimeoutSec 5
     if ($discovery.issuer -ne 'https://invoice.takagihub.online/realms/invoice-acceptance') { throw 'OIDC入口未切换到受邀域名。' }
-    # 只启动既有OCR服务，不执行识别。已运行的外部服务不由失败回收逻辑停止。
-    $ocrExecutable = Join-Path $InvoiceProjectRoot '.venv-ocr/Scripts/paddlex.exe'
-    $ocrMarkers = @((Join-Path $InvoiceProjectRoot 'conf/ocr/ppocrv6_small_v1.yaml'),'--port','8277')
-    $hadOcr = @(Get-InvoiceOwnedProcess $ocrExecutable $ocrMarkers).Count -gt 0
-    & (Join-Path $PSScriptRoot 'manage-intelligence.ps1') -Action start-ocr
-    if (-not $hadOcr -and @(Get-InvoiceOwnedProcess $ocrExecutable $ocrMarkers).Count) {
-        $createdProcesses.Add(@{ executable = $ocrExecutable; markers = $ocrMarkers })
+    # OCR是可选辅助容器；GPU失败时脚本按CPU回退，最终不可用也不阻断视觉提取。
+    if ($IncludeOcr) {
+        try { & (Join-Path $PSScriptRoot 'ensure-invoice-ocr.ps1') -Device auto | Out-Host }
+        catch { Write-Warning "OCR辅助容器未就绪；继续使用视觉与PDF文本层。$($_.Exception.Message)" }
     }
     $node = (Get-Command node.exe).Source
     $originScript = Join-Path $PSScriptRoot 'public-access/origin.mjs'

@@ -13,6 +13,7 @@ from invoice_intelligence.application.ports.business_persistence import Idempote
 from invoice_intelligence.application.services.catalog_accuracy_validation import (
     CatalogAccuracyValidationService,
 )
+from invoice_intelligence.application.services.ocr_readiness import optional_ocr_available
 from invoice_intelligence.application.services.validation_recovery import (
     REPAIR_CONTRACT,
     repaired_recovery_plan,
@@ -166,11 +167,9 @@ class MemoryAccuracyValidationService(CatalogAccuracyValidationService):
                 qualified = True
             except ResourceConflictError:
                 pass
+        ocr_available = await optional_ocr_available(self._ocr_readiness)
         checks = [
-            {
-                "code": "ocr_ready",
-                "passed": bool(self._ocr_readiness and await self._ocr_readiness.check_ready()),
-            },
+            {"code": "ocr_optional", "passed": True, "available": ocr_available},
             {"code": "case_index_ready", "passed": bool(fixed and ready and index.is_valid)},
             {"code": "index_inactive", "passed": not index.is_active},
             {
@@ -361,7 +360,7 @@ class MemoryAccuracyValidationService(CatalogAccuracyValidationService):
             },
             "checks": [
                 {"code": "saved_ocr_reusable", "passed": True}
-                if check["code"] in {"ocr_ready", "saved_ocr_reusable"}
+                if check["code"] in {"ocr_ready", "ocr_optional", "saved_ocr_reusable"}
                 else check
                 for check in prior["checks"]
             ],

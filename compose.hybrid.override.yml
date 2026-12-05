@@ -12,7 +12,7 @@ services:
     build:
       context: .
       dockerfile: docker/database-tunnel.Dockerfile
-    restart: unless-stopped
+    restart: "no"
     environment:
       DATABASE_SSH_HOST: 8.155.138.111
       DATABASE_SSH_USER: root
@@ -109,7 +109,7 @@ services:
     build:
       context: .
       dockerfile: docker/frontend.Dockerfile
-    restart: unless-stopped
+    restart: "no"
     ports: ["127.0.0.1:15173:8080"]
     depends_on:
       api: {condition: service_healthy}

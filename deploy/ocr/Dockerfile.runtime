@@ -1,0 +1,6 @@
+# 运行时底座由本机已验证镜像显式保留；构建不下载Python/CUDA依赖。
+ARG OCR_RUNTIME_IMAGE=invoice-intelligence-ocr-runtime:cpu
+FROM ${OCR_RUNTIME_IMAGE}
+COPY pipeline.yaml /opt/ocr/pipeline.yaml
+LABEL io.invoice-intelligence.image-role="ocr"
+# CPU/GPU启动命令由各自Compose覆盖文件指定。

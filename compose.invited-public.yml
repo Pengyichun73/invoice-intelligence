@@ -7,6 +7,8 @@ include:
       - compose.desktop.override.yml
       - compose.hybrid.override.yml
       - compose.invited.override.yml
+      - compose.ocr.yml
+      - compose.ocr-clients.yml
     env_file:
       - .env.compose
       - .data/invited-public/connection.env

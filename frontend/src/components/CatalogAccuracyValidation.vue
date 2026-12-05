@@ -3,7 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, w
 import { BookOpenCheck, ChevronLeft, ChevronRight, Play, RefreshCw, X } from 'lucide-vue-next'
 import { INVOICE_FIELDS, errorFeedback, formatDate, formatFieldValue } from '../api/client.js'
 import { governanceApi } from '../api/governance.js'
-import { accuracyCheckLabel, accuracyFailureMessage, accuracyStatusLabels, createCatalogAccuracyValidation } from '../views/catalogAccuracyValidation.js'
+import { accuracyCheckLabel, accuracyCheckResult, accuracyFailureMessage, accuracyStatusLabels, createCatalogAccuracyValidation } from '../views/catalogAccuracyValidation.js'
 
 const props = defineProps({ indexVersion: { type: String, required: true }, indexActive: Boolean,
   kind: { type: String, default: 'catalog' } })
@@ -240,7 +240,7 @@ onBeforeUnmount(stop)
         @change="toggleField(field.field_path, $event.target.checked)" />{{ field.display_name }}</label>
     </fieldset>
     <ul v-if="state.session?.checks?.length" class="accuracy-checks">
-      <li v-for="check in state.session.checks" :key="check.code">{{ accuracyCheckLabel(check.code) }}：{{ check.passed ? '通过' : '阻断' }}</li>
+      <li v-for="check in state.session.checks" :key="check.code">{{ accuracyCheckLabel(check.code) }}：{{ accuracyCheckResult(check) }}</li>
     </ul>
     <p v-if="state.session?.status === 'review_required'">业务提取仍需人工审核。人工审核可完成提取，但目标字段若依赖人工确认，本次自动准确性验收仍不能通过；请先核对运行证据和待审原因。</p>
     <div class="button-row">

@@ -545,14 +545,15 @@ class Settings(BaseSettings):
     ocr_remote_providers: tuple[PaddleXCompatibleOCRProviderSettings, ...] = ()
     ocr_comparison_policy_version: str = "multi-source-ocr-comparison-v1"
     ocr_comparison_provider_score_thresholds: dict[str, float] = Field(
-        default_factory=lambda: {"paddlex_ocr_http": 0.0}
+        default_factory=lambda: {"paddlex_ocr_http": 0.5}
     )
     ocr_comparison_default_provider_score_threshold: float = Field(
-        default=0.0,
+        default=0.5,
         ge=0.0,
         le=1.0,
     )
     ocr_comparison_covered_field_paths: tuple[str, ...] = ()
+    pdf_text_layer_enabled: bool = True
     ocr_comparison_default_field_risk_level: Literal["low", "standard", "high", "critical"] = (
         "standard"
     )

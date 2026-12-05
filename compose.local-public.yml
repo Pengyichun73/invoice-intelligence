@@ -8,4 +8,6 @@ include:
       - compose.hybrid.override.yml
       - compose.vercel.yml
       - compose.hybrid-public.override.yml
+      - compose.ocr.yml
+      - compose.ocr-clients.yml
     env_file: .env.compose

@@ -4,6 +4,18 @@
 前端、API和身份服务均不再依赖公网备案域名。现有服务器数据库继续经database-tunnel访问，原件与派生文件仍保留本机。
 这不是迁回旧本地数据库，不执行数据迁移，不重建账号或改变权限。
 
+OCR现为独立可选容器，普通启动不启动OCR。需要辅助识别时显式运行：
+
+```powershell
+pwsh -NoProfile -File scripts/manage-intelligence.ps1 -Action start -IncludeOcr
+# 业务已启动时单独准备OCR（auto：GPU优先，最多一次CPU回退）
+pwsh -NoProfile -File scripts/manage-intelligence.ps1 -Action start-ocr -OcrDevice auto
+```
+
+容器内地址为`http://ocr:8080`，不映射宿主端口；模型复用只读缓存，restart=no。
+OCR不可用不阻断可读视觉结果；不再主动启动宿主PaddleX进程。
+镜像构建、GPU／CPU边界及停止方式见[可选OCR说明](optional-ocr-sources-2026-12-06.md)。
+
 ```powershell
 pwsh -NoProfile -File scripts/manage-intelligence.ps1 -Action start
 ```

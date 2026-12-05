@@ -35,8 +35,8 @@ def summarize_paired_judgments(rows: Sequence[dict[str, Any]]) -> dict[str, Any]
             raise ValueError("Paired judgment has a repeated or invalid variant")
         if row.get("gold_complete") is not True:
             raise ValueError("Paired judgment lacks frozen independent gold")
-        if variant != "vision" and row.get("ocr_healthy") is not True:
-            raise ValueError("Paired judgment has unavailable OCR")
+        if type(row.get("ocr_healthy")) is not bool:
+            raise ValueError("Paired judgment has an invalid OCR availability marker")
         if type(row.get("index_source_overlap")) is not bool:
             raise ValueError("Paired judgment has an invalid index overlap marker")
         fields = row.get("fields")
@@ -74,6 +74,8 @@ def summarize_paired_judgments(rows: Sequence[dict[str, Any]]) -> dict[str, Any]
     for variants in cases.values():
         if set(variants) != VARIANTS:
             raise ValueError("Every case requires all three variants")
+        if variants["vision_ocr"]["ocr_healthy"] != variants["vision_ocr_memory"]["ocr_healthy"]:
+            raise ValueError("Paired variants have inconsistent OCR availability")
         reference = variants["vision"]
         checksum = reference["document_checksum"]
         if checksum in checksums:

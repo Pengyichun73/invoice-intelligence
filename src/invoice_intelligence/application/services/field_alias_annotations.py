@@ -191,12 +191,16 @@ class FieldAliasAnnotationService:
 
     async def ocr_boxes(self, context: TrustedTenantContext, run_id: str, page_number: int):
         self._require(context, MemoryPermission.SUBMIT_GOLD)
-        if self._raw_ocr is None:
-            raise ServiceUnavailableError("Raw OCR is not configured")
         image, _ = await self.page(context, run_id, page_number)
-        result = await self._raw_ocr.observe_raw((image,))
+        if self._raw_ocr is None:
+            # 原件归属及页码仍须验证；无OCR时人工框选继续可用。
+            return []
+        try:
+            result = await self._raw_ocr.observe_raw((image,))
+        except Exception:
+            return []
         if result.status is OCRProviderStatus.UNAVAILABLE:
-            raise ServiceUnavailableError("Raw OCR is unavailable")
+            return []
         boxes = []
         for item in result.observations:
             if item.bounding_box is None or item.page_number != image.page_number:
