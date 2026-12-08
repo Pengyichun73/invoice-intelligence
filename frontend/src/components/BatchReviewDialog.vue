@@ -13,7 +13,9 @@ import { createReviewConfirmation, reviewConfirmationIsCurrent } from '../views/
 import { mapBoxToSource, reviewLeaseUsable, reviewTaskChanged } from '../views/invoiceSession'
 import { fieldPresentation, compactText, reviewBindingsForField } from '../views/dataPresentation'
 import StatusBadge from './StatusBadge.vue'
+import OCRAuxiliaryNote from './OCRAuxiliaryNote.vue'
 import { useModalFocus } from '../composables/useModalFocus.js'
+import { decisionRecovery, pendingReview, canAcknowledgeRecovery } from '../views/decisionRecovery.js'
 
 const props = defineProps({ open: Boolean, embedded: Boolean, taskSnapshot: { type: Object, default: null }, runId: { type: String, default: '' }, regions: { type: Array, default: () => [] }, derivedPages: { type: Array, default: () => [] } })
 const emit = defineEmits(['close', 'updated', 'locate', 'annotate'])
@@ -35,6 +37,11 @@ const bindingReasons = reactive({})
 const bindingAssociations = reactive({})
 const confirmationSnapshot = ref(null)
 const draftStale = ref(false)
+const recoveryItem = computed(() => pendingReview(props.runId))
+const recoveryRead = ref(null)
+const canAcknowledge = computed(() => recoveryItem.value && canAcknowledgeRecovery(recoveryItem.value, recoveryRead.value))
+let objectGeneration = 0
+let readGeneration = 0
 const clock = ref(Date.now())
 const clockTimer = setInterval(() => { clock.value = Date.now() }, 1000)
 const fields = computed(() => actionableReviewFields(task.value?.request))
@@ -66,8 +73,10 @@ function stopTracking() {
 }
 
 async function trackSubmission(runId) {
+  const generation = objectGeneration
   if (!trackingSubmission || !props.open || props.runId !== runId) { stopTracking(); return }
   if (!busy.value) await refresh()
+  if (generation !== objectGeneration) return
   if (!trackingSubmission || !props.open || props.runId !== runId) { stopTracking(); return }
   if (run.value?.status === 'completed') {
     feedback.value = '审核已完成，可查看提取结果。'
@@ -87,7 +96,7 @@ async function trackSubmission(runId) {
     submissionTimer = setTimeout(() => { void trackSubmission(runId) }, 3000)
   }
 }
-const canSubmit = computed(() => reviewLeaseUsable(task.value, leaseToken.value, clock.value) && !busy.value && !draftStale.value
+const canSubmit = computed(() => reviewLeaseUsable(task.value, leaseToken.value, clock.value) && !busy.value && !draftStale.value && !recoveryItem.value
   && (fields.value.length || bindings.value.length))
 const canReclaim = computed(() => task.value?.status === 'claimed'
   && new Date(task.value.lease_expires_at).getTime() <= clock.value)
@@ -109,6 +118,8 @@ function acceptTask(nextTask) {
 
 async function refresh() {
   if (!props.runId) return
+  const generation = objectGeneration
+  const request = ++readGeneration
   const runId = props.runId
   const previousTask = task.value
   const previousToken = leaseToken.value
@@ -117,22 +128,27 @@ async function refresh() {
   try {
     const nextRun = await invoiceApi.run(runId)
     const nextTask = nextRun.status === 'pending_review' ? await invoiceApi.review(runId) : null
-    if (props.runId !== runId) return
+    if (props.runId !== runId || generation !== objectGeneration || request !== readGeneration || !props.open) return
     run.value = nextRun
     acceptTask(nextTask)
+    recoveryRead.value = { run: { run_id: nextRun.run_id, status: nextRun.status },
+      task: nextTask && { review_id: nextTask.review_id, revision: nextTask.revision, status: nextTask.status } }
     const keepLease = nextTask?.status === 'claimed' && previousToken
       && previousTask?.review_id === nextTask.review_id
       && previousTask.revision === nextTask.revision
       && new Date(nextTask.lease_expires_at).getTime() > Date.now()
-    leaseToken.value = keepLease ? previousToken : null
+    leaseToken.value = keepLease && !recoveryItem.value ? previousToken : null
     if (!trackingSubmission && nextRun.status === 'pending_review' && nextRun.failure_message) {
       error.value = nextRun.failure_message
     }
-  } catch (cause) { error.value = errorFeedback(cause).message }
-  finally { busy.value = false }
+  } catch (cause) { if (generation === objectGeneration && request === readGeneration) error.value = errorFeedback(cause).message }
+  finally { if (generation === objectGeneration && request === readGeneration) busy.value = false }
 }
 
 watch(() => [props.open, props.runId], ([open, runId], previous) => {
+  objectGeneration++
+  busy.value = false
+  recoveryRead.value = null
   if (!open || runId !== previous?.[1]) confirmationSnapshot.value = null
   if (!open || runId !== previous?.[1]) stopTracking()
   if (runId !== previous?.[1]) {
@@ -143,43 +159,58 @@ watch(() => [props.open, props.runId], ([open, runId], previous) => {
   if (open) void refresh()
 }, { immediate: true })
 watch(() => props.taskSnapshot, (next) => { if (!busy.value && next) acceptTask(next) })
-onBeforeUnmount(() => { stopTracking(); clearInterval(clockTimer) })
+onBeforeUnmount(() => { objectGeneration++; stopTracking(); clearInterval(clockTimer) })
+
+function acknowledgeRecovery() {
+  try {
+    decisionRecovery.acknowledge(recoveryItem.value, recoveryRead.value)
+    leaseToken.value = null
+    confirmationSnapshot.value = null
+    feedback.value = '已核对当前状态，不代表原提交成功；请重新领取租约并核对草稿。'
+  } catch (cause) { error.value = cause.message }
+}
 
 async function claim() {
-  if (!task.value || (!['pending_review', 'expired'].includes(task.value.status) && !canReclaim.value)) return
+  if (recoveryItem.value || !task.value || (!['pending_review', 'expired'].includes(task.value.status) && !canReclaim.value)) return
+  const generation = objectGeneration
   const runId = props.runId
   busy.value = true
   error.value = ''
   try {
     const response = await invoiceApi.claimReview(task.value.review_id, task.value.revision, 3600)
-    if (props.runId !== runId) return
+    if (props.runId !== runId || generation !== objectGeneration) return
     task.value = response.task
     leaseToken.value = response.lease_token || null
     if (!draftStale.value) confirmationSnapshot.value = null
     if (!leaseToken.value) error.value = '后端未返回审核租约，不能提交。'
   } catch (cause) {
+    if (generation !== objectGeneration) return
     if (cause.status === 409) await refresh()
+    if (generation !== objectGeneration) return
     error.value = errorFeedback(cause).message
   }
-  finally { busy.value = false }
+  finally { if (generation === objectGeneration) busy.value = false }
 }
 
 async function resume() {
-  if (!task.value?.can_resume || leaseToken.value || busy.value) return
+  if (recoveryItem.value || !task.value?.can_resume || leaseToken.value || busy.value) return
+  const generation = objectGeneration
   const runId = props.runId
   busy.value = true
   error.value = ''
   try {
     const response = await invoiceApi.resumeReview(task.value.review_id, task.value.revision)
-    if (props.runId !== runId) return
+    if (props.runId !== runId || generation !== objectGeneration) return
     task.value = response.task
     leaseToken.value = response.lease_token || null
     if (!draftStale.value) confirmationSnapshot.value = null
     if (!leaseToken.value) error.value = '后端未返回审核租约，不能提交。'
   } catch (cause) {
+    if (generation !== objectGeneration) return
     if (cause.status === 409) await refresh()
+    if (generation !== objectGeneration) return
     error.value = errorFeedback(cause).message
-  } finally { busy.value = false }
+  } finally { if (generation === objectGeneration) busy.value = false }
 }
 
 async function submit(confirmed = false) {
@@ -220,16 +251,18 @@ async function submit(confirmed = false) {
     return
   }
   correction = confirmationSnapshot.value.correction
+  const generation = objectGeneration
+  const submittedRunId = props.runId
   busy.value = true
   try {
-    const response = await invoiceApi.submitClaimedReview(
-      task.value.review_id,
-      buildReviewSubmissionEnvelope({
+    const envelope = buildReviewSubmissionEnvelope({
         expectedRevision: task.value.revision,
         leaseToken: leaseToken.value,
         correction,
-      }),
-    )
+      })
+    const response = await decisionRecovery.run([{ kind: 'review', id: task.value.review_id, runId: submittedRunId, revision: task.value.revision }],
+      () => invoiceApi.submitClaimedReview(task.value.review_id, envelope))
+    if (generation !== objectGeneration || props.runId !== submittedRunId) return
     confirmationSnapshot.value = null
     task.value = response.task
     run.value = response.run
@@ -241,12 +274,16 @@ async function submit(confirmed = false) {
     submissionTimer = setTimeout(() => { void trackSubmission(props.runId) }, 3000)
     emit('updated', props.runId)
   } catch (cause) {
+    if (generation !== objectGeneration) return
+    confirmationSnapshot.value = null
+    leaseToken.value = null
     error.value = errorFeedback(cause).message
+    if (recoveryItem.value) error.value = '审核结果待确认，服务端可能已经保存。请读取原任务，不要重复提交。'
     if (cause.status === 409) {
       await refresh()
       error.value = errorFeedback(cause).message
     }
-  } finally { busy.value = false }
+  } finally { if (generation === objectGeneration) busy.value = false }
 }
 
 function locate(item) {
@@ -268,6 +305,7 @@ function locate(item) {
         <p v-if="busy" role="status"><LoaderCircle class="spin" :size="16" />正在读取...</p>
         <p v-if="error" class="alert error" role="alert"><AlertCircle :size="16" />{{ error }}</p>
         <p v-if="feedback" class="alert neutral" role="status">{{ feedback }}</p>
+        <div v-if="recoveryItem" class="alert neutral" role="status"><span>该任务存在待确认提交，禁止再次提交或领取租约。</span><button type="button" class="secondary-btn" :disabled="busy" @click="refresh">读取待确认审核状态</button><button v-if="canAcknowledge" type="button" class="secondary-btn" :disabled="busy" @click="acknowledgeRecovery">已核对当前审核状态，解除保护</button></div>
         <p v-if="draftStale" class="alert error" role="alert">审核任务已变化，草稿已保留但不能直接提交。<button type="button" class="secondary-btn" @click="clearInputs">清除过期草稿</button></p>
         <p v-if="task?.status === 'claimed' && !leaseToken" class="context-note">{{ task.can_resume ? '当前账号已领取此任务，可继续审核。' : canReclaim ? '租约已到期，可重新领取。' : '该任务由其他审核人领取，当前窗口只读。' }}</p>
         <p v-if="task?.status === 'claimed' && leaseToken" class="context-note">租约到期：{{ new Date(task.lease_expires_at).toLocaleString('zh-CN') }}</p>
@@ -277,7 +315,7 @@ function locate(item) {
           <table><colgroup><col class="review-field-col"><col class="review-value-col"><col class="review-evidence-col"><col class="review-decision-col"></colgroup><thead><tr><th scope="col">字段</th><th scope="col">当前值</th><th scope="col">原因及证据</th><th scope="col">审核操作</th></tr></thead>
             <tbody><tr v-for="field in fields" :key="field.field_path">
               <td class="review-field-cell"><strong>{{ INVOICE_FIELDS[field.field_path] || field.field_path }}</strong><StatusBadge :value="fieldPresentation(field, { bindings, evidence, fields }).status" /><span class="review-blocker">{{ fieldPresentation(field, { bindings, evidence, fields }).blocker }}</span><code :title="field.field_path">{{ field.field_path }}</code></td>
-              <td data-label="当前值"><details v-if="formatFieldValue(field.field_path, field.current_value).length > 80" class="review-long-value"><summary><span>{{ compactText(formatFieldValue(field.field_path, field.current_value), 80) }}</span></summary><p>{{ formatFieldValue(field.field_path, field.current_value) }}</p></details><span v-else class="review-current-value">{{ formatFieldValue(field.field_path, field.current_value) }}</span></td>
+              <td data-label="当前值"><details v-if="formatFieldValue(field.field_path, field.current_value).length > 80" class="review-long-value"><summary><span>{{ compactText(formatFieldValue(field.field_path, field.current_value), 80) }}</span></summary><p>{{ formatFieldValue(field.field_path, field.current_value) }}</p></details><span v-else class="review-current-value">{{ formatFieldValue(field.field_path, field.current_value) }}</span><OCRAuxiliaryNote :field-path="field.field_path" :primary-value="field.current_value" :evidence="evidence" /></td>
               <td data-label="原因及证据"><ReviewFieldEvidence :field="field" :evidence="evidence" :bindings="bindings" :fields="fields" :reviews="task?.current_evidence_reviews || []" @locate="locate" @open-bindings="openFieldBindings" /></td>
               <td data-label="审核操作"><div class="review-controls"><select v-model="actions[field.field_path]" :aria-label="`${INVOICE_FIELDS[field.field_path] || field.field_path} 审核决定`" :disabled="!canSubmit"><option value="">选择审核决定</option><option value="confirm_correct">确认正确</option><option value="correct">人工修正</option><option value="confirm_incorrect">确认错误</option></select>
                 <template v-if="actions[field.field_path] === 'correct'"><ReviewValueCandidates :field="field" :evidence="evidence" :bindings="bindings" :disabled="!canSubmit" @choose="applyReviewValueCandidate(field.field_path, $event, values, nulls)" /><label class="review-input-label">修正值<input v-model="values[field.field_path]" :type="reviewInputMetadata(field.field_path).type" :disabled="!canSubmit || nulls[field.field_path]" /></label><label class="review-null-label"><input v-model="nulls[field.field_path]" type="checkbox" :disabled="!canSubmit" />设为空</label></template>
@@ -335,7 +373,7 @@ function locate(item) {
             </details>
           </details>
         </details>
-        <footer class="button-row"><button v-if="task && (['pending_review', 'expired'].includes(task.status) || canReclaim)" class="secondary-btn" type="button" :disabled="busy" @click="claim">领取审核</button><button v-if="task?.can_resume && !leaseToken" class="secondary-btn" type="button" :disabled="busy" @click="resume">继续审核</button><button v-if="task" class="secondary-btn" type="button" :disabled="busy" @click="emit('annotate', runId)"><BookOpenCheck :size="16" />标注字段同义名</button><button class="icon-btn" type="button" title="刷新审核状态" :disabled="busy" @click="refresh"><RefreshCw :size="16" /></button><button class="primary-btn" type="button" :disabled="!canSubmit" @click="submit">提交该票审核</button></footer>
+        <footer class="button-row"><button v-if="task && (['pending_review', 'expired'].includes(task.status) || canReclaim)" class="secondary-btn" type="button" :disabled="busy || !!recoveryItem" @click="claim">领取审核</button><button v-if="task?.can_resume && !leaseToken" class="secondary-btn" type="button" :disabled="busy || !!recoveryItem" @click="resume">继续审核</button><button v-if="task" class="secondary-btn" type="button" :disabled="busy" @click="emit('annotate', runId)"><BookOpenCheck :size="16" />标注字段同义名</button><button class="icon-btn" type="button" title="刷新审核状态" :disabled="busy" @click="refresh"><RefreshCw :size="16" /></button><button class="primary-btn" type="button" :disabled="!canSubmit" @click="submit">提交该票审核</button></footer>
       </section>
     </div>
   </Teleport>

@@ -37,7 +37,7 @@ def main():
         raise RuntimeError("ExistingPublicApplicationOwnershipUnclear")
     application = matches[0] if matches else cloudflare(ACCOUNT, "POST", f"/accounts/{ACCOUNT}/access/apps", {
         "name": "Invoice invited website", "domain": PUBLIC, "type": "self_hosted",
-        "session_duration": "8h", "allowed_idps": [identity["id"]],
+        "session_duration": "24h", "allowed_idps": [identity["id"]],
         "auto_redirect_to_identity": True, "app_launcher_visible": False,
         "service_auth_401_redirect": False, "skip_interstitial": True,
         "custom_non_identity_deny_url": "",
@@ -49,7 +49,7 @@ def main():
         raise RuntimeError("UnexpectedPublicPoliciesRequireInspection")
     policy = policies[0] if policies else cloudflare(ACCOUNT, "POST", f"/accounts/{ACCOUNT}/access/apps/{application['id']}/policies", {
         "name": "Invoice owner email only", "decision": "allow", "precedence": 1,
-        "session_duration": "8h", "include": [{"email": {"email": owner}}],
+        "session_duration": "24h", "include": [{"email": {"email": owner}}],
     })["result"]
     configuration["public"] = PUBLIC
     configuration["origin"] = ORIGIN

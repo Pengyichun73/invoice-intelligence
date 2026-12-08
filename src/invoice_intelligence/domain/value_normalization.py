@@ -10,6 +10,8 @@ from invoice_intelligence.domain.temporal import parse_current_datetime
 from invoice_intelligence.domain.value_comparison import PARTY_NAME_FIELDS, comparable_party_name
 
 NORMALIZATION_VERSION = "field-value-normalization-v1"
+# 仅用于审核展示诊断，不参与来源资格、自动通过、Gold评分或旧比较契约。
+IDENTIFIER_LAYOUT_HINT_VERSION = "identifier-hyphen-layout-hint-v1"
 FORMAT_RULES = frozenset({"amount_decimal", "calendar_date", "currency_parentheses"})
 IDENTIFIER_FIELDS = frozenset(
     {
@@ -69,6 +71,20 @@ def field_kind(field_path: str) -> str:
     if field_path in PARTY_NAME_FIELDS:
         return "name"
     return "currency" if field_path == "currency" else "text"
+
+
+def identifier_layout_hint_key(field_path: str, value: str) -> str | None:
+    """限定编号中ASCII连字符两侧的水平排版空白，原文不改写。"""
+    if field_path not in IDENTIFIER_FIELDS or "\n" in value or "\r" in value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return re.sub(
+        r"(?<=[A-Za-z0-9])[ \t\u00a0\u3000]*-[ \t\u00a0\u3000]*(?=[A-Za-z0-9])",
+        "-",
+        text,
+    )
 
 
 def format_candidate(field_path: str, value: str, rule: str | None) -> str | None:

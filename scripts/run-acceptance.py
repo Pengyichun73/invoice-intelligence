@@ -43,6 +43,9 @@ CORE = [
     "test_catalog_publication_coordinator.py",
     "test_catalog_publication_api.py",
     "test_binding_score_summary.py",
+    "test_binding_full_chain.py",
+    "test_knowledge_abc.py",
+    "test_governance_page_reads.py",
     "test_branch_acceptance_safety.py",
     "test_parent_child_transactions.py",
     "test_training_precondition_errors.py",
@@ -51,7 +54,13 @@ CORE = [
     "test_harness_postmortem_scope.py",
     "test_existing_acceptance.py",
     "test_shared_acceptance.py",
+    "test_shared_dependency_preflight.py",
+    "test_reference_fact_adapter.py",
+    "test_hybrid_postgres_transport.py",
     "test_extraction_fencing.py",
+    "test_optimization_operations.py",
+    "test_optimization_rerank.py",
+    "test_ocr_visual_priority.py",
 ]
 
 
@@ -123,7 +132,13 @@ def fingerprint():
         check=True,
     )
     digest = hashlib.sha256()
-    for name in sorted(set(result.stdout.decode("utf-8").split("\0")) - {""}):
+    names = set(result.stdout.decode("utf-8").split("\0")) - {""}
+    # 测试目录沿用历史忽略规则，仍须将实际执行的测试源码纳入本轮指纹。
+    names.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("*.py"))
+    names.update(path.relative_to(ROOT).as_posix()
+                 for path in (ROOT / "frontend/tests").rglob("*")
+                 if path.is_file() and path.suffix in {".js", ".cjs", ".py"})
+    for name in sorted(names):
         path = ROOT / name
         digest.update(name.encode("utf-8"))
         digest.update(path.read_bytes() if path.is_file() else b"<deleted>")
@@ -287,6 +302,8 @@ def run_round(args):
             ("console-browser", ["node", ROOT / "frontend/tests/console.browser.cjs"]),
             ("interaction-browser", ["node", ROOT / "frontend/tests/uiUx.browser.cjs"]),
             ("governance-browser", [BROWSER_PYTHON, ROOT / "frontend/tests/governance.browser.py"]),
+            ("optimization-browser", [BROWSER_PYTHON,
+                                      ROOT / "frontend/tests/optimization.browser.py"]),
         ]:
             if name == "workspace-browser" and args.profile == "core":
                 command.append("--quick")
@@ -324,6 +341,7 @@ def run_round(args):
         "console-browser",
         "interaction-browser",
         "governance-browser",
+        "optimization-browser",
         "correctness-lint",
         "changed-style-lint",
     }

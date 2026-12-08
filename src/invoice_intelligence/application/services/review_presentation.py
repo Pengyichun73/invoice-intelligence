@@ -3,7 +3,14 @@
 from collections.abc import Mapping
 
 from invoice_intelligence.domain.amounts import AMOUNT_FIELDS
-from invoice_intelligence.domain.value_normalization import comparable_value, field_kind
+from invoice_intelligence.domain.value_normalization import (
+    IDENTIFIER_LAYOUT_HINT_VERSION,
+    comparable_value,
+    field_kind,
+    identifier_layout_hint_key,
+)
+
+REVIEW_PRESENTATION_VERSION = "review-diagnostics-v1"
 
 _HARD = (
     "schema_validation", "source_scope_mismatch", "scope_mismatch", "region_mismatch",
@@ -69,6 +76,30 @@ def _whitespace_only(evidence: list[Mapping[str, object]]) -> bool:
     return len(values) > 1 and len(set(values)) > 1 and len(keys) == 1 and "" not in keys
 
 
+def _identifier_layout_only(path: object, evidence: list[Mapping[str, object]]) -> bool:
+    if not isinstance(path, str):
+        return False
+    values = tuple(
+        value for source in evidence for value in _strings(source.get("candidate_values"))
+    )
+    keys = {identifier_layout_hint_key(path, value) for value in values}
+    return (
+        len(set(values)) > 1
+        and None not in keys
+        and len(keys) == 1
+        and any(identifier_layout_hint_key(path, value) != value.strip() for value in values)
+    )
+
+
+def _reported_readability(field: Mapping[str, object]) -> str | None:
+    # 兼容保存任务里的原验证消息；没有明确记录时不推断原图是否存在字段。
+    reported = {
+        value for value in ("readable", "partially_readable", "unreadable", "missing")
+        if f"视觉可读性为 {value}" in _strings(field.get("reasons"))
+    }
+    return next(iter(reported)) if len(reported) == 1 else None
+
+
 def present_review_request(payload: Mapping[str, object]) -> dict[str, object]:
     """兼容旧 JSON；新增诊断仅用于 API 展示，输入及持久化对象保持不变。"""
     fields = _objects(payload.get("fields"))
@@ -77,6 +108,9 @@ def present_review_request(payload: Mapping[str, object]) -> dict[str, object]:
     result: list[dict[str, object]] = []
     for field in fields:
         item = dict(field)
+        if field.get("display_status") == "passed" or field.get("status") == "passed":
+            result.append(item)
+            continue
         path = field.get("field_path")
         rules = _strings(field.get("triggered_rules"))
         related = [binding for binding in bindings if path is not None and (
@@ -112,11 +146,16 @@ def present_review_request(payload: Mapping[str, object]) -> dict[str, object]:
                 blocker = blocker or "source_conflict"
             if blocker:
                 status = "conflicting"
-                if blocker.rsplit(".", 1)[-1] == "source_conflict" and _whitespace_only(
-                    local_evidence,
-                ):
-                    blocker = "source_whitespace_difference"
-                    action = "展开比对证据核对空白位置；当前规则未认定等价，请确认正确值"
+                if blocker.rsplit(".", 1)[-1] == "source_conflict":
+                    if _identifier_layout_only(path, local_evidence):
+                        blocker = "source_hyphen_spacing_difference"
+                        action = (
+                            "编号仅检测到连字符两侧排版空白差异；原冲突及审核门禁保留，"
+                            "请对照原图确认，不需要仅因此重提发票。"
+                        )
+                    elif _whitespace_only(local_evidence):
+                        blocker = "source_whitespace_difference"
+                        action = "展开比对证据核对空白位置；当前规则未认定等价，请确认正确值"
         if blocker is None:
             stage = "source_association"
             blocker = _matching_code(codes, _ASSOCIATION)
@@ -131,27 +170,80 @@ def present_review_request(payload: Mapping[str, object]) -> dict[str, object]:
             blocker = _matching_code(codes, _SCORE)
             if blocker:
                 action = "查看标签语义路径、评分分项及别名资格；未批准别名需经现有审批入口处理"
+        if blocker is None and "field_presence" in rules and (
+            "current_value" in field and field["current_value"] is None
+        ):
+            stage = "field_presence"
+            readability = _reported_readability(field)
+            blocker = (
+                "value_unreadable_unconfirmed"
+                if readability in {"unreadable", "partially_readable"}
+                else "missing_value_unconfirmed"
+            )
+            action = (
+                "当前视觉报告不清或仅部分可读，不能据此判断正常缺失；核对原图，无法辨认时保留待审。"
+                if blocker == "value_unreadable_unconfirmed"
+                else ("先核对原图：有值则填写，确实未提供或不适用时明确确认null；"
+                      "无法判断时保留待审。")
+            )
         if blocker is None and set(rules) & {
             "current_field_association", "field_label_value_alignment_unverified",
             "vision_evidence_presence",
         }:
             stage = "source_association"
             blocker = "field_binding_unresolved"
-        if blocker is None and rules and set(rules) == {"amount_group_current_evidence"}:
+        if blocker is None and path in AMOUNT_FIELDS and rules and set(rules) <= {
+            "amount_group_current_evidence", "business_rule.amount_total_consistency",
+        }:
             stage = "amount_dependency"
-            blocker = "amount_group_current_evidence"
-            dependencies = sorted({str(other["field_path"]) for other in fields
-                                   if other.get("field_path") in AMOUNT_FIELDS
-                                   and other.get("field_path") != path
-                                   and any(rule != "amount_group_current_evidence"
-                                           for rule in _strings(other.get("triggered_rules")))})
+            blocker = (
+                "amount_total_unverified" if "business_rule.amount_total_consistency" in rules
+                else "amount_group_current_evidence"
+            )
+            dependencies = sorted({
+                str(other["field_path"]) for other in fields
+                if other.get("field_path") in AMOUNT_FIELDS
+                and other.get("field_path") != path
+                and any(
+                    rule not in {
+                        "amount_group_current_evidence", "business_rule.amount_total_consistency",
+                    }
+                    for rule in _strings(other.get("triggered_rules"))
+                )
+            })
             item["dependency_fields"] = dependencies
             action = (
-                "先核对等待字段，再确认本字段；无需重复选择已核实的框"
-                if dependencies else "核对三个金额字段的独立证据及合计关系；无需重复选择已核实的框"
+                "先核对关联金额字段的缺失或冲突，再联合确认三项金额；无需重复选择已核实的框"
+                if dependencies else (
+                    "联合核对三项金额的当前证据及金额＋税额＝价税合计；"
+                    "不会由其他金额自动代填。"
+                )
             )
         if blocker:
             item.update(primary_blocker=blocker, blocking_stage=stage,
                         next_action=action, display_status=status)
+        if field.get("evidence_summary") is None:
+            # 只补已有可选展示结构，原候选、原因、规则及持久化请求不改写。
+            item["evidence_summary"] = {
+                "version": REVIEW_PRESENTATION_VERSION,
+                "requires_review": True,
+                "missing_state": (
+                    "unconfirmed" if "current_value" in field and field["current_value"] is None
+                    else "not_reported" if "current_value" not in field else "value_present"
+                ),
+                "reported_readability": _reported_readability(field),
+                "source_types": sorted({
+                    source_type for source in local_evidence
+                    if isinstance(source_type := source.get("source_type"), str)
+                    and source_type in {"visual", "human_correction", "ocr"}
+                }),
+                "candidate_count": len(_strings(field.get("candidate_values"))),
+                "triggered_rules": list(dict.fromkeys(rules)),
+                "presentation_only": True,
+                "format_hint_version": (
+                    IDENTIFIER_LAYOUT_HINT_VERSION
+                    if blocker == "source_hyphen_spacing_difference" else None
+                ),
+            }
         result.append(item)
     return {**payload, "fields": result}

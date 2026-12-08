@@ -5,7 +5,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from difflib import SequenceMatcher
 from typing import TypeVar, cast
 
 from invoice_intelligence.application.ports.validation import InvoiceSchemaInspector
@@ -37,8 +36,10 @@ from invoice_intelligence.domain.field_semantics import (
     canonical_field_path_template,
 )
 from invoice_intelligence.domain.json_types import JsonValue
+from invoice_intelligence.domain.null_semantics import is_null_literal
 from invoice_intelligence.domain.temporal import parse_current_datetime
 from invoice_intelligence.domain.value_comparison import PARTY_NAME_FIELDS, comparable_party_name
+from invoice_intelligence.domain.value_normalization import comparable_value, field_kind
 from invoice_intelligence.domain.workflow import (
     FieldDecision,
     SignalVerdict,
@@ -632,7 +633,11 @@ class EvidenceBasedExtractionValidator:
                     "field_presence",
                     passed=presence_passed,
                     failure_route=ValidationRoute.REVIEW_REQUIRED,
-                    message=("字段存在或缺失状态已由人工确认" if presence_passed else "字段缺失"),
+                    message=(
+                        "字段存在或缺失状态已由人工确认"
+                        if presence_passed
+                        else "字段当前为空，是否缺失或不适用仍需人工核对"
+                    ),
                     observed=current_json,
                     expected="可从原始文档确认的值；文档未提供时由人工确认 null",
                 )
@@ -859,26 +864,31 @@ class EvidenceBasedExtractionValidator:
         observations: tuple[OCRFieldObservation, ...],
         threshold: float,
     ) -> ValidationSignal:
+        # threshold保留旧调用签名；相似度不能证明两个业务值一致。
+        # 当前视觉值优先，其他视觉候选不能替当前值与OCR配成一次“最高分一致”。
         vision_values = list(evidence.candidate_values) if evidence is not None else []
         if current_value is not None:
             vision_values.append(cls._text(current_value))
         ocr_values = [candidate for item in observations for candidate in item.candidate_values]
-        match_score = max(
-            (
-                SequenceMatcher(None, cls._normalize(left), cls._normalize(right)).ratio()
-                for left in vision_values
-                for right in ocr_values
-                if cls._normalize(left) and cls._normalize(right)
-            ),
-            default=0.0,
+        primary = [cls._text(current_value)] if current_value is not None else ["NULL"]
+
+        def key(value: str) -> tuple[str, object] | None:
+            if is_null_literal(value):
+                return ("null", None)
+            normalized = comparable_value(value, field_kind(field_path or ""))
+            return ("value", normalized) if normalized is not None else None
+
+        primary_keys = {key(value) for value in primary}
+        passed = bool(primary and ocr_values) and None not in primary_keys and (
+            len(primary_keys) == 1 and all(key(value) in primary_keys for value in ocr_values)
         )
-        passed = bool(vision_values and ocr_values) and match_score >= threshold
         return ValidationSignal(
             field_path=field_path,
             rule="ocr_vision_consistency",
             verdict=SignalVerdict.PASSED if passed else SignalVerdict.FAILED,
-            score=match_score,
-            message="OCR 与 Vision 结果一致" if passed else "OCR 与 Vision 结果不一致",
+            score=1.0 if passed else 0.0,
+            message=("OCR 与视觉值按字段规则相符" if passed
+                     else "OCR辅助值与当前视觉值不同或未确认；保留视觉值并核对原件"),
             observed_value=cast(
                 JsonValue,
                 {
@@ -886,7 +896,7 @@ class EvidenceBasedExtractionValidator:
                     "ocr_candidates": ocr_values,
                 },
             ),
-            expected=f"相似度 >= {threshold}",
+            expected="当前视觉值与全部已接受OCR候选按字段规则相符，不以模糊相似度代替一致",
             failure_route=ValidationRoute.REVIEW_REQUIRED,
         )
 
@@ -1098,14 +1108,46 @@ class EvidenceBasedExtractionValidator:
             for signal in signals
             if signal.verdict is not SignalVerdict.PASSED and signal.rule != "image_resolution"
         }
+        if "schema_validation" in rules:
+            return "先核对当前结果及数据结构；结果不完整时重新读取，不要用人工值掩盖结构错误。"
+        if any(
+            signal.rule == "ocr_multi_source_comparison"
+            and isinstance(signal.observed_value, Mapping)
+            and signal.observed_value.get("outcome") == OCRComparisonOutcome.CONFLICTING.value
+            for signal in signals
+        ):
+            return "先对照原图核对实际异值及字段归属；确认正确值，不要仅凭模型或OCR分数选取。"
+        if "vision_candidates" in rules:
+            return "当前视觉候选有歧义或缺少直接证据；先对照原图确认唯一值，不能任选候选。"
+        if "vision_readability" in rules:
+            readability = next(
+                (signal.observed_value for signal in signals
+                 if signal.rule == "vision_readability"),
+                None,
+            )
+            if readability in {
+                Readability.UNREADABLE.value, Readability.PARTIALLY_READABLE.value,
+            }:
+                return (
+                    "当前视觉报告不清或仅部分可读；请核对原图，"
+                    "无法辨认时保留待审，不要当作正常缺失。"
+                )
+        if "field_presence" in rules:
+            return (
+                "当前空值尚未确认。请核对原图：有值则填写，确实未提供或不适用时明确确认null；"
+                "无法判断或不可读时保留待审，不要猜值。"
+            )
         if "image_clarity" in rules:
             return "请核对该字段可读性；确实模糊时提供更清晰原件，或人工核对该字段。"
-        if "field_presence" in rules:
-            return "请查看原始文档并填写该字段；文档未提供时请明确提交 null。"
         if any(rule.startswith("business_rule.") for rule in rules):
             return "请核对原始金额、税额及合计关系，并提交完整修正值。"
         if any(rule.startswith("format.") for rule in rules):
             return "请按原始文档核对字段格式并提交修正值。"
+        if "amount_group_current_evidence" in rules:
+            return (
+                "请联合核对金额、税额和价税合计的当前证据；"
+                "先处理缺失或冲突，不需要逐项重复选择已核实来源。"
+            )
         if rules & {
             "ocr_multi_source_comparison",
             "ocr_vision_consistency",
@@ -1192,10 +1234,6 @@ class EvidenceBasedExtractionValidator:
             expected=expected,
             failure_route=failure_route,
         )
-
-    @staticmethod
-    def _normalize(value: str) -> str:
-        return "".join(character.casefold() for character in value if character.isalnum())
 
     @staticmethod
     def _text(value: JsonValue) -> str:

@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('start', 'update', 'cleanup', 'start-ocr', 'status', 'stop')]
+    [ValidateSet('start', 'update', 'cleanup', 'start-ocr', 'status', 'stop',
+        'start-workers', 'stop-workers')]
     [string]$Action = 'start',
     [switch]$Build,
     [switch]$RebuildDependencies,
@@ -8,6 +9,13 @@ param(
     [switch]$PublicAccess,
     [switch]$LocalBge,
     [switch]$IncludeOcr,
+    [switch]$KeepStopped,
+    [ValidateSet('standard', 'daily', 'governance', 'evaluation')]
+    [string]$Workload = 'standard',
+    [ValidateSet('extraction-worker', 'invoice-segmentation-worker', 'memory-admission',
+        'conflict-reevaluation', 'transaction-analysis-worker', 'storage-lifecycle-worker',
+        'evaluation-worker', 'index-rebuild')]
+    [string[]]$WorkerServices = @(),
     [ValidateSet('compose.local.yml', 'compose.local-public.yml', 'compose.desktop.yml',
         'compose.desktop-public.yml', 'compose.invited-public.yml')]
     [string]$ComposeFile,
@@ -20,6 +28,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'runtime-workloads.ps1')
+if ($KeepStopped -and $Action -ne 'update') {
+    throw '-KeepStopped is only supported with -Action update.'
+}
+if ($PSBoundParameters.ContainsKey('Workload') -and $Action -ne 'start') {
+    throw '-Workload is only supported with -Action start.'
+}
+if ($Action -in @('start-workers', 'stop-workers')) {
+    if (-not $WorkerServices.Count) { throw 'Select explicit -WorkerServices.' }
+    if (-not $ComposeFile) { throw 'Worker-only operations require an explicit -ComposeFile for the current running mode.' }
+    if ($Build -or $RebuildDependencies -or $IncludeOcr -or $IncludeFrontend) {
+        throw 'Worker-only operations cannot build images or start OCR/frontend.'
+    }
+} elseif ($WorkerServices.Count) {
+    throw '-WorkerServices requires -Action start-workers or stop-workers.'
+}
 $RunRoot = Join-Path $ProjectRoot '.data\run'
 $LogRoot = Join-Path $ProjectRoot '.data\logs'
 $FrontendRoot = Join-Path $ProjectRoot 'frontend'
@@ -49,11 +73,8 @@ if ($ComposeFile) {
 }
 $services = @(
     'postgres', 'postgres-checkpoint', 'postgres-auth', 'keycloak',
-    'etcd', 'object-storage', 'milvus', 'api', 'extraction-worker',
-    'invoice-segmentation-worker',
-    'memory-admission', 'conflict-reevaluation',
-    'transaction-analysis-worker', 'storage-lifecycle-worker'
-)
+    'etcd', 'object-storage', 'milvus', 'api'
+) + @(Get-InvoiceWorkloadWorkers -Workload $Workload)
 if ($LocalBge) {
     $services += @('local-bge-embedding', 'local-bge-rerank')
 } else {
@@ -403,7 +424,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot '.env.compose'))) {
 }
 
 # 仅注入当前进程及Docker子进程，不写入.env、命令行参数或日志。
-if ($Action -in @('start', 'update')) {
+if ($Action -in @('start', 'update', 'start-workers')) {
     $localKey = [Environment]::GetEnvironmentVariable('LOCAL_CODEX_API_KEY', 'User')
     if (-not [string]::IsNullOrWhiteSpace($localKey)) {
         $env:LOCAL_CODEX_API_KEY = $localKey
@@ -411,13 +432,6 @@ if ($Action -in @('start', 'update')) {
     $localKey = $null
 }
 
-if ($Action -in @('start', 'start-ocr')) {
-    $dockerOcrIds = @(& docker ps --filter 'label=com.docker.compose.project=invoice-intelligence' --filter 'label=com.docker.compose.service=ocr' --format '{{.ID}}')
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the Docker OCR service.' }
-    if ($dockerOcrIds.Count -gt 0) {
-        throw 'A Docker OCR container is still running. Stop it before using the host OCR service.'
-    }
-}
 $compose += @('--profile', 'core', '--profile', 'auth', '--profile', 'vector', '--profile', 'object-storage')
 
 Push-Location $ProjectRoot
@@ -428,26 +442,36 @@ try {
         }
         'start' {
             if ($LocalBge) { Assert-LocalModelImages }
-            if ($IncludeOcr) { Start-ContainerOcr }
             if ($Build) {
                 Build-ApplicationImage $applicationBuildServices
             }
             Invoke-Compose (@('up', '-d', '--no-build', '--pull', 'never') + $services)
+            if ($IncludeOcr) { Start-ContainerOcr }
             if ($PublicAccess) {
                 Invoke-Compose @('exec', '-T', 'vercel-gateway', 'nginx', '-s', 'reload')
             }
             if ($Build) { Complete-ApplicationBuild }
             if ($IncludeFrontend -and $LocalBge) { Start-Frontend }
             Write-Host "OCR: $(if ($IncludeOcr) { 'container auxiliary' } else { 'not started; PDF text/vision continue' })"
-            Invoke-Compose @('ps', 'api', 'extraction-worker', 'memory-admission')
+            Write-Host "Workload: $Workload; unselected running workers are not stopped automatically."
+            Invoke-Compose (@('ps', 'api') + @(Get-InvoiceWorkloadWorkers -Workload $Workload))
+        }
+        'start-workers' {
+            Invoke-Compose (@('up', '-d', '--no-deps', '--no-build', '--pull', 'never') +
+                @($WorkerServices | Select-Object -Unique))
+            Write-Host 'Only selected workers requested; dependencies must already be ready. Worker startup may consume existing queues.'
+        }
+        'stop-workers' {
+            Invoke-Compose (@('stop', '--timeout', '60') + @($WorkerServices | Select-Object -Unique))
+            Write-Host 'Only selected workers stopped; queued work and data are retained. Check in-flight leases before maintenance.'
         }
         'update' {
             if ($UpdateServices.Count -eq 0) { throw 'Select at least one application service to update.' }
             $targets = @($UpdateServices | Select-Object -Unique)
             if ($Build) { Build-ApplicationImage $targets }
-            Invoke-Compose (@('up', '-d', '--no-deps', '--no-build', '--pull', 'never') + $targets)
+            Invoke-Compose (@(Get-InvoiceApplicationUpdateArguments -KeepStopped ([bool]$KeepStopped)) + $targets)
             if ($Build) { Complete-ApplicationBuild }
-            if ($IncludeFrontend -and $LocalBge) { Start-Frontend }
+            if ($IncludeFrontend -and $LocalBge -and -not $KeepStopped) { Start-Frontend }
             Invoke-Compose (@('ps') + $targets)
         }
         'status' {

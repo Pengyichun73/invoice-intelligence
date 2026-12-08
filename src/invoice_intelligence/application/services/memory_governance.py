@@ -1033,10 +1033,9 @@ class MemoryGovernanceService:
             continuation = None
 
             async def inspect_source(
-                record: MemoryAdmissionRecord,
+                item: MemoryAdmissionGovernanceItem,
             ) -> MemoryAdmissionGovernanceItem:
                 async with semaphore:
-                    item = await self._admission_item(context.tenant_id, record)
                     summary = await self._source_evidence.summarize_status(context, item.example)
                     current_status = (
                         "precheck_passed"
@@ -1060,7 +1059,8 @@ class MemoryGovernanceService:
                 if not records:
                     break
                 scanned += len(records)
-                for item in await gather(*(inspect_source(record) for record in records)):
+                items = await self._admission_items(context.tenant_id, records)
+                for item in await gather(*(inspect_source(item) for item in items)):
                     if item.source_evidence_status == source_evidence_status:
                         matches.append(item)
                         if len(matches) > limit:
@@ -1092,7 +1092,7 @@ class MemoryGovernanceService:
         )
         has_more = len(records) > limit
         page = records[:limit]
-        items = tuple([await self._admission_item(context.tenant_id, record) for record in page])
+        items = await self._admission_items(context.tenant_id, page)
         return MemoryAdmissionPage(
             items=items,
             next_cursor=(items[-1].admission.example_id if has_more and items else None),
@@ -3048,6 +3048,24 @@ class MemoryGovernanceService:
         return MemoryAdmissionGovernanceItem(
             admission=admission,
             example=await self._get_example(tenant_id, admission.example_id),
+        )
+
+    async def _admission_items(
+        self,
+        tenant_id: str,
+        admissions: Sequence[MemoryAdmissionRecord],
+    ) -> tuple[MemoryAdmissionGovernanceItem, ...]:
+        if not admissions:
+            return ()
+        examples = await self._examples.get_many_for_governance(
+            tenant_id, tuple(record.example_id for record in admissions)
+        )
+        mapped = {example.example_id: example for example in examples}
+        if any(record.example_id not in mapped for record in admissions):
+            raise ResourceNotFoundError("Reviewed example was not found")
+        return tuple(
+            MemoryAdmissionGovernanceItem(admission=record, example=mapped[record.example_id])
+            for record in admissions
         )
 
     @staticmethod

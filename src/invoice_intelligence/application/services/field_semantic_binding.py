@@ -89,6 +89,16 @@ _UNTRUSTED_INSTRUCTION = re.compile(
 SchemaT = TypeVar("SchemaT")
 
 
+@dataclass(frozen=True, slots=True)
+class _FieldRerankSnapshot:
+    """仅在一次bind调用内复用已完整校验的同输入重排结果。"""
+
+    provider: FieldSemanticRerankingProvider
+    query_text: str
+    definitions: tuple[FieldSemanticDefinition, ...]
+    result: tuple[tuple[str, float], ...]
+
+
 class FieldLabelMatchingBudget:
     """Bound duplicate model suggestions within one extraction invocation."""
 
@@ -360,6 +370,8 @@ class FieldSemanticBindingService[SchemaT]:
                 request.tenant_id,
                 request.schema_version,
             )
+        if active_index is not None and active_index.tenant_id != request.tenant_id:
+            raise ResourceConflictError("Field semantic index outside tenant scope")
         requested_catalog_version = (
             FieldSemanticCatalogVersion(str(fixed["catalog_version"]))
             if fixed is not None
@@ -462,6 +474,7 @@ class FieldSemanticBindingService[SchemaT]:
             )
 
         query_text = self._query_text(evidence, definitions)
+        rerank_snapshot: _FieldRerankSnapshot | None = None
         phase = "dense_embedding"
         try:
             dense_embedding = await self._embed_dense(query_text)
@@ -511,6 +524,11 @@ class FieldSemanticBindingService[SchemaT]:
                 )
                 phase = "rerank"
                 reranked = await self._rerank(query_text, selected_definitions)
+                # 部分返回仍走原路径，不能把缺候选响应当成可复用的完整结果。
+                if len(reranked) == len(selected_definitions):
+                    rerank_snapshot = _FieldRerankSnapshot(
+                        self._reranker, query_text, selected_definitions, reranked,
+                    )
                 phase = "candidate_scoring"
                 candidates = self._score_candidates(
                     evidence=evidence,
@@ -568,6 +586,7 @@ class FieldSemanticBindingService[SchemaT]:
                 baseline=baseline,
                 query_text=query_text,
                 retrieved_by_path=retrieved_by_path,
+                rerank_snapshot=rerank_snapshot,
             )
         return self._materialize_runtime_decision(request, baseline)
 
@@ -582,6 +601,7 @@ class FieldSemanticBindingService[SchemaT]:
         baseline: FieldBindingDecision,
         query_text: str,
         retrieved_by_path: Mapping[str, RetrievedFieldSemantic],
+        rerank_snapshot: _FieldRerankSnapshot | None = None,
     ) -> FieldBindingDecision:
         provider = self._label_matching_provider
         if provider is None:
@@ -695,7 +715,16 @@ class FieldSemanticBindingService[SchemaT]:
             selected = tuple(
                 self._definition_by_path(definitions, path) for path in candidate_paths
             )
-            reranked = await self._rerank(query_text, selected)
+            if (
+                rerank_snapshot is not None
+                and rerank_snapshot.provider is self._reranker
+                and rerank_snapshot.query_text == query_text
+                and rerank_snapshot.definitions == selected
+            ):
+                # 仍重算当前候选、负向规则、上下文、评分和分差，不复用绑定决定。
+                reranked = rerank_snapshot.result
+            else:
+                reranked = await self._rerank(query_text, selected)
             model_path = (
                 paths[0] if suggestion.relation == "equivalent" and len(paths) == 1 else None
             )
@@ -1369,6 +1398,13 @@ class FieldSemanticBindingService[SchemaT]:
             field_path = definition.canonical_field_path
             exact = exact_by_path.get(field_path)
             matched_alias_ids = exact.matched_alias_ids if exact is not None else ()
+            if exact is None and model_path is not None:
+                # 模型分支不继承精确命中分数，但不能丢掉同名批准别名的上下文门禁。
+                matched_alias_ids = tuple(
+                    alias.alias_id
+                    for alias in definition.aliases
+                    if field_label_matches(field_path, evidence.normalized_label, alias.alias_text)
+                )
             exact_score = exact.alias_match_score if exact is not None else 0.0
             context = self._context_assessment(
                 definition,

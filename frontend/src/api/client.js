@@ -1,4 +1,5 @@
 import { accessToken } from '../auth/session.js'
+import { beginRequestTiming } from './requestTiming.js'
 
 import { goldValidationMessage } from './goldValidation.js'
 
@@ -300,6 +301,9 @@ export async function apiRequest(path, options = {}) {
     ...fetchOptions
   } = options
   publishRequestActivity(1)
+  const timing = beginRequestTiming(path, fetchOptions.method || 'GET')
+  let responseStatus = null
+  let outcome = 'error'
   const controller = new AbortController()
   let timedOut = false
   let removeAbortListener = null
@@ -324,6 +328,7 @@ export async function apiRequest(path, options = {}) {
     try {
       const maybeToken = accessToken()
       token = maybeToken ? await maybeToken : null
+      timing.mark('auth')
       response = await fetch(path, {
         ...fetchOptions,
         headers: token
@@ -331,18 +336,33 @@ export async function apiRequest(path, options = {}) {
           : fetchOptions.headers,
         signal: controller.signal,
       })
+      responseStatus = response.status
+      timing.mark('headers')
     } catch {
       if (timedOut) {
         throw new ApiError(0, 'request_timeout', '请求超时，请稍后重试', null, {})
       }
       throw new ApiError(0, 'network_unavailable', '无法连接服务端', null, {})
     }
-    if (response.ok && responseType === 'blob') return await response.blob()
-    const payload = await response.json().catch(() => null)
+    if (response.ok && responseType === 'blob') {
+      const blob = await response.blob()
+      timing.mark('body')
+      outcome = 'ok'
+      return blob
+    }
+    let payload = null
+    try { payload = await response.json() }
+    catch {
+      if (response.ok && response.status !== 204) {
+        throw new ApiError(0, 'response_unreadable', '响应未完整读取，操作结果待确认，请先查询原记录', null, {})
+      }
+    }
+    timing.mark('body')
     if (response.status === 401 && token && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('invoice:auth-expired'))
     }
     if (!response.ok) {
+      outcome = 'http_error'
       const code = payload?.code || `http_${response.status}`
       const message = STATUS_MESSAGES[response.status] || '请求处理失败'
       const fieldErrors = requestValidationFields(payload)
@@ -355,10 +375,13 @@ export async function apiRequest(path, options = {}) {
         response.headers.get('x-trace-id'),
       )
     }
+    outcome = 'ok'
     return payload
   } finally {
     if (timer !== null) clearTimeout(timer)
     removeAbortListener?.()
+    timing.finish(responseStatus, outcome === 'ok' ? outcome
+      : timedOut ? 'timeout' : controller.signal.aborted ? 'cancelled' : outcome)
     publishRequestActivity(-1)
   }
 }

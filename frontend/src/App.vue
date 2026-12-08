@@ -27,7 +27,9 @@ import NotificationCenter from './components/NotificationCenter.vue'
 import RequestProgress from './components/RequestProgress.vue'
 import LoginLanding from './components/LoginLanding.vue'
 import { loginEnabled, restoreSession, signIn, signOut } from './auth/session.js'
+import { configureDecisionRecovery, decisionRecovery } from './views/decisionRecovery.js'
 import { governanceApi } from './api/governance.js'
+import { clearRequestTimings } from './api/requestTiming.js'
 import WorkflowContext from './components/WorkflowContext.vue'
 import { visiblePages, searchPages, parseWorkspaceRoute, workspaceHref, safeReferences, referencesForPage, taskDefinitions, isPlainNavigation } from './workspace.js'
 import { taskWorkspaceKey } from './composables/useTaskPage.js'
@@ -100,6 +102,7 @@ async function loadGoldAccess() {
 async function loadIdentity() {
   try {
     const user = await restoreSession()
+    await configureDecisionRecovery(user && !user.expired ? user : null, authRequired)
     identity.value = user && !user.expired ? user : null
     if (identity.value) await loadGoldAccess()
     if (window.location.search.includes('code=')) {
@@ -125,44 +128,44 @@ async function beginSignIn() {
 
 const groups = [
   {
-    key: 'workbench',
-    label: '工作台',
+    key: 'home',
+    label: '首页',
     items: [
       { key: 'dashboard', label: '总览', icon: Home, component: Dashboard },
+    ],
+  },
+  {
+    key: 'workbench',
+    label: '发票工作台',
+    items: [
       { key: 'extraction', label: '发票处理', icon: FileSearch, component: ExtractionWorkbench },
     ],
   },
   {
-    key: 'memory',
-    label: '可信记忆',
-    items: [
-      { key: 'admissions', label: '记忆准入', icon: ShieldCheck, component: MemoryAdmissions },
-      { key: 'examples', label: '案例库', icon: Archive, component: ExampleGovernance },
-    ],
-  },
-  {
     key: 'semantics',
-    label: '字段治理',
+    label: '知识工作台',
     items: [
       { key: 'semantics', label: '字段目录', icon: BookOpenCheck, component: FieldSemantics },
       { key: 'alias-annotations', label: '原件字段标注', icon: BookOpenCheck, component: FieldAliasAnnotations },
       { key: 'alias-list', label: '同义字段列表', icon: BookOpenCheck, component: FieldAliasList },
       { key: 'conflicts', label: '冲突处理', icon: GitCompareArrows, component: ConflictGovernance },
+      { key: 'admissions', label: '记忆准入', icon: ShieldCheck, component: MemoryAdmissions },
+      { key: 'examples', label: '案例库', icon: Archive, component: ExampleGovernance },
     ],
   },
   {
     key: 'evaluation',
-    label: '评估与标注',
+    label: '效果分析',
     items: [
       { key: 'evaluations', label: '评估结果', icon: BarChart3, component: EvaluationResults },
       { key: 'effectiveness', label: '记忆效果', icon: BarChart3, component: MemoryEffectiveness },
       { key: 'model-effectiveness', label: '模型效果', icon: BarChart3, component: ModelEffectiveness },
-      { key: 'gold', label: 'Gold 裁决', icon: ShieldCheck, component: GoldAdjudication },
-      { key: 'frozen-gold', label: '冻结数据', icon: Archive, component: FrozenGoldBrowser },
     ],
   },
   {
-    key: 'operations', label: '运行管理', items: [
+    key: 'operations', label: '高级管理', items: [
+      { key: 'gold', label: 'Gold 裁决', icon: ShieldCheck, component: GoldAdjudication },
+      { key: 'frozen-gold', label: '冻结数据', icon: Archive, component: FrozenGoldBrowser },
       { key: 'indexes', label: '索引治理', icon: Database, component: IndexGovernance },
       { key: 'operations', label: '后台操作', icon: ShieldCheck, component: GovernanceOperations },
       { key: 'audits', label: '审计记录', icon: ScrollText, component: AuditLog },
@@ -210,7 +213,10 @@ function beforeUnload(event) {
   event.preventDefault()
   event.returnValue = ''
 }
-function clearTaskCache() {
+function clearTaskCache(preserveRecovery = false) {
+  if (preserveRecovery) decisionRecovery.pause()
+  else decisionRecovery.clear()
+  clearRequestTimings()
   for (const object of [drafts, reports]) for (const key of Object.keys(object)) delete object[key]
   scrollPositions.clear()
   pageRoutes.clear()
@@ -244,7 +250,7 @@ const activeGroup = computed(() => groups.find((group) => group.key === active.v
 function updateDocumentTitle() {
   document.title = `${authRequired && !identity.value ? '登录' : active.value.label} · 发票智能中枢`
 }
-watch(identity, (user, old) => { if (old && user?.profile?.sub !== old.profile?.sub) clearTaskCache(); updateDocumentTitle() })
+watch(identity, (user, old) => { if (old && user && user.profile?.sub !== old.profile?.sub) clearTaskCache(); updateDocumentTitle() })
 let motionMediaQuery
 const handleMotionPreference = (event) => { reducedMotion.value = event.matches }
 
@@ -360,7 +366,7 @@ onBeforeUnmount(() => {
 })
 
 function handleAuthExpired() {
-  clearTaskCache()
+  clearTaskCache(true)
   identity.value = null
   goldAllowed.value = false
   authError.value = '会话已过期，请重新登录。'

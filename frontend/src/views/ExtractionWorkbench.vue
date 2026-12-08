@@ -1,10 +1,11 @@
 <script setup>
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { AlertCircle, BrainCircuit, CheckCircle2, Crosshair, Expand, FileImage, FileText, List, LoaderCircle, RefreshCw, Search, ShieldCheck, X } from 'lucide-vue-next'
+import { AlertCircle, BrainCircuit, Crosshair, Expand, FileImage, FileText, List, LoaderCircle, RefreshCw, Search, ShieldCheck, X } from 'lucide-vue-next'
 import RunFieldsDialog from '../components/RunFieldsDialog.vue'
 import ReviewRevisionPanel from '../components/ReviewRevisionPanel.vue'
 import InvoiceBatchWorkbench from '../components/InvoiceBatchWorkbench.vue'
 import InvoiceFieldResults from '../components/InvoiceFieldResults.vue'
+import OCRAuxiliaryNote from '../components/OCRAuxiliaryNote.vue'
 import InvoiceEvidencePanel from '../components/InvoiceEvidencePanel.vue'
 import ExtractionDocumentBar from '../components/ExtractionDocumentBar.vue'
 import { containedBoxStyle, reviewLeaseUsable } from './invoiceSession'
@@ -13,7 +14,7 @@ import ReviewErrorSummary from '../components/ReviewErrorSummary.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { invoiceApi } from '../api/invoice'
 import { INVOICE_FIELDS, displayLabel, errorFeedback, formatFieldValue, fullText, localizedText } from '../api/client'
-import { actionableReviewFields, associationEvidenceStatus, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, fieldValueStatus, focusReviewTarget, reviewInputMetadata, reviewDocumentNotices } from './extractionReview'
+import { actionableReviewFields, associationEvidenceStatus, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, focusReviewTarget, reviewInputMetadata, reviewDocumentNotices } from './extractionReview'
 import BindingOCRContext from '../components/BindingOCRContext.vue'
 import ReviewValueCandidates from '../components/ReviewValueCandidates.vue'
 import { applyReviewValueCandidate, selectedReviewAssociation } from './extractionReview'
@@ -24,6 +25,7 @@ import { remoteFailureHint } from './remoteFailure.js'
 import { fieldLocation, fieldPresentation, reviewBindingsForField, textReviewPresentation } from './dataPresentation.js'
 import { useTaskPage } from '../composables/useTaskPage.js'
 import { useModalFocus } from '../composables/useModalFocus.js'
+import { decisionRecovery, decisionRecoveryVersion, pendingReview, canAcknowledgeRecovery } from './decisionRecovery.js'
 
 const emit = defineEmits(['navigate', 'task-batch'])
 const notices = useNotifications()
@@ -31,23 +33,44 @@ const notices = useNotifications()
 const state = reactive({
   file: null, document: null, pendingExtract: null, run: null, result: null, reviewTask: null, leaseToken: null,
   reviewClaiming: false, reviewSubmitting: false, readOnlyReviewReason: '',
+  reviewOutcomeUncertain: false,
   loading: false, error: '', reviewError: '', reviewFeedback: '',
   activity: '等待上传发票图片或 PDF', backendOnline: false,
 })
+const reviewRecoveryRead = ref(null)
+const recoverableReview = computed(() => pendingReview(state.run?.run_id))
+const canAcknowledgeReview = computed(() => recoverableReview.value
+  && canAcknowledgeRecovery(recoverableReview.value, reviewRecoveryRead.value))
+watch([() => state.run?.run_id, decisionRecoveryVersion], () => {
+  state.reviewOutcomeUncertain = Boolean(recoverableReview.value)
+  reviewRecoveryRead.value = null
+}, { immediate: true })
 const inputRef = ref(null)
 const extractionMode = ref('single')
 const runQuery = ref('')
 const recentRuns = ref([])
 const recentRunsLoading = ref(false)
 const recentRunsError = ref('')
+const nextReviewRun = computed(() => recentRuns.value.find(run =>
+  run.run_id !== state.run?.run_id && run.status === 'pending_review'))
 const runDialogOpen = ref(false)
 const errorSummary = ref(null)
-function focusInvalidReview(target) { focusReviewTarget(target, key => reviewTargets.get(key)) }
+const workbenchPanel = ref('fields')
+const allFieldsOpen = ref(false)
+function focusInvalidReview(target) {
+  workbenchPanel.value = 'fields'
+  nextTick(() => focusReviewTarget(target, key => reviewTargets.get(key)))
+}
 function jumpToSection(id) {
-  const section = document.getElementById(id)
-  if (!section) return
-  section.focus({ preventScroll: true })
-  section.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
+  workbenchPanel.value = id === 'invoice-original' ? 'original'
+    : id === 'invoice-evidence' || (id === 'invoice-results' && isReview.value) ? 'evidence' : 'fields'
+  if (id === 'invoice-results') allFieldsOpen.value = true
+  nextTick(() => {
+    const section = document.getElementById(id)
+    if (!section) return
+    section.focus({ preventScroll: true })
+    section.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
+  })
 }
 const originalExpanded = ref(false)
 const originalDialog = ref(null)
@@ -82,8 +105,10 @@ const boxStyle = computed(() => {
   return containedBoxStyle(box, previewDimensions, previewRenderedDimensions)
 })
 function locateEvidence(item) {
+  workbenchPanel.value = 'original'
   locatedField.value = ''
   locatedBox.value = item
+  jumpToSection('invoice-original')
 }
 const originalPreview = reactive({ documentId: '', url: '', mimeType: '', loading: false, error: '' })
 const reviewValues = reactive({})
@@ -124,11 +149,13 @@ function locateField(path) {
   locatedBox.value = fieldLocation(reviewBindings.value, path)
 }
 function focusResultField(path) {
+  workbenchPanel.value = 'original'
   locatedField.value = path
   locatedBox.value = resultLocations.value[path] || null
-  if (isReview.value) nextTick(() => focusReviewTarget(reviewTarget('field', path), key => reviewTargets.get(key)))
+  jumpToSection('invoice-original')
 }
 async function openReviewBindings(path) {
+  workbenchPanel.value = 'fields'
   reviewBindingFilter.value = path
   if (reviewBindingsDetails.value) reviewBindingsDetails.value.open = true
   await nextTick()
@@ -140,9 +167,13 @@ function returnToReviewField() {
   if (path) focusReviewTarget(reviewTarget('field', path), key => reviewTargets.get(key))
 }
 const confirmationSnapshot = ref(null)
+let preserveUncertainDraft = false
 const reviewNow = ref(Date.now())
 let leaseClockTimer = null
-watch(() => state.run?.run_id, () => { confirmationSnapshot.value = null; reviewBindingFilter.value = '' })
+watch(() => state.run?.run_id, () => {
+  confirmationSnapshot.value = null; reviewBindingFilter.value = ''
+  workbenchPanel.value = 'fields'; allFieldsOpen.value = false
+})
 const reviewTargets = new Map()
 let stopped = false
 let pageActive = true
@@ -218,14 +249,47 @@ async function loadRecentRuns() {
 function selectRecentRun(runId) {
   task.changeObject(() => { runQuery.value = runId; void loadRun() })
 }
+function queryRun() {
+  if (state.reviewOutcomeUncertain && runQuery.value.trim() === state.run?.run_id) {
+    void queryUncertainReview()
+    return
+  }
+  task.changeObject(() => { void loadRun() })
+}
 function openAliasAnnotations() {
   if (!state.run) return
   sessionStorage.setItem('invoice-intelligence-alias-run-id', state.run.run_id)
   emit('navigate', 'alias-annotations')
 }
 
-const reviewEntries = computed(() => state.reviewTask?.request?.fields || [])
-const reviewFields = computed(() => actionableReviewFields(state.reviewTask?.request))
+const reviewFields = computed(() => actionableReviewFields(state.reviewTask?.request).slice().sort((left, right) => {
+  const priority = field => fieldPresentation(field).status === 'conflicting' ? 0
+    : field.current_value !== null ? 1 : 2
+  return priority(left) - priority(right)
+}))
+const selectedEmptyFields = ref([])
+const emptyReviewFields = computed(() => reviewFields.value.filter(field =>
+  field.current_value === null && field.triggered_rules?.includes('field_presence')
+  && field.triggered_rules.every(rule => rule === 'field_presence')
+  && field.primary_blocker !== 'value_unreadable_unconfirmed'
+  && presentReviewField(field).status !== 'conflicting' && !reviewActions[field.field_path]))
+const amountPaths = ['invoice_total_amount', 'invoice_total_tax_amount', 'invoice_total_tax_price']
+const reviewAmounts = computed(() => amountPaths.map(path => ({
+  path, value: state.reviewTask?.current_invoice?.[path],
+  pending: reviewFields.value.some(field => field.field_path === path),
+})))
+function prepareEmptyConfirmations() {
+  if (!canSubmitReview.value || state.loading) return
+  const selected = new Set(selectedEmptyFields.value)
+  for (const field of emptyReviewFields.value) {
+    if (!selected.has(field.field_path)) continue
+    reviewActions[field.field_path] = 'confirm_correct'
+    clearReviewError(reviewTarget('field', field.field_path))
+  }
+  selectedEmptyFields.value = []
+  confirmationSnapshot.value = null
+  notices.warning('已填入空值确认草稿', '尚未提交；请逐项核对，最后仍需确认审核快照。')
+}
 const reviewNotices = computed(() => reviewDocumentNotices(state.reviewTask?.request))
 const reviewBindings = computed(() => state.reviewTask?.request?.field_bindings || [])
 const reviewEvidence = computed(() => state.reviewTask?.request?.evidence_sources || [])
@@ -242,7 +306,7 @@ const ocrComparisons = computed(() => extraction.value?.ocr_comparisons || [])
 const fieldPresence = computed(() => flattenInvoice(displayedInvoice.value))
 const isReview = computed(() => state.run?.status === 'pending_review' && state.reviewTask)
 const reviewLeaseActive = computed(() => reviewLeaseUsable(state.reviewTask, state.leaseToken, reviewNow.value))
-const canSubmitReview = computed(() => isReview.value && reviewLeaseActive.value && !state.reviewSubmitting && (reviewFields.value.length || reviewBindings.value.length))
+const canSubmitReview = computed(() => isReview.value && reviewLeaseActive.value && !state.reviewSubmitting && !state.reviewOutcomeUncertain && !recoverableReview.value && (reviewFields.value.length || reviewBindings.value.length))
 const canReclaimReview = computed(() => state.reviewTask?.status === 'claimed'
   && state.reviewTask.lease_expires_at && new Date(state.reviewTask.lease_expires_at).getTime() <= Date.now())
 const memoryAssist = computed(() => {
@@ -314,13 +378,14 @@ function showReviewError(message, target = null, fieldErrors = {}) {
   if (target && !Object.keys(reviewFieldErrors).length) reviewFieldErrors[target] = message
   state.reviewError = message
   const firstTarget = target || Object.keys(reviewFieldErrors)[0]
+  if (firstTarget) workbenchPanel.value = 'fields'
   if (firstTarget) nextTick(() => {
     if (Object.keys(reviewFieldErrors).length > 1) errorSummary.value?.focus()
     else focusInvalidReview(firstTarget)
   })
 }
 function onFile(event) {
-  if (state.pendingExtract || state.loading) return
+  if (state.pendingExtract || state.loading || state.reviewClaiming) return
   const file = event.target?.files?.[0] || event.dataTransfer?.files?.[0]
   if (!file) return
   if (!['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(file.type)) {
@@ -328,12 +393,17 @@ function onFile(event) {
     notices.warning('文件格式不支持', '请选择 PNG、JPG、WEBP 图片或 PDF 文件。')
     return
   }
-  runGeneration++
-  previewSelectedFile(file)
-  Object.assign(state, {
-    file, document: null, run: null, result: null, reviewTask: null, leaseToken: null,
-    readOnlyReviewReason: '', error: '', activity: '文件已就绪',
-  })
+  const applyFile = () => {
+    runGeneration++
+    clearReviewState()
+    previewSelectedFile(file)
+    Object.assign(state, {
+      file, document: null, run: null, result: null,
+      error: '', activity: '文件已就绪',
+    })
+  }
+  if (state.run || state.file) task.changeObject(applyFile)
+  else applyFile()
 }
 function clearFile() {
   state.file = null
@@ -363,6 +433,7 @@ async function pollRun(runId, generation, shouldClaim = false) {
     let run
     try { run = await invoiceApi.run(runId) }
     catch (error) {
+      if (generation !== runGeneration || stopped) return
       if (![0, 503].includes(error.status)) throw error
       state.activity = '暂时无法读取运行状态，正在重试；运行编号已保留'
       await delay(3000)
@@ -372,6 +443,7 @@ async function pollRun(runId, generation, shouldClaim = false) {
     state.run = run
     if (state.run.status === 'pending_review') {
       await loadReviewTask(shouldClaim)
+      if (generation !== runGeneration || stopped) return
       state.activity = '当前证据需要人工确认'
       return
     }
@@ -479,7 +551,7 @@ async function start() {
   finally { if (generation === null || generation === runGeneration) state.loading = false }
 }
 async function loadRun() {
-  if (!runQuery.value.trim() || state.reviewSubmitting || (state.loading && !state.run?.run_id)) return
+  if (!runQuery.value.trim() || state.reviewSubmitting || state.reviewClaiming || (state.loading && !state.run?.run_id)) return
   state.loading = true; state.error = ''
   const generation = ++runGeneration
   const runId = runQuery.value.trim()
@@ -494,7 +566,9 @@ async function loadRun() {
     void loadOriginalPreview(run.document_id)
     rememberRun(state.run.run_id)
     if (state.run.status === 'completed') await loadCompletedResult(runId, generation)
+    if (generation !== runGeneration || stopped) return
     if (state.run.status === 'pending_review') await loadReviewTask(false)
+    if (generation !== runGeneration || stopped) return
     if (state.run.status === 'failed') state.activity = state.run.failure_message || '处理流程失败'
     else if (state.run.status !== 'completed') state.activity = '已读取后端运行状态'
     if (['received', 'processing'].includes(state.run.status)) {
@@ -507,13 +581,18 @@ function clearReviewState() {
   state.reviewTask = null
   state.leaseToken = null
   state.readOnlyReviewReason = ''
+  state.reviewOutcomeUncertain = false
+  state.reviewClaiming = false
+  preserveUncertainDraft = false
+  selectedEmptyFields.value = []
   ;[reviewValues, reviewReasons, reviewActions, reviewNulls, reviewFieldErrors, bindingSelections, bindingReasons, bindingAssociations].forEach(clearMap)
 }
 async function loadReviewTask(shouldClaim) {
   const identifier = state.run?.run_id
+  const generation = runGeneration
   if (!identifier) return
   const task = await invoiceApi.review(identifier)
-  if (state.run?.run_id !== identifier || stopped) return
+  if (generation !== runGeneration || state.run?.run_id !== identifier || stopped) return
   const ownedLease = state.leaseToken && state.reviewTask?.review_id === task.review_id
     && state.reviewTask.revision === task.revision && task.status === 'claimed'
     && new Date(task.lease_expires_at).getTime() > Date.now()
@@ -537,21 +616,24 @@ async function loadReviewTask(shouldClaim) {
   await claimReviewTask()
 }
 async function claimReviewTask() {
-  if (!state.reviewTask || (!['pending_review', 'expired'].includes(state.reviewTask.status) && !canReclaimReview.value) || state.reviewClaiming) return
+  if (state.reviewOutcomeUncertain || recoverableReview.value || !state.reviewTask || (!['pending_review', 'expired'].includes(state.reviewTask.status) && !canReclaimReview.value) || state.reviewClaiming) return
   state.reviewClaiming = true
   state.readOnlyReviewReason = ''
+  const generation = runGeneration
   try {
     const response = await invoiceApi.claimReview(state.reviewTask.review_id, state.reviewTask.revision, 3600)
-    if (state.run?.run_id !== response.task.run_id || stopped) return
+    if (generation !== runGeneration || state.run?.run_id !== response.task.run_id || stopped) return
     state.reviewTask = response.task
     state.leaseToken = response.lease_token || null
     if (!state.leaseToken) {
       state.readOnlyReviewReason = '后端未返回审核租约，当前页面只读，不能提交。'
       return
     }
-    hydrateReview()
+    if (!preserveUncertainDraft) hydrateReview()
+    else state.reviewFeedback = '已保留此前结果待确认时的草稿；请对照最新任务逐项核对，提交前仍需确认最新快照。'
     state.activity = '审核任务已领取，可提交审核决定'
   } catch (error) {
+    if (generation !== runGeneration || stopped) return
     if (error.status === 409) {
       clearReviewState()
       await reloadReviewAfterConflict()
@@ -560,24 +642,27 @@ async function claimReviewTask() {
     state.readOnlyReviewReason = error.message
     throw error
   } finally {
-    state.reviewClaiming = false
+    if (generation === runGeneration) state.reviewClaiming = false
   }
 }
 async function resumeReviewTask() {
-  if (!state.reviewTask?.can_resume || state.reviewClaiming) return
+  if (state.reviewOutcomeUncertain || recoverableReview.value || !state.reviewTask?.can_resume || state.reviewClaiming) return
   const runId = state.run?.run_id
+  const generation = runGeneration
   state.reviewClaiming = true
   try {
     const response = await invoiceApi.resumeReview(state.reviewTask.review_id, state.reviewTask.revision)
-    if (stopped || state.run?.run_id !== runId) return
+    if (generation !== runGeneration || stopped || state.run?.run_id !== runId) return
     state.reviewTask = response.task
     state.leaseToken = response.lease_token
     state.readOnlyReviewReason = ''
+    if (preserveUncertainDraft) state.reviewFeedback = '已保留此前草稿；请对照最新任务逐项核对，提交前仍需确认最新快照。'
     state.activity = '审核任务已续领，可继续填写'
   } catch (error) {
+    if (generation !== runGeneration || stopped) return
     if (error.status === 409) await reloadReviewAfterConflict()
     else state.readOnlyReviewReason = errorFeedback(error).message
-  } finally { state.reviewClaiming = false }
+  } finally { if (generation === runGeneration) state.reviewClaiming = false }
 }
 async function reloadReviewAfterConflict() {
   if (!state.run?.run_id) return
@@ -589,9 +674,12 @@ async function reloadReviewAfterConflict() {
   if (state.run.status === 'pending_review') await loadReviewTask(false)
   else if (state.run.status === 'completed') await loadCompletedResult(runId, generation)
   else if (['received', 'processing'].includes(state.run.status)) void pollRun(runId, generation)
+  if (generation !== runGeneration || stopped) return
   state.activity = '已读取最新审核状态'
 }
 function hydrateReview() {
+  preserveUncertainDraft = false
+  selectedEmptyFields.value = []
   ;[reviewValues, reviewReasons, reviewActions, reviewNulls, reviewFieldErrors, bindingSelections, bindingReasons, bindingAssociations].forEach(clearMap)
   state.reviewError = ''
   state.reviewFeedback = ''
@@ -603,6 +691,58 @@ function hydrateReview() {
     reviewNulls[key] = false
   })
   reviewBindings.value.forEach((item) => { bindingSelections[item.evidence_id] = ''; bindingReasons[item.evidence_id] = '' })
+}
+async function queryUncertainReview() {
+  if (!state.reviewOutcomeUncertain || state.loading || !state.run) return
+  const runId = state.run.run_id
+  const generation = runGeneration
+  state.loading = true
+  state.reviewError = ''
+  try {
+    const run = await invoiceApi.run(runId)
+    if (stopped || generation !== runGeneration) return
+    state.run = run
+    reviewRecoveryRead.value = { run: { run_id: run.run_id, status: run.status } }
+    if (run.status === 'completed') {
+      await loadCompletedResult(runId, generation)
+      if (stopped || generation !== runGeneration) return
+      state.leaseToken = null
+      state.reviewFeedback = '当前业务已完成；这不证明原提交由本次请求完成，请核对结果后解除保护。'
+    } else if (run.status === 'pending_review') {
+      const latest = await invoiceApi.review(runId)
+      if (stopped || generation !== runGeneration) return
+      state.reviewTask = latest
+      reviewRecoveryRead.value = { run: { run_id: run.run_id, status: run.status },
+        task: { review_id: latest.review_id, revision: latest.revision, status: latest.status } }
+      preserveUncertainDraft = true
+      state.leaseToken = null
+      if (latest.status === 'submitted') {
+        state.reviewFeedback = '服务端审核任务已提交，业务处理尚未完成；请稍后查询原任务，不要重发审核。'
+      } else {
+        state.readOnlyReviewReason = latest.status === 'cancelled'
+          ? '服务端审核任务已取消，当前不能提交；草稿保留供核对。'
+          : '已读取当前审核状态；不会据此认定原提交成功。草稿保留，状态未变化时仍禁止重发。'
+      }
+    } else if (run.status === 'failed') {
+      state.leaseToken = null
+      state.reviewFeedback = '当前运行已失败；请核对失败状态，这不证明原审核请求已保存。'
+    } else {
+      state.reviewFeedback = '服务端结果仍待确认；可稍后再次查询，当前不会自动重发审核。'
+    }
+  } catch (error) {
+    if (!stopped && generation === runGeneration) state.reviewError = errorFeedback(error).message
+  } finally { if (generation === runGeneration) state.loading = false }
+}
+function acknowledgeReviewRecovery() {
+  try {
+    if (!recoverableReview.value) return
+    decisionRecovery.acknowledge(recoverableReview.value, reviewRecoveryRead.value)
+    state.reviewOutcomeUncertain = false
+    state.leaseToken = null
+    confirmationSnapshot.value = null
+    state.reviewError = ''
+    state.reviewFeedback = '已核对当前状态并解除保护，不代表原提交成功。草稿须对照最新任务重新核对，领取租约后再次确认。'
+  } catch (error) { state.reviewError = error.message }
 }
 async function submitReview(confirmed = false) {
   if (!canSubmitReview.value) {
@@ -647,16 +787,19 @@ async function submitReview(confirmed = false) {
     return
   }
   payload = confirmationSnapshot.value.correction
+  const generation = runGeneration
+  let accepted = false
   state.loading = true; state.reviewSubmitting = true; state.error = ''; state.activity = '正在提交审核决定...'
   try {
-    const response = await invoiceApi.submitClaimedReview(
-      state.reviewTask.review_id,
-      buildReviewSubmissionEnvelope({
+    const envelope = buildReviewSubmissionEnvelope({
         expectedRevision: state.reviewTask.revision,
         leaseToken: state.leaseToken,
         correction: payload,
-      }),
-    )
+      })
+    const response = await decisionRecovery.run([{ kind: 'review', id: state.reviewTask.review_id, runId: state.run.run_id, revision: state.reviewTask.revision }],
+      () => invoiceApi.submitClaimedReview(state.reviewTask.review_id, envelope))
+    if (generation !== runGeneration || stopped) return
+    accepted = true
     confirmationSnapshot.value = null
     state.run = response.run
     task.saved()
@@ -664,7 +807,8 @@ async function submitReview(confirmed = false) {
     state.reviewTask = response.task
     state.leaseToken = null
     clearMap(reviewFieldErrors)
-    await pollRun(state.run.run_id, runGeneration, true)
+    await pollRun(state.run.run_id, generation, false)
+    if (generation !== runGeneration || stopped) return
     if (state.run?.status === 'pending_review') {
       const reason = reviewNotices.value.at(-1)?.reasons?.at(-1)
       state.reviewFeedback = reason
@@ -681,17 +825,37 @@ async function submitReview(confirmed = false) {
       notices.warning('审核已保存', '业务结果暂不可读取，请按同一运行编号重新查询。')
     }
   } catch (error) {
+    if (generation !== runGeneration || stopped) return
+    if (accepted || [0, 500, 502, 503, 504].includes(error.status)) {
+      confirmationSnapshot.value = null
+      state.reviewOutcomeUncertain = true
+      state.leaseToken = null
+      state.reviewError = accepted
+        ? '审核已接收，后续状态暂不可读取。草稿保留，请查询原任务结果，不要重复提交。'
+        : '审核结果待确认：服务端可能已经保存。草稿保留，请查询原任务状态，不要重复提交。'
+      state.activity = '审核结果待确认'
+      notices.warning('审核结果待确认', state.reviewError, { duration: 0 })
+      return
+    }
     if (error.status === 409) {
       clearReviewState()
-      try { await reloadReviewAfterConflict() } catch (refreshError) { state.error = refreshError.message }
+      try { await reloadReviewAfterConflict() } catch (refreshError) {
+        if (generation === runGeneration && !stopped) state.error = refreshError.message
+      }
+      if (generation !== runGeneration || stopped) return
+      state.reviewError = '审核状态已变化，已停止使用旧租约。请核对最新任务后重新领取。'
+      notices.warning('请核对最新审核状态', state.reviewError)
+      return
     }
     showReviewError(error.message, null, error.fieldErrors)
     state.activity = '审核提交失败，可修正后重试'
     notices.error('审核提交未完成', error.recovery ? `${error.message}。${error.recovery}` : '审核尚未保存，请修正后重试。')
   }
   finally {
-    state.reviewSubmitting = false
-    state.loading = false
+    if (generation === runGeneration) {
+      state.reviewSubmitting = false
+      state.loading = false
+    }
   }
 }
 function startLeaseClock() {
@@ -708,7 +872,10 @@ onDeactivated(() => {
 onMounted(async () => {
   startLeaseClock()
   void loadRecentRuns()
-  try { await invoiceApi.health(); state.backendOnline = true } catch { state.backendOnline = false }
+  void invoiceApi.health().then(
+    () => { if (!stopped) state.backendOnline = true },
+    () => { if (!stopped) state.backendOnline = false },
+  )
   if (task.refs.value.batchId) { extractionMode.value = 'batch'; return }
   if (task.refs.value.runId) return
   let pending = null
@@ -751,14 +918,22 @@ const task = useTaskPage('extraction', () => ({
     <template v-if="extractionMode === 'single'">
 
     <div v-if="state.error" class="alert error global-alert" role="alert"><AlertCircle :size="18" /><span>{{ state.error }}</span><button class="icon-btn" title="关闭" @click="state.error = ''"><X :size="16" /></button></div>
+    <div v-if="state.reviewOutcomeUncertain || recoverableReview" class="alert neutral" role="status"><span>{{ state.reviewError || state.reviewFeedback || '审核结果尚未确认，当前禁止再次提交；草稿保留。' }}</span><button type="button" class="secondary-btn" :disabled="state.loading" @click="queryUncertainReview">查询原任务审核结果</button><button v-if="canAcknowledgeReview" type="button" class="secondary-btn" :disabled="state.loading" @click="acknowledgeReviewRecovery">已核对当前审核状态，解除保护</button></div>
 
     <nav v-if="state.run" class="workbench-sections" aria-label="当前发票操作区域">
       <span><StatusBadge :value="state.run.status" /></span>
       <button type="button" class="secondary-btn" @click="jumpToSection('invoice-results')">查看字段结果</button>
-      <button v-if="evidence.length" type="button" class="secondary-btn" @click="jumpToSection('invoice-evidence')">核对字段证据</button>
+      <button v-if="evidence.length || reviewEvidence.length" type="button" class="secondary-btn" @click="jumpToSection('invoice-evidence')">核对字段证据</button>
       <button v-if="isReview" type="button" class="primary-btn" @click="jumpToSection('invoice-review')">处理 {{ reviewFields.length }} 个待审字段</button>
+      <button v-if="state.run.status === 'completed' && nextReviewRun" type="button" class="primary-btn" :disabled="state.loading" @click="selectRecentRun(nextReviewRun.run_id)">处理下一张待审发票</button>
+      <button v-if="state.run.status === 'completed'" type="button" class="secondary-btn" @click="openAliasAnnotations">为当前原件标注字段</button>
     </nav>
-    <div class="workbench-grid" :class="{ 'has-document': originalPreview.documentId || originalPreview.url }">
+    <div v-if="originalPreview.url || state.run" class="workbench-panel-switch" role="group" aria-label="工作台阅读视图">
+      <button type="button" class="secondary-btn" :aria-pressed="workbenchPanel === 'original'" @click="workbenchPanel = 'original'">原件</button>
+      <button type="button" class="secondary-btn" :aria-pressed="workbenchPanel === 'fields'" @click="workbenchPanel = 'fields'">{{ isReview ? '待审字段' : '字段结果' }}</button>
+      <button v-if="displayedInvoice" type="button" class="secondary-btn" :aria-pressed="workbenchPanel === 'evidence'" @click="workbenchPanel = 'evidence'">{{ isReview ? '完整字段与证据' : '证据' }}</button>
+    </div>
+    <div class="workbench-grid" :data-panel="workbenchPanel" :class="{ 'has-document': originalPreview.documentId || originalPreview.url }">
       <section v-show="task.show('upload', 'extract')" class="surface upload-surface">
         <input ref="inputRef" hidden type="file" accept="image/png,image/jpeg,image/webp,application/pdf" @change="onFile" />
         <ExtractionDocumentBar
@@ -775,7 +950,7 @@ const task = useTaskPage('extraction', () => ({
         <p v-if="state.pendingExtract" class="context-note">文件已登记。继续时会复用原提取请求，不会创建第二个任务。<button class="secondary-btn" type="button" @click="abandonPendingExtract"><X :size="14" />放弃恢复</button></p>
         <details class="document-history">
           <summary>查询与最近任务</summary>
-        <div class="lookup"><label>按 run_id 查询<input v-model="runQuery" placeholder="run_..." @keyup.enter="loadRun" /></label><button class="icon-btn" title="查询运行" :disabled="state.reviewSubmitting || (state.loading && !state.run?.run_id)" @click="loadRun"><Search :size="17" /></button></div>
+        <div class="lookup"><label>按 run_id 查询<input v-model="runQuery" placeholder="run_..." @keyup.enter="queryRun" /></label><button class="icon-btn" title="查询运行" :disabled="state.reviewSubmitting || state.reviewClaiming || (state.loading && !state.run?.run_id)" @click="queryRun"><Search :size="17" /></button></div>
         <div class="recent-ids"><div class="recent-ids-head"><strong>我的最近 Run</strong><button class="icon-btn" type="button" title="刷新最近 Run" :disabled="recentRunsLoading" @click="loadRecentRuns"><RefreshCw :size="15" /></button></div><p v-if="recentRunsError" role="alert">{{ recentRunsError }}</p><p v-else-if="recentRunsLoading && !recentRuns.length">正在加载...</p><p v-else-if="!recentRuns.length">暂无可查询的 Run</p><ul v-else><li v-for="item in recentRuns" :key="item.run_id"><button type="button" :disabled="state.reviewSubmitting || (state.loading && !state.run?.run_id)" @click="selectRecentRun(item.run_id)"><code>{{ item.run_id }}</code><small>{{ new Date(item.created_at).toLocaleString('zh-CN') }}</small><StatusBadge :value="item.status" /></button></li></ul></div>
         <details v-if="state.run" class="technical-details">
           <summary>查看运行与恢复详情</summary>
@@ -795,7 +970,7 @@ const task = useTaskPage('extraction', () => ({
         <div class="stage-note" role="status"><LoaderCircle v-if="processingRun" class="spin" :size="18" /><FileText v-else :size="18" /><span>{{ state.activity }}</span></div>
         <p v-if="remoteFailureHint(state.run)" class="alert error" role="alert">{{ remoteFailureHint(state.run) }}</p>
       </section>
-        <section class="surface original-preview" aria-label="当前发票原件">
+        <section id="invoice-original" class="surface original-preview" aria-label="当前发票原件" tabindex="-1">
           <header class="original-preview-head"><div><span>当前原件</span><strong>{{ originalPreview.mimeType === 'application/pdf' ? 'PDF 文档' : '发票图片' }}{{ originalPreview.documentId ? '' : ' · 待上传' }}</strong></div><button v-if="originalPreview.url" class="icon-btn" type="button" title="放大查看原件" aria-label="放大查看原件" @click="originalExpanded = true"><Expand :size="17" /></button></header>
           <p v-if="originalPreview.loading" role="status">正在读取原件...</p>
           <p v-else-if="originalPreview.error" class="alert error" role="alert">{{ originalPreview.error }} <button type="button" class="secondary-btn" @click="loadOriginalPreview(originalPreview.documentId)"><RefreshCw :size="15" />重试</button></p>
@@ -823,6 +998,18 @@ const task = useTaskPage('extraction', () => ({
         <div v-if="isReview" id="invoice-review" tabindex="-1" class="review-zone">
           <ReviewErrorSummary v-if="Object.keys(reviewFieldErrors).length > 1" ref="errorSummary" :errors="reviewFieldErrors" @focus-field="focusInvalidReview" />
           <div class="review-title"><ShieldCheck :size="19" /><div><strong>需要人工审核</strong><span>只有主动选择“明确确认正确”，系统才会记录为已确认正确。</span></div></div>
+          <p class="context-note" role="status">{{ reviewFields.length }} 个待审字段 · 已选择 {{ reviewDecisionCount }} 项。冲突优先展示；空值未确认不等于正常缺失，完整18字段可随时展开。</p>
+          <details v-if="emptyReviewFields.length" class="review-empty-group">
+            <summary>集中核对空值（{{ emptyReviewFields.length }} 项，默认不选中）</summary>
+            <p>请逐项对照原件。只有确实未提供或不适用时才勾选；不可读、无法判断或有冲突时不要选择。</p>
+            <label v-for="field in emptyReviewFields" :key="field.field_path"><input v-model="selectedEmptyFields" type="checkbox" :value="field.field_path" :disabled="!canSubmitReview || state.loading" />{{ INVOICE_FIELDS[field.field_path] || field.field_path }} · 空值待确认</label>
+            <button type="button" class="secondary-btn" :disabled="!canSubmitReview || state.loading || !selectedEmptyFields.length" @click="prepareEmptyConfirmations">将选中项填入空值确认草稿</button>
+            <p>此操作不提交、不批准准入，也不会自动处理未选字段；仍需逐项审核并确认提交快照。</p>
+          </details>
+          <section v-if="reviewFields.some(field => amountPaths.includes(field.field_path))" class="review-amount-group" aria-label="金额联合核对">
+            <strong>金额＋税额＝价税合计</strong><p>以下为服务端当前值，不自动推算或代填；修正草稿在对应待审字段中核对。</p>
+            <dl><div v-for="amount in reviewAmounts" :key="amount.path"><dt>{{ INVOICE_FIELDS[amount.path] }}</dt><dd>{{ formatFieldValue(amount.path, amount.value) }} <small>{{ amount.pending ? '待审核' : '非本次待审项' }}</small></dd></div></dl>
+          </section>
           <p class="trusted-actor-note"><ShieldCheck :size="16" />审核人由后端可信身份上下文确定，页面不能修改。</p>
           <details v-if="reviewEvidence.length" class="technical-details"><summary>查看当前文档的 Vision/OCR 证据</summary>
             <div class="record-list"><article v-for="item in reviewEvidence" :key="`${item.field_path}-${item.source_type}-${item.source_id}`"><header><code>{{ item.field_path }}</code><span>{{ associationEvidenceStatus(item) ? '文字框关联候选' : displayLabel(item.source_type, 'evidence_source') }} · 第 {{ item.page_number || '-' }} 页</span></header><p>候选：{{ item.candidate_values?.length ? item.candidate_values.map(fullText).join('、') : '未报告' }}</p><footer>{{ associationEvidenceStatus(item) || `比对：${localizedText(item.comparison_outcome)}` }} · {{ localizedText(item.reason_codes?.join('、')) }}</footer></article></div>
@@ -839,9 +1026,10 @@ const task = useTaskPage('extraction', () => ({
             @focusin="locateField(fieldKey(field))"
           >
             <header><strong>{{ INVOICE_FIELDS[fieldKey(field)] || fieldKey(field) }}</strong><span class="review-field-heading"><StatusBadge :value="presentReviewField(field).status" /><span class="full-value">{{ formatFieldValue(fieldKey(field), field.current_value) }}</span></span></header>
+            <OCRAuxiliaryNote :field-path="fieldKey(field)" :primary-value="field.current_value" :evidence="reviewEvidence" />
             <p class="review-primary-blocker"><strong>{{ presentReviewField(field).blocker }}</strong><span>下一步：{{ presentReviewField(field).next }}</span></p>
             <p v-if="presentTextReview(field)" class="review-primary-blocker"><strong>{{ presentTextReview(field).label }}</strong><span>{{ presentTextReview(field).detail }}</span></p>
-            <div class="review-source-actions"><button v-if="reviewBindingsForField(reviewBindings, fieldKey(field)).length" class="secondary-btn" type="button" @click="openReviewBindings(fieldKey(field))"><Crosshair :size="15" />选择标签与值框</button><button v-if="fieldLocation(reviewBindings, fieldKey(field))" class="icon-btn" type="button" title="定位当前字段值框" @click="locateField(fieldKey(field))"><Crosshair :size="15" /></button></div>
+            <div class="review-source-actions"><button v-if="reviewBindingsForField(reviewBindings, fieldKey(field)).length" class="secondary-btn" type="button" @click="openReviewBindings(fieldKey(field))"><Crosshair :size="15" />选择标签与值框</button><button v-if="fieldLocation(reviewBindings, fieldKey(field))" class="secondary-btn" type="button" @click="locateField(fieldKey(field)); jumpToSection('invoice-original')"><Crosshair :size="15" />定位原件</button></div>
             <details class="technical-details"><summary>查看评分与完整阻断原因</summary><code>{{ fieldKey(field) }}</code><p>{{ localizedText(field.reasons?.join('；') || '后端要求人工判断') }}</p><p>评分：{{ presentReviewField(field).score }} · 分差：{{ presentReviewField(field).margin }}（评分不是概率）</p></details>
             <div class="review-controls">
               <label :for="controlId('field', fieldKey(field), 'action')">审核决定</label>
@@ -930,10 +1118,10 @@ const task = useTaskPage('extraction', () => ({
               v-if="['pending_review', 'expired'].includes(state.reviewTask?.status) || canReclaimReview"
               type="button"
               class="secondary-btn"
-              :disabled="state.loading || state.reviewClaiming"
+              :disabled="state.loading || state.reviewClaiming || state.reviewOutcomeUncertain"
               @click="claimReviewTask"
             ><LoaderCircle v-if="state.reviewClaiming" class="spin" :size="16" /><ShieldCheck v-else :size="16" />{{ state.reviewClaiming ? '正在领取...' : '领取审核任务' }}</button>
-            <button v-if="state.reviewTask?.can_resume && !state.leaseToken" type="button" class="secondary-btn" :disabled="state.reviewClaiming || state.loading" @click="resumeReviewTask"><ShieldCheck :size="16" />继续审核</button>
+            <button v-if="state.reviewTask?.can_resume && !state.leaseToken" type="button" class="secondary-btn" :disabled="state.reviewClaiming || state.loading || state.reviewOutcomeUncertain" @click="resumeReviewTask"><ShieldCheck :size="16" />继续审核</button>
             <button type="button" class="primary-btn grow" :disabled="state.loading || !canSubmitReview" @click="submitReview"><LoaderCircle v-if="state.reviewSubmitting" class="spin" :size="16" /><ShieldCheck v-else :size="16" />{{ state.reviewSubmitting ? '正在提交...' : '提交审核' }}</button>
           </div>
           </footer>
@@ -941,9 +1129,12 @@ const task = useTaskPage('extraction', () => ({
       </section>
       <section v-if="displayedInvoice" id="invoice-results" tabindex="-1" class="surface complete-results" :class="{ 'after-review': isReview }">
         <header class="section-head"><div><h2>完整字段结果与证据</h2><p>保留全部18字段，空值与审核状态分别展示</p></div><button v-if="state.run?.status === 'completed'" class="secondary-btn" @click="runDialogOpen = true"><List :size="16" />查看全部字段</button></header>
+        <details :open="allFieldsOpen" class="all-fields-overview" @toggle="allFieldsOpen = $event.target.open">
+        <summary>展开完整 {{ fieldPresence.length }} 字段（含空值及无需本次审核的字段）</summary>
         <div class="metric-row"><div><span>字段总数</span><strong>{{ fieldPresence.length }}</strong></div><div><span>已识别</span><strong>{{ fieldPresence.filter((item) => item.present).length }}</strong></div><div><span>异常</span><strong>{{ extraction ? extraction.anomalies?.length || 0 : '未报告' }}</strong></div><div><span>字段证据</span><strong>{{ extraction ? evidence.length : reviewEvidence.length }}</strong></div></div>
         <h3 class="subheading">完整字段结果</h3>
-        <InvoiceFieldResults :invoice="displayedInvoice" :evidence="evidence" :locations="resultLocations" :active-field="locatedField" @locate="focusResultField" />
+        <InvoiceFieldResults :invoice="displayedInvoice" :evidence="evidence" :locations="resultLocations" :active-field="locatedField" :ocr-comparisons="ocrComparisons" :ocr-observations="extraction?.ocr_observations || []" :review-evidence="isReview ? reviewEvidence : []" @locate="focusResultField" />
+        </details>
         <section v-if="extraction" class="memory-assist-panel" aria-labelledby="memory-assist-title">
           <header class="memory-assist-head">
             <div><BrainCircuit :size="18" /><div><span>当前图片证据</span><h3 id="memory-assist-title">字段表达与多源判断</h3></div></div>
@@ -957,8 +1148,11 @@ const task = useTaskPage('extraction', () => ({
           </div>
           <div v-if="memoryAssist.attention.length" class="memory-assist-warning"><AlertCircle :size="15" /><span>记忆只提供候选和提醒，当前证据冲突或字段不确定时仍需人工确认。</span></div>
         </section>
-        <h3 id="invoice-evidence" tabindex="-1" class="subheading">字段证据</h3>
-        <div class="record-list"><article v-for="item in evidence" :key="item.field_path"><header><code>{{ item.field_path }}</code><span>{{ displayLabel(item.source, 'evidence_source') }} · 第 {{ item.page_number || '-' }} 页</span></header><p>{{ localizedText((item.validation_signals || []).join(' · ') || '无额外验证信号') }}</p><footer>候选 {{ item.candidate_values?.length || 0 }} 个 · 可读性 {{ displayLabel(item.readability, 'readability') }}</footer></article></div>
+        <section id="invoice-evidence" tabindex="-1" class="field-evidence-section" aria-label="字段证据">
+        <h3 class="subheading">字段证据</h3>
+        <div class="record-list"><article v-for="(item, index) in (isReview ? reviewEvidence : evidence)" :key="`${item.field_path}-${index}`"><header><code>{{ item.field_path }}</code><span>{{ displayLabel(item.source_type || item.source, 'evidence_source') }} · 第 {{ item.page_number || '-' }} 页</span></header><p>{{ localizedText((item.validation_signals || item.reason_codes || []).join(' · ') || '无额外验证信号') }}</p><p>候选：{{ item.candidate_values?.length ? item.candidate_values.map(fullText).join('、') : '未报告' }}</p><footer>可读性 {{ displayLabel(item.readability, 'readability') }}</footer></article></div>
+        <p v-if="!(isReview ? reviewEvidence.length : evidence.length)" class="context-note">当前响应没有可展示的字段证据；未报告不表示已经核实。</p>
+        </section>
         <details v-if="fieldBindingEvidence.length || ocrComparisons.length" class="technical-details">
           <summary>查看字段绑定与多源技术证据</summary>
           <InvoiceEvidencePanel :bindings="fieldBindingEvidence" @locate="locateEvidence" />
@@ -996,6 +1190,26 @@ const task = useTaskPage('extraction', () => ({
 .workbench-grid.has-document .upload-surface .recent-ids ul { max-height: 140px; overflow: auto; }
 .review-source-actions,.review-binding-filter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .review-item { scroll-margin-top: 100px; }
+.workbench-panel-switch { display: none; }
+.review-empty-group,.review-amount-group { margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.review-empty-group > label { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0; font-size: 14px; }
+.review-empty-group p,.review-amount-group p { color: var(--text-muted, var(--muted)); font-size: 13px; line-height: 1.6; }
+.review-amount-group dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin: 12px 0 0; }
+.review-amount-group dt { font-size: 13px; color: var(--text-muted, var(--muted)); }
+.review-amount-group dd { display: grid; gap: 4px; margin: 6px 0 0; overflow-wrap: anywhere; }
+.review-amount-group small { color: var(--text-muted, var(--muted)); font-size: 12px; }
+.all-fields-overview > summary,.review-empty-group > summary { cursor: pointer; line-height: 1.6; font-size: 14px; }
+.all-fields-overview > summary:focus-visible,.review-empty-group > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@container workspace (max-width: 960px) {
+  .workbench-panel-switch { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  .workbench-panel-switch [aria-pressed="true"] { border-color: var(--accent); background: var(--surface-soft); font-weight: 600; }
+  .workbench-grid[data-panel="original"] > :is(.result-surface,.complete-results),
+  .workbench-grid[data-panel="fields"] > .original-preview,
+  .workbench-grid[data-panel="fields"] > .complete-results.after-review,
+  .workbench-grid[data-panel="evidence"] > :is(.original-preview,.review-surface) { display: none; }
+  .workbench-grid[data-panel="fields"] > .complete-results:not(.after-review) > :is(.memory-assist-panel,.field-evidence-section,.technical-details),
+  .workbench-grid[data-panel="evidence"] > .complete-results:not(.after-review) > .all-fields-overview { display: none; }
+}
 @media (max-width: 900px) {
   .workbench-grid { grid-template-columns: minmax(0,1fr); }
   .original-preview { position: static; margin-top: 0; max-height: none; overflow: auto; padding: 16px; background: var(--surface); }
@@ -1003,5 +1217,14 @@ const task = useTaskPage('extraction', () => ({
   .original-preview-pdf { height: 60dvh; }
   .original-preview-head { margin-bottom: 5px; }
   .review-item { scroll-margin-top: 140px; }
+  .workbench-panel-switch { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  .workbench-panel-switch [aria-pressed="true"] { border-color: var(--accent); background: var(--surface-soft); font-weight: 600; }
+  .workbench-grid[data-panel="original"] > :is(.result-surface,.complete-results),
+  .workbench-grid[data-panel="fields"] > .original-preview,
+  .workbench-grid[data-panel="fields"] > .complete-results.after-review,
+  .workbench-grid[data-panel="evidence"] > :is(.original-preview,.review-surface) { display: none; }
+  .workbench-grid[data-panel="fields"] > .complete-results:not(.after-review) > :is(.memory-assist-panel,.field-evidence-section,.technical-details),
+  .workbench-grid[data-panel="evidence"] > .complete-results:not(.after-review) > .all-fields-overview { display: none; }
+  .review-amount-group dl { grid-template-columns: minmax(0,1fr); }
 }
 </style>

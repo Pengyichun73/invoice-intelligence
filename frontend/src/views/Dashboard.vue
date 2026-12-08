@@ -135,40 +135,51 @@ async function load() {
   state.error = ''
   try {
     const range = todayRange()
-    const requests = [
-      () => invoiceApi.health({ signal: controller.signal }),
-      () => governanceApi.admissions({ status: 'pending', limit: 20 }, { signal: controller.signal }),
-      () => governanceApi.admissions({ status: 'quarantined', limit: 20 }, { signal: controller.signal }),
-      () => governanceApi.examples({ is_valid: true, limit: 20 }, { signal: controller.signal }),
-      () => governanceApi.conflicts({ status: 'open', limit: 20 }, { signal: controller.signal }),
-      () => governanceApi.audits({ ...range, limit: 20 }, { signal: controller.signal }),
-      () => governanceApi.ocrMetrics({ signal: controller.signal }),
-    ]
-    const results = []
-    for (let index = 0; index < requests.length; index += 2) {
-      results.push(...await Promise.allSettled(requests.slice(index, index + 2).map((request) => request())))
-      if (controller.signal.aborted) return
+    const signal = controller.signal
+    const pageCount = (target, key, moreKey) => payload => {
+      target[key] = count(payload)
+      target[moreKey] = Boolean(payload?.next_cursor)
     }
-    const [health, pending, quarantined, examples, conflicts, completed, ocr] = results
-    state.online = health.status === 'fulfilled'
-    state.admissions.pending = pending.status === 'fulfilled' ? count(pending.value) : null
-    state.admissions.quarantined = quarantined.status === 'fulfilled' ? count(quarantined.value) : null
-    state.examples = examples.status === 'fulfilled' ? count(examples.value) : null
-    state.conflicts = conflicts.status === 'fulfilled' ? count(conflicts.value) : null
-    state.completed = completed.status === 'fulfilled' ? count(completed.value) : null
-    state.admissions.pendingMore = pending.status === 'fulfilled' && Boolean(pending.value?.next_cursor)
-    state.admissions.quarantinedMore = quarantined.status === 'fulfilled' && Boolean(quarantined.value?.next_cursor)
-    state.examplesMore = examples.status === 'fulfilled' && Boolean(examples.value?.next_cursor)
-    state.conflictsMore = conflicts.status === 'fulfilled' && Boolean(conflicts.value?.next_cursor)
-    state.completedMore = completed.status === 'fulfilled' && Boolean(completed.value?.next_cursor)
-    state.ocr = ocr.status === 'fulfilled' ? ocr.value : null
+    const requests = [
+      { read: () => invoiceApi.health({ signal }), apply: () => { state.online = true } },
+      { read: () => governanceApi.admissions({ status: 'pending', limit: 20 }, { signal }),
+        apply: pageCount(state.admissions, 'pending', 'pendingMore') },
+      { read: () => governanceApi.admissions({ status: 'quarantined', limit: 20 }, { signal }),
+        apply: pageCount(state.admissions, 'quarantined', 'quarantinedMore') },
+      { read: () => governanceApi.examples({ is_valid: true, limit: 20 }, { signal }),
+        apply: pageCount(state, 'examples', 'examplesMore') },
+      { read: () => governanceApi.conflicts({ status: 'open', limit: 20 }, { signal }),
+        apply: pageCount(state, 'conflicts', 'conflictsMore') },
+      { read: () => governanceApi.audits({ ...range, limit: 20 }, { signal }),
+        apply: pageCount(state, 'completed', 'completedMore') },
+      { read: () => governanceApi.ocrMetrics({ signal }), apply: value => { state.ocr = value } },
+    ]
+    let next = 0
+    const failed = new Set()
+    // 滚动调度最多三个读取；每张卡片完成即显示，不等待同批慢请求。
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      while (!signal.aborted && loadController === controller) {
+        const index = next++
+        if (index >= requests.length) return
+        try {
+          const value = await requests[index].read()
+          if (!signal.aborted && loadController === controller) requests[index].apply(value)
+        } catch {
+          if (!signal.aborted && loadController === controller) {
+            failed.add(index)
+            if (index === 0) state.online = false
+          }
+        }
+      }
+    }))
+    if (signal.aborted || loadController !== controller) return
     if (!state.online) state.error = '健康接口暂未读取，请重新刷新；业务操作状态以各自接口返回为准。'
-    else if (results.slice(1).some((item) => item.status === 'rejected')) {
-      state.error = '部分治理数据暂时未读取，页面不会用 0 代替真实状态。'
+    else if (failed.size) {
+      state.error = '部分治理数据本次刷新失败；已显示的数据保留上次读取结果，不代表最新状态。'
     }
     state.refreshedAt = new Date()
   } catch {
-    state.error = '页面状态读取失败，请稍后重试。'
+    if (!controller.signal.aborted && loadController === controller) state.error = '页面状态读取失败，请稍后重试。'
   } finally {
     if (loadController === controller) {
       loadController = null
@@ -185,7 +196,11 @@ onMounted(load)
 onActivated(() => {
   if (!state.refreshedAt && !state.loading) load()
 })
-onDeactivated(() => loadController?.abort())
+onDeactivated(() => {
+  loadController?.abort()
+  loadController = null
+  state.loading = false
+})
 </script>
 
 <template>

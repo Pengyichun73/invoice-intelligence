@@ -83,7 +83,9 @@ CPU/GPU配置镜像已通过network=none构建，未运行推理；这不等于�
 完整回归报告为`.data/ocr-adaptation-report.json`，最终日志为
 `.data/ocr-adaptation-final-pytest.log`、`.data/ocr-adaptation-final-frontend-tests.log`和
 `.data/ocr-adaptation-final-frontend-build.log`；历史失败日志保留在`.data/ocr-adaptation-*.log`。
-应用源码需后续按原离线更新入口加载，本轮未重新部署API／Worker，历史Run不会自动重算。
+适配阶段未重新部署API／Worker；后续已按用户指令通过原离线更新入口加载到API及七个Worker，
+使用compose.invited-public.yml保留当前公网身份配置，部署时健康检查通过，Run／模型调用及提取队列保持。
+历史Run不会自动重算，OCR设备推理仍未在本轮验证。
 
 独立静态审查发现纯OCR未决阻断、旧Provider低分漏滤、PDF误计OCR健康三项问题，
 已分别补修并新增回归。保留真实已接受来源冲突与原视觉歧义，不以“可选”跳过业务完整性。

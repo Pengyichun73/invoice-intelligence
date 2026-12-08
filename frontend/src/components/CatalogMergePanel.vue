@@ -4,10 +4,12 @@ import { ArrowRight, CheckCircle2, FilePlus2, RefreshCw, Search, ShieldAlert, X 
 import { formatDate } from '../api/client'
 import { catalogPublicationLabel, catalogPublicationStatus, filterCatalogVersions } from '../views/catalogPublication.js'
 import { anchorRelationLabel, catalogConflictLabel, contextConflictGroups } from '../views/catalogMergeDiagnostics.js'
+import PublicationSummary from './PublicationSummary.vue'
 
 const props = defineProps({
   catalogs: { type: Object, required: true },
   activeCatalog: { type: Object, default: null },
+  overview: { type: Object, default: null },
   canPreview: { type: Boolean, default: false },
   historyOnly: { type: Boolean, default: false },
 })
@@ -86,6 +88,7 @@ const statusLabel = computed(() => props.catalogs.draft ? '草稿已创建'
 
     <p v-if="catalogs.error" class="alert error catalog-error" role="alert">{{ catalogs.error }}</p>
     <section v-if="catalogs.preview" class="catalog-preview-results">
+      <PublicationSummary :preview="catalogs.preview" :overview="overview" />
       <div v-if="previewConflicts.length" class="alert warning catalog-conflict-notice" role="alert"><ShieldAlert :size="19" /><div><strong>暂不能创建草稿</strong><p>{{ previewConflicts.map(catalogConflictLabel).join('；') }}。填写发布原因不能解除冲突。</p></div></div>
       <div v-for="group in contextConflicts" :key="group.key" class="catalog-conflict-group">
         <header><div><h3>{{ group.label }}</h3><code>{{ group.fieldPath }}</code></div><button class="secondary-btn" @click="emit('inspect', group.fieldPath)"><Search :size="16" />已批准别名</button></header>

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Check, Play, Plus, RefreshCw, Search } from 'lucide-vue-next'
 import ActionDialog from './ActionDialog.vue'
 import GovernancePublicationProgress from './GovernancePublicationProgress.vue'
+import PublicationSummary from './PublicationSummary.vue'
 import { projectionRecoveryReason, publicationBudgetLabel, publicationFreshSubmission, publicationManualAcceptanceAllowed, publicationStageLabel } from '../views/catalogPublication.js'
 import { remoteFailureHint } from '../views/remoteFailure.js'
 
@@ -50,6 +51,7 @@ function confirmRecovery(reason) {
     <p v-if="error" class="alert error" role="alert">{{ error }}</p>
     <p v-if="preparingCases" class="alert info" role="status" aria-live="polite" aria-busy="true">正在核对配套案例索引准备进度，状态自动更新，请勿重复提交。</p>
     <p v-if="progressWarning" class="context-note" role="status">{{ progressWarning }}</p>
+    <PublicationSummary v-if="current" :current="current" />
     <GovernancePublicationProgress v-if="current?.validation_mode === 'governance'" :current="current" :busy="busy" @prepare="emit('prepare')" @project="emit('project')" @cases="emit('cases')" @project-cases="emit('project-cases')" @governance-check="emit('governance-check', $event)" @activate="emit('activate')" @recover="emit('recover')" />
     <template v-else-if="current">
       <p v-if="actionBlocked" class="alert warning" role="status">运行版本已变化，此记录只供查看。请按最新规则新建发布。</p>

@@ -63,6 +63,10 @@ const REASON_LABELS = {
   selected_label_reference_invalid: '所选标签引用无效',
   source_conflict: 'OCR 与视觉识别的取值不一致',
   source_whitespace_difference: '当前表达仅空白位置不同，尚未通过等价核验',
+  source_hyphen_spacing_difference: '编号连字符两侧排版空白不同，原冲突仍待确认',
+  missing_value_unconfirmed: '当前为空，是否缺失或不适用尚未确认',
+  value_unreadable_unconfirmed: '当前视觉报告不清，不能判定为正常缺失',
+  amount_total_unverified: '金额、税额与价税合计的勾稽校验未通过',
   role_conflicting: '主体角色存在冲突',
   shared_value_box: '当前值框被其他字段占用',
   multiple_value_claims: '存在多个有效来源主张',
@@ -85,7 +89,7 @@ const REASON_LABELS = {
   duplicate_field_label: '同一字段存在多个来源标签',
   group_header_competition: '分组表头存在竞争',
   summary_competition: '汇总来源存在竞争',
-  amount_group_current_evidence: '本字段来源已核实；金额组独立证据尚不完整',
+  amount_group_current_evidence: '金额组当前证据尚未完整核实',
 }
 
 function reasonText(reason) {
@@ -140,8 +144,8 @@ export function fieldPresentation(field, context = null) {
     if (field.blocking_stage === 'amount_dependency') {
       const names = (field.dependency_fields || []).map(path => INVOICE_FIELDS[path] || path).join('、')
       if (names) {
-        result.blocker = `本字段来源已核实；等待${names}完成核实`
-        result.next = `先核对${names}，再确认本字段；无需重复选择已核实的框`
+        result.blocker = `金额组需联合核对；${names}还有待处理原因`
+        result.next = field.next_action || `先核对${names}的缺失或冲突，再确认三项金额；无需重复选择已核实的框`
       }
     }
     return result
@@ -157,7 +161,7 @@ export function fieldPresentation(field, context = null) {
       && item.field_path?.startsWith('invoice_total_')
       && item.triggered_rules?.some(rule => rule !== 'amount_group_current_evidence'))
     const names = blocked.map(item => INVOICE_FIELDS[item.field_path] || item.field_path).join('、')
-    result.blocker = `本字段来源已核实；${names ? `${names}尚未核实` : '金额组独立证据尚不完整'}`
+    result.blocker = `金额组需联合核对；${names ? `${names}尚未核实` : '当前证据尚不完整'}`
     result.next = names ? `先核对${names}，再确认本字段；无需重复选择已核实的框` : '核对三个金额字段及合计关系后确认'
     result.status = 'review_required'
     return result

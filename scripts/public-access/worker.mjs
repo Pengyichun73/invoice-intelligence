@@ -14,6 +14,18 @@ function fixedOrigin(value, suffix) {
   return url.origin
 }
 
+function privateStaticResponse(request, route, upstream) {
+  // 只允许带构建哈希的前端资源在浏览器复用；HTML、认证及业务数据不缓存。
+  const type = (upstream.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase()
+  return route.kind === 'frontend' && ['GET', 'HEAD'].includes(request.method)
+    && !new URL(request.url).search && upstream.status === 200
+    && !upstream.headers.has('set-cookie')
+    && /^\/assets\/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.(?:js|css|woff2?|png|jpe?g|webp|svg|ico)$/.test(route.path)
+    && ['application/javascript', 'text/javascript', 'text/css', 'font/woff', 'font/woff2',
+      'application/font-woff', 'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml',
+      'image/x-icon', 'image/vnd.microsoft.icon'].includes(type)
+}
+
 export async function handleRequest(request, env, fetcher = fetch, accessContext = undefined) {
   let publicOrigin, sourceOrigin, frontendOrigin
   try {
@@ -120,8 +132,15 @@ export async function handleRequest(request, env, fetcher = fetch, accessContext
         }))
       }
     }
-    outgoing.set('cache-control', 'private, no-store')
-    outgoing.set('pragma', 'no-cache')
+    const browserStatic = privateStaticResponse(request, route, upstream)
+    outgoing.set('cache-control', browserStatic ? 'private, max-age=3600' : 'private, no-store')
+    // 浏览器私有缓存与共享边缘缓存分开；Access仍在每次实际网络请求前验证身份。
+    outgoing.set('cdn-cache-control', 'no-store')
+    outgoing.set('cloudflare-cdn-cache-control', 'no-store')
+    if (browserStatic) {
+      outgoing.delete('pragma')
+      outgoing.delete('expires')
+    } else outgoing.set('pragma', 'no-cache')
     outgoing.set('x-content-type-options', 'nosniff')
     outgoing.set('referrer-policy', 'same-origin')
     const response = new Response(upstream.body, { status: upstream.status, headers: outgoing })

@@ -1,10 +1,13 @@
 param(
     [switch]$VerifySetup,
     [switch]$IncludeOcr,
+    [ValidateSet('standard', 'daily', 'governance', 'evaluation')]
+    [string]$Workload = 'standard',
     [ValidateRange(30, 600)][int]$TimeoutSeconds = 300,
     [ValidateSet('http2', 'quic', 'auto')][string]$TunnelProtocol = 'auto'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-workloads.ps1')
 . (Join-Path $PSScriptRoot 'public-access/processes.ps1')
 $configurationPath = Join-Path $InvoicePublicRoot 'cloud-config.json'
 $config = Get-Content -LiteralPath $configurationPath -Raw -Encoding utf8 | ConvertFrom-Json
@@ -56,7 +59,9 @@ try {
     $projectNetwork = 'invoice-intelligence_default'
     $networkExists = @(& docker network inspect $projectNetwork --format '{{.Id}}' 2>$null)
     if ($LASTEXITCODE -ne 0 -or $networkExists.Count -ne 1) { throw '发票Compose网络尚未建立，未启动OCR。' }
-    Invoke-InvitedCompose @('up','-d','--no-deps','--no-build','--pull','never','--wait','--wait-timeout','120','api','extraction-worker','invoice-segmentation-worker','memory-admission','conflict-reevaluation','transaction-analysis-worker','storage-lifecycle-worker')
+    $applicationServices = @('api') + @(Get-InvoiceWorkloadWorkers -Workload $Workload)
+    Invoke-InvitedCompose (@('up','-d','--no-deps','--no-build','--pull','never','--wait','--wait-timeout','120') + $applicationServices)
+    Write-Host "Workload: $Workload; unselected running workers are not stopped automatically."
     Wait-InvitedHttp 'http://127.0.0.1:8200/api/v1/health' 60
     Wait-InvitedHttp 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' 60
     $discovery = Invoke-RestMethod 'http://127.0.0.1:18080/realms/invoice-acceptance/.well-known/openid-configuration' -TimeoutSec 5

@@ -4,12 +4,15 @@ import { INVOICE_FIELDS, formatFieldValue } from '../api/client'
 import { fieldValueStatus } from '../views/extractionReview'
 import { invoiceFieldRows } from '../views/invoiceSession'
 import StatusBadge from './StatusBadge.vue'
+import OCRAuxiliaryNote from './OCRAuxiliaryNote.vue'
 import { Crosshair } from 'lucide-vue-next'
 import { filterFieldRows } from '../views/fieldResults.js'
 
 const props = defineProps({
   invoice: { type: Object, default: null }, evidence: { type: Array, default: () => [] },
   locations: { type: Object, default: () => ({}) }, activeField: { type: String, default: '' },
+  ocrComparisons: { type: Array, default: () => [] }, ocrObservations: { type: Array, default: () => [] },
+  reviewEvidence: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['locate'])
 const rows = computed(() => invoiceFieldRows(props.invoice, INVOICE_FIELDS))
@@ -31,6 +34,7 @@ const visibleRows = computed(() => filterFieldRows(rows.value, query.value, miss
       <span class="invoice-value">{{ formatFieldValue(field.path, field.value) }}</span>
       <StatusBadge :value="fieldValueStatus(field, evidence)" />
       <button v-if="locations[field.path]" type="button" class="icon-btn" :aria-label="`定位${field.name}原件证据`" :title="`定位${field.name}原件证据`" @click="emit('locate', field.path)"><Crosshair :size="16" /></button>
+      <OCRAuxiliaryNote :field-path="field.path" :primary-value="field.value" :comparisons="ocrComparisons" :observations="ocrObservations" :evidence="reviewEvidence" />
     </div>
   </div>
 </template>

@@ -5,6 +5,7 @@ import { formatFieldValue } from '../api/client'
 import { governanceApi } from '../api/governance'
 import { invoiceApi } from '../api/invoice'
 import StatusBadge from './StatusBadge.vue'
+import OCRAuxiliaryNote from './OCRAuxiliaryNote.vue'
 import { useModalFocus } from '../composables/useModalFocus.js'
 
 const props = defineProps({
@@ -85,6 +86,7 @@ function close() { emit('close') }
             <span v-if="approvedCases(field.path).length">已准入案例 {{ approvedCases(field.path).length }}</span>
             <span v-else-if="admissionsByField[field.path]?.length">审核候选 <StatusBadge :value="admissionsByField[field.path][0].status" /></span>
             <span v-else>{{ loading ? '准入读取中' : admissionError ? '准入未查询' : '仅提取结果' }}</span>
+            <OCRAuxiliaryNote :field-path="field.path" :primary-value="field.value" :comparisons="result.result?.ocr_comparisons || []" :observations="result.result?.ocr_observations || []" />
             <div v-if="approvedCases(field.path).length" class="run-case-values"><div v-for="item in approvedCases(field.path)" :key="item.admission_id">历史审核案例值（非本次结果）：{{ formatFieldValue(field.path, item.reviewed_value) }}</div></div>
           </div>
           <p v-if="!fields.length" class="empty-row">当前运行未返回结构化字段</p>

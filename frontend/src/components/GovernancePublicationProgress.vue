@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import ActionDialog from './ActionDialog.vue'
 import { publicationStageLabel } from '../views/catalogPublication.js'
 const props = defineProps({ current: { type: Object, required: true }, busy: Boolean })
@@ -7,6 +7,8 @@ const emit = defineEmits(['prepare', 'project', 'cases', 'project-cases', 'gover
 const confirmOpen = ref(false)
 const fieldsOnly = computed(() => props.current.release_scope === 'field_only')
 const blocked = computed(() => props.busy || props.current.new_request_required)
+watch(() => [props.current.publication_id, props.current.snapshot?.preview?.digest,
+  props.current.status, props.current.new_request_required], () => { confirmOpen.value = false })
 </script>
 
 <template>

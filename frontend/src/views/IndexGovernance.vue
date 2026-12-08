@@ -31,8 +31,19 @@ const semanticVersions = ref([])
 const isActiveView = ref(true)
 let caseRequestId = 0
 let semanticRequestId = 0
+let caseVersionsRequestId = 0
+let semanticVersionsRequestId = 0
+let caseHealthRequestId = 0
+let semanticHealthRequestId = 0
 onActivated(() => { isActiveView.value = true })
-onDeactivated(() => { isActiveView.value = false; caseRequestId++; semanticRequestId++ })
+onDeactivated(() => {
+  isActiveView.value = false
+  caseRequestId++; semanticRequestId++
+  caseVersionsRequestId++; semanticVersionsRequestId++
+  caseHealthRequestId++; semanticHealthRequestId++
+  caseState.loading = false; semanticState.loading = false
+  caseHealth.loading = false; semanticHealth.loading = false
+})
 const semanticAcceptanceObjectId = ref('')
 const memoryAcceptanceObjectId = ref('')
 const memoryAcceptanceChecksum = ref('')
@@ -107,14 +118,15 @@ function resetOperation() {
   operation.message = ''
 }
 
-async function loadCaseVersions() {
-  const requestId = ++caseRequestId
-  caseState.loading = true
-  caseState.error = ''
+async function loadCaseVersions({ readSelected = true } = {}) {
+  const requestId = ++caseVersionsRequestId
+  if (readSelected) { caseState.loading = true; caseState.error = '' }
   try {
     const versions = (await governanceApi.indexes()).versions
-    if (requestId !== caseRequestId) return
+    if (requestId !== caseVersionsRequestId) return
     caseVersions.value = versions
+    // 带版本链接由任务恢复读取详情；列表不另读，也不替换明确指定的版本。
+    if (!readSelected) return
     if (!caseVersions.value.includes(caseVersion.value)) caseVersion.value = caseVersions.value[0] || ''
     if (caseVersion.value) await loadCaseIndex()
     else {
@@ -122,27 +134,27 @@ async function loadCaseVersions() {
       caseHealth.result = null
     }
   } catch (error) {
-    if (requestId === caseRequestId) caseState.error = error.message
+    if (requestId === caseVersionsRequestId) caseState.error = error.message
   } finally {
-    if (requestId === caseRequestId) caseState.loading = false
+    if (readSelected && requestId === caseVersionsRequestId) caseState.loading = false
   }
 }
 
-async function loadSemanticVersions() {
-  const requestId = ++semanticRequestId
-  semanticState.loading = true
-  semanticState.error = ''
+async function loadSemanticVersions({ readSelected = true } = {}) {
+  const requestId = ++semanticVersionsRequestId
+  if (readSelected) { semanticState.loading = true; semanticState.error = '' }
   try {
     const versions = (await governanceApi.fieldSemanticIndexes()).versions
-    if (requestId !== semanticRequestId) return
+    if (requestId !== semanticVersionsRequestId) return
     semanticVersions.value = versions
+    if (!readSelected) return
     if (!semanticVersions.value.includes(semanticVersion.value)) semanticVersion.value = semanticVersions.value[0] || ''
     if (semanticVersion.value) await loadSemanticIndex()
     else semanticState.index = null
   } catch (error) {
-    if (requestId === semanticRequestId) semanticState.error = error.message
+    if (requestId === semanticVersionsRequestId) semanticState.error = error.message
   } finally {
-    if (requestId === semanticRequestId) semanticState.loading = false
+    if (readSelected && requestId === semanticVersionsRequestId) semanticState.loading = false
   }
 }
 
@@ -170,6 +182,8 @@ async function loadCaseIndex() {
     return
   }
   const requestId = ++caseRequestId
+  caseHealthRequestId++
+  caseHealth.loading = false
   caseAccuracyOpen.value = false
   memoryAcceptanceObjectId.value = ''
   memoryAcceptanceChecksum.value = ''
@@ -194,16 +208,17 @@ async function loadCaseIndex() {
 
 async function loadCaseHealth(version = caseState.index?.index_version) {
   if (!version) return
+  const requestId = ++caseHealthRequestId
   caseHealth.loading = true
   caseHealth.result = null
   caseHealth.error = ''
   try {
     const result = await governanceApi.exampleIndexHealth(version)
-    if (caseState.index?.index_version === version) caseHealth.result = result
+    if (requestId === caseHealthRequestId && caseState.index?.index_version === version) caseHealth.result = result
   } catch (error) {
-    if (caseState.index?.index_version === version) caseHealth.error = error.message
+    if (requestId === caseHealthRequestId && caseState.index?.index_version === version) caseHealth.error = error.message
   } finally {
-    caseHealth.loading = false
+    if (requestId === caseHealthRequestId) caseHealth.loading = false
   }
 }
 
@@ -229,6 +244,8 @@ async function loadSemanticIndex() {
     return
   }
   const requestId = ++semanticRequestId
+  semanticHealthRequestId++
+  semanticHealth.loading = false
   semanticState.loading = true
   semanticState.error = ''
   semanticState.index = null
@@ -247,7 +264,8 @@ async function loadSemanticIndex() {
     if (requestId !== semanticRequestId) return
     semanticState.index = index
     task.publish()
-    await loadSemanticHealth(index.index_version)
+    // 详情先展示；健康状态独立加载，写操作仍使用原服务端门禁。
+    void loadSemanticHealth(index.index_version)
   } catch (error) {
     if (requestId === semanticRequestId) semanticState.error = error.message
   } finally {
@@ -257,16 +275,17 @@ async function loadSemanticIndex() {
 
 async function loadSemanticHealth(version = semanticState.index?.index_version) {
   if (!version) return
+  const requestId = ++semanticHealthRequestId
   semanticHealth.loading = true
   semanticHealth.result = null
   semanticHealth.error = ''
   try {
     const result = await governanceApi.fieldSemanticIndexHealth(version)
-    if (semanticState.index?.index_version === version) semanticHealth.result = result
+    if (requestId === semanticHealthRequestId && semanticState.index?.index_version === version) semanticHealth.result = result
   } catch (error) {
-    if (semanticState.index?.index_version === version) semanticHealth.error = error.message
+    if (requestId === semanticHealthRequestId && semanticState.index?.index_version === version) semanticHealth.error = error.message
   } finally {
-    semanticHealth.loading = false
+    if (requestId === semanticHealthRequestId) semanticHealth.loading = false
   }
 }
 
@@ -520,10 +539,11 @@ async function loadOcrMetrics() {
 }
 
 onMounted(() => {
-  try { if (sessionStorage.getItem('invoice-index-flow-type') === 'semantic') mode.value = 'semantics' } catch {}
+  const refs = task.refs.value
+  try { if (!refs.indexType && sessionStorage.getItem('invoice-index-flow-type') === 'semantic') mode.value = 'semantics' } catch {}
   void loadOcrMetrics()
-  void loadCaseVersions()
-  void loadSemanticVersions()
+  void loadCaseVersions({ readSelected: !(refs.indexType === 'case' && refs.indexVersion) })
+  void loadSemanticVersions({ readSelected: !(refs.indexType === 'semantic' && refs.indexVersion) })
 })
 </script>
 

@@ -1,15 +1,19 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { BarChart3, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
 import PageHeader from '../components/PageHeader.vue'
 import ResourceState from '../components/ResourceState.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import MemoryEvidenceSummary from '../components/MemoryEvidenceSummary.vue'
 import { formatDate, INVOICE_FIELDS } from '../api/client.js'
 import { governanceApi } from '../api/governance.js'
 import { canShowBenefitMetrics } from './effectivenessPresentation.js'
 import { CURRENT_GOLD_SCHEMA_VERSION, isGoldDateField, normalizeGoldDate } from '../api/goldValidation.js'
 
-const state = reactive({ overview: null, stages: null, scenarios: null, run: null, loading: false, error: '', gold: null, comparison: null, goldMessage: '', goldStatus: '', job: null })
+const emit = defineEmits(['navigate'])
+const state = reactive({ overview: null, stages: null, scenarios: null, run: null, loading: false, error: '', gold: null, comparison: null, goldMessage: '', goldStatus: '', job: null, jobBusy: false, jobOutcomeUncertain: false })
+let readGeneration = 0
+onBeforeUnmount(() => { readGeneration++ })
 const runId = ref('')
 const fieldPath = ref('')
 const documentId = ref('')
@@ -45,25 +49,28 @@ function failure(error) {
   return error.message || '查询失败'
 }
 async function refresh() {
+  const request = ++readGeneration
   state.loading = true
   state.error = ''
   try {
-    const selectedRunId = runId.value || undefined
+    const selectedRunId = runId.value.trim() || undefined
     const [overview, stages, scenarios] = await Promise.all([
       governanceApi.effectivenessOverview(),
       governanceApi.effectivenessStages(),
       governanceApi.effectivenessScenarios({ run_id: selectedRunId, field_path: fieldPath.value || undefined }),
     ])
-    state.overview = overview
-    state.stages = stages
-    state.scenarios = scenarios
-    if (!runId.value && overview.latest_benefit_run_id) runId.value = overview.latest_benefit_run_id
-    if (runId.value) state.run = await governanceApi.effectivenessRun(runId.value)
-  } catch (error) { state.error = failure(error) }
-  finally { state.loading = false }
+    if (request !== readGeneration) return
+    const id = selectedRunId || scenarios.run_id || overview.latest_benefit_run_id
+    const run = id ? await governanceApi.effectivenessRun(id) : null
+    if (request !== readGeneration) return
+    Object.assign(state, { overview, stages, scenarios, run })
+    if (id) runId.value = id
+  } catch (error) { if (request === readGeneration) state.error = failure(error) }
+  finally { if (request === readGeneration) state.loading = false }
 }
 async function queryRun() {
   if (!runId.value.trim()) return
+  const request = ++readGeneration
   state.loading = true
   state.error = ''
   try {
@@ -72,10 +79,11 @@ async function queryRun() {
       governanceApi.effectivenessRun(id),
       governanceApi.effectivenessScenarios({ run_id: id, field_path: fieldPath.value || undefined }),
     ])
+    if (request !== readGeneration) return
     state.run = run
     state.scenarios = scenarios
-  } catch (error) { state.error = failure(error) }
-  finally { state.loading = false }
+  } catch (error) { if (request === readGeneration) state.error = failure(error) }
+  finally { if (request === readGeneration) state.loading = false }
 }
 async function queryGold() {
   if (!documentId.value.trim()) return
@@ -146,13 +154,23 @@ async function adjudicateGold() {
   }
 }
 async function createJob() {
+  if (state.jobBusy || state.jobOutcomeUncertain) return
   state.goldMessage = ''
   const ids = jobDocuments.value.split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean)
   if (!ids.length || new Set(ids).size !== ids.length || ids.length > 200) { state.goldMessage = '请输入 1 至 200 个互不重复的已冻结文档编号。'; return }
+  const index = jobIndexVersion.value || null
+  if (!window.confirm(`确认登记 ${ids.length} 份原件的现有配对评估？索引：${index || '登记时固定活动索引'}。Worker 可能发送视觉、重读、Embedding 等调用并产生费用；这不是纯离线回放或新的 A/B/C 对照。`)) return
+  state.jobBusy = true
+  state.job = null
   try {
-    state.job = await governanceApi.createMemoryBenefitJob(ids, jobIndexVersion.value || null)
+    state.job = await governanceApi.createMemoryBenefitJob(ids, index)
     state.goldMessage = `配对评估任务已登记：${state.job.job_id}。结果须待 Worker 完成后查询。`
-  } catch (error) { state.goldMessage = failure(error) }
+  } catch (error) {
+    if ([0, 500, 502, 503, 504].includes(error.status)) {
+      state.jobOutcomeUncertain = true
+      state.goldMessage = '评估登记结果待确认，服务端可能已接收。请在后台操作查询任务与原件清单，不要重新登记；当前页面已阻止重复创建。'
+    } else state.goldMessage = failure(error)
+  } finally { state.jobBusy = false }
 }
 async function queryJob() {
   if (!state.job?.job_id) return
@@ -172,10 +190,12 @@ onMounted(() => { refresh(); refreshJobIndexes() })
     <section class="toolbar lookup-wide"><button class="secondary-btn" :disabled="state.loading" @click="refresh"><RefreshCw :size="16" />刷新状态</button></section>
     <ResourceState :loading="state.loading" :error="state.error" :empty="!state.overview" empty-text="尚未读取效果状态" @retry="refresh">
       <template v-if="state.overview">
+        <MemoryEvidenceSummary :overview="state.overview" :run="state.run" :scenarios="state.scenarios" />
+        <div class="button-row"><button type="button" class="secondary-btn" @click="emit('navigate', 'model-effectiveness')">查看实际调用与费用记录</button><button type="button" class="secondary-btn" @click="emit('navigate', 'evaluations')">查看已有离线指标与分母</button></div>
         <section class="surface">
           <header class="section-head"><div><span>独立配对评估</span><h2>记忆收益</h2></div><StatusBadge :value="benefitStatus" /></header>
-          <div class="effect-metrics"><div><span>冻结真值</span><strong>{{ state.overview.operational.frozen_gold_case_count }}</strong></div><div><span>模板组</span><strong>{{ state.overview.operational.frozen_template_group_count }}</strong></div><div><span>最新批次样本</span><strong>{{ state.run?.case_count ?? '未报告' }}</strong></div></div>
-          <p v-if="state.run?.metrics" class="context-note">隔离流程验收：<StatusBadge :value="state.run.metrics.flow_acceptance_passed ? 'passed' : 'warning'" /> · 记忆收益：<StatusBadge :value="benefitStatus" /></p>
+          <div class="effect-metrics"><div><span>冻结真值</span><strong>{{ state.overview.operational.frozen_gold_case_count }}</strong></div><div><span>模板组</span><strong>{{ state.overview.operational.frozen_template_group_count }}</strong></div><div><span>当前查询批次样本</span><strong>{{ state.run?.case_count ?? '未报告' }}</strong></div></div>
+          <p v-if="state.run?.metrics" class="context-note">隔离流程门禁：<StatusBadge :value="state.run.metrics.flow_acceptance_passed ? 'passed' : 'warning'" /> · 服务端收益门禁：<StatusBadge :value="benefitStatus" />。门禁状态不替代逐项独立收益证据。</p>
           <p v-if="state.run?.metrics?.single_annotation_case_count" class="context-note">{{ state.run.metrics.single_annotation_case_count }} 份 Gold 只有一份标注，尚未独立复核；流程验收通过不代表收益达标或可以启用线上自动路由。</p>
           <p v-if="benefitStatus === 'insufficient_evidence'" class="context-note">配对证据不足；当前不能得出改善百分比结论。阻塞码：{{ blockers.join('、') || '未报告' }}</p>
           <p v-else-if="blockers.length" class="context-note">记忆收益未通过门禁：{{ blockers.join('、') }}</p>
@@ -223,8 +243,10 @@ onMounted(() => { refresh(); refreshJobIndexes() })
             <label>已冻结文档编号<input v-model="jobDocuments" placeholder="多个编号用逗号分隔" /></label>
             <label>评估索引<select v-model="jobIndexVersion"><option value="">活动索引</option><option v-for="version in jobIndexVersions" :key="version" :value="version">{{ version }}</option></select></label>
             <button class="icon-btn" title="刷新评估索引" @click="refreshJobIndexes"><RefreshCw :size="16" /></button>
-            <button class="secondary-btn" @click="createJob"><BarChart3 :size="16" />创建配对任务</button>
+            <button class="secondary-btn" :disabled="state.jobBusy || state.jobOutcomeUncertain" @click="createJob"><BarChart3 :size="16" />{{ state.jobBusy ? '正在登记…' : '确认后登记现有配对评估' }}</button>
           </div>
+          <p class="context-note">此入口不是免费历史回放：可能运行视觉、OCR、重读及检索 Provider。不会自动按 A／B／C 运行；首次发送、有限重试与实际费用需查看调用记录。</p>
+          <button v-if="state.jobOutcomeUncertain" type="button" class="secondary-btn" @click="emit('navigate', 'operations')">前往后台操作查询原任务</button>
           <p v-if="state.job?.index_isolated" class="context-note">固定索引：{{ state.job.index_version }} · 内容摘要：{{ state.job.index_content_digest }}</p>
           <p v-if="state.goldMessage" role="status" class="context-note">{{ state.goldMessage }}</p>
           <div v-if="state.job" class="button-row"><StatusBadge :value="state.job.status" /><span>任务编号：{{ state.job.job_id }}</span><button class="icon-btn" title="查询评估任务" @click="queryJob"><RefreshCw :size="16" /></button></div>

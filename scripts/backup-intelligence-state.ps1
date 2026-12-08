@@ -27,10 +27,30 @@ if (-not $Execute) { throw '备份会短暂停止服务；确认后须显式提�
 if (Test-Path -LiteralPath $directory) { throw '备份目标已存在，拒绝覆盖。' }
 $running = @(& docker ps --filter "label=com.docker.compose.project=$project" --format '{{.ID}}')
 if ($LASTEXITCODE -ne 0 -or $running.Count -lt 10) { throw '运行容器不完整，拒绝备份。' }
+# 本入口只支持三库均位于本机的旧拓扑，不能把遗留卷冒充云端当前事实。
+$remoteTunnel = @(& docker ps --filter "label=com.docker.compose.project=$project" --filter 'label=com.docker.compose.service=database-tunnel' --format '{{.ID}}')
+if ($LASTEXITCODE -ne 0) { throw '无法确认数据库拓扑，未停止任何服务。' }
+if ($remoteTunnel.Count) { throw '当前使用远端数据库通道；此脚本不能备份云端三库，请按运行与恢复手册协调备份。' }
+foreach ($database in @(
+    @{ Service = 'postgres'; Volume = 'invoice-intelligence_postgres_business_data' },
+    @{ Service = 'postgres-checkpoint'; Volume = 'invoice-intelligence_postgres_checkpoint_data' },
+    @{ Service = 'postgres-auth'; Volume = 'invoice-intelligence_postgres_auth_data' }
+)) {
+    $databaseIds = @(& docker ps --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$($database.Service)" --format '{{.ID}}')
+    if ($LASTEXITCODE -ne 0 -or $databaseIds.Count -ne 1) {
+        throw "本机数据库归属未确认：$($database.Service)，未停止任何服务。"
+    }
+    $mounts = & docker inspect $databaseIds[0] --format '{{json .Mounts}}' | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or @($mounts | Where-Object {
+        $_.Type -eq 'volume' -and $_.Name -eq $database.Volume -and $_.Destination -eq '/var/lib/postgresql/data'
+    }).Count -ne 1) { throw "数据库实际挂载与备份范围不同：$($database.Service)，未停止任何服务。" }
+}
 foreach ($volume in $requiredVolumes) {
     $null = & docker volume inspect $volume 2>$null
     if ($LASTEXITCODE -ne 0) { throw "缺少卷：$volume" }
 }
+& docker image inspect busybox:latest --format '{{.Id}}' 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) { throw '缺少本地归档工具镜像busybox:latest，未自动下载或停止服务。' }
 $images = @(& docker inspect @running --format '{{.Name}} {{.Image}}')
 if ($LASTEXITCODE -ne 0) { throw '无法读取运行镜像清单。' }
 $configFiles = @('.env', '.env.compose', 'docker-compose.yml', 'compose.local-oidc.yml')
@@ -53,7 +73,7 @@ try {
     foreach ($volume in $requiredVolumes) {
         $file = "$volume.tgz"
         Invoke-Docker -Arguments @(
-            'run', '--rm',
+            'run', '--rm', '--pull', 'never',
             '--mount', "type=volume,source=$volume,target=/source,readonly",
             '--mount', "type=bind,source=$directory,target=/backup",
             'busybox:latest', 'tar', '-czf', "/backup/$file", '-C', '/source', '.'
@@ -68,13 +88,17 @@ try {
             'invoice-intelligence-etcd-1',
             'invoice-intelligence-object-storage-1'
         )
-        foreach ($name in $infrastructure) {
-            & docker start $name | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Warning "未能重启 $name" }
+        $originalInfrastructure = @($running | Where-Object {
+            $name = (& docker inspect $_ --format '{{.Name}}').TrimStart('/')
+            $name -in $infrastructure
+        })
+        foreach ($containerId in $originalInfrastructure) {
+            & docker start $containerId | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "未能重启原基础容器 $containerId" }
         }
         $deadline = (Get-Date).AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
-            $health = @($infrastructure | ForEach-Object {
+            $health = @($originalInfrastructure | ForEach-Object {
                 & docker inspect $_ --format '{{.State.Health.Status}}'
             })
             if (@($health | Where-Object { $_ -ne 'healthy' }).Count -eq 0) { break }
@@ -110,7 +134,7 @@ $manifest = [ordered]@{
     image_ids = $images
     config_sha256 = $configHashes
     volume_archive_sha256 = $hashes
-    excluded = @('host OCR model/process', 'host secret files', 'bind-mounted logs', 'local model weights')
+    excluded = @('OCR cached models and images', 'host secret files', 'bind-mounted logs', 'local model weights', 'remote databases')
     restore_note = 'Only restore to empty volumes with matching image/config versions after verifying all hashes; never overwrite running volumes.'
 }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $directory 'manifest.json') -Encoding utf8

@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import select
 import socket
 import socketserver
@@ -14,6 +15,25 @@ FAULT_LOCK = threading.Lock()
 API_HOST = os.environ.get("BRANCH_API_HOST", "api")
 STORAGE_PREFIX = os.environ.get("BRANCH_STORAGE_PREFIX", "")
 STORAGE_FAULT = False
+
+
+def database_targets(environment):
+    """只支持既有本机两种归属或固定SSH端口，不接受任意代理目标。"""
+    mode = environment.get("BRANCH_DB_TRANSPORT", "local")
+    prefix = environment.get("BRANCH_STORAGE_PREFIX", "")
+    host = environment.get("BRANCH_DB_HOST", "postgres")
+    if mode == "hybrid":
+        if host != "database-tunnel" or not re.fullmatch(r"branch-[a-f0-9]{12}", prefix):
+            raise ValueError("Owned hybrid gateway binding required")
+        return [(15432, host, 5432), (15433, host, 5433),
+                (19530, "invoice-intelligence-milvus-1", 19530)]
+    if mode != "local" or host not in {"postgres", "invoice-intelligence-postgres-1"}:
+        raise ValueError("Fixed database transport required")
+    targets = [(15432, host, 5432)]
+    if prefix:
+        targets.extend([(15433, "invoice-intelligence-postgres-checkpoint-1", 5432),
+                        (19530, "invoice-intelligence-milvus-1", 19530)])
+    return targets
 
 
 def response_length(method, upstream_length, content):
@@ -159,14 +179,7 @@ if __name__ == "__main__":
         allow_reuse_address = True
         daemon_threads = True
 
-    tcp_targets = [(15432, os.environ.get("BRANCH_DB_HOST", "postgres"), 5432)]
-    if STORAGE_PREFIX:
-        tcp_targets.extend(
-            [
-                (15433, "invoice-intelligence-postgres-checkpoint-1", 5432),
-                (19530, "invoice-intelligence-milvus-1", 19530),
-            ]
-        )
+    tcp_targets = database_targets(os.environ)
     for listen, host, target in tcp_targets:
         database = DatabaseServer(("0.0.0.0", listen), tcp_handler(host, target))
         threading.Thread(target=database.serve_forever, daemon=True).start()

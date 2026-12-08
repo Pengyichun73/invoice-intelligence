@@ -3,4 +3,4 @@
 from branch_acceptance.shared_controller import main
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

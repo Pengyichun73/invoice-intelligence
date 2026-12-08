@@ -133,6 +133,19 @@ class ReviewedExampleRepository(Protocol):
 
         ...
 
+    async def get_many_for_governance(
+        self,
+        tenant_id: str,
+        example_ids: Sequence[str],
+    ) -> tuple[ReviewedExample, ...]:
+        """按输入去重顺序读当前租户案例，不按有效性或准入状态过滤。
+
+        缺失及外租户ID省略；空输入不查库。实现按最多100个唯一ID分块，
+        不扩展为全租户查询，不缓存；调用方负责其业务所需的缺失处理。
+        """
+
+        ...
+
     async def get_support_diversity(
         self,
         tenant_id: str,

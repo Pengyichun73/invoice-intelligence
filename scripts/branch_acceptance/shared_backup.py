@@ -13,10 +13,15 @@ from .environment import WORKERS, realm_config, write_json
 from .shared_controller import auth_admin, create_database, validate_database
 
 
-def backup_restore(s):
+def backup_restore(s, *, database_adapter=None):
     manifest = s.manifest
     shared = manifest["shared_database"]
+    if database_adapter is not None:
+        database_adapter.validate_shared(shared, artifact_folder=s.folder)
+        database_adapter.require_execution()
     config = json.loads((s.folder / "compose.json").read_text(encoding="utf-8"))
+    if database_adapter is not None:
+        database_adapter.validate_restore_environment(manifest, config)
     env = config["services"]["api"]["environment"]
     output = s.folder / "backup"
     output.mkdir(exist_ok=False)
@@ -49,39 +54,34 @@ def backup_restore(s):
         before = snapshot(source_engine)
         source_engine.dispose()
         archive = output / (name + ".dump")
-        with archive.open("wb") as stream:
-            result = subprocess.run(
-                ["docker", "exec", container, "pg_dump", "-U", admin, "-Fc", name],
-                stdout=stream,
-                stderr=subprocess.PIPE,
-                timeout=120,
-            )
-        if result.returncode:
-            raise RuntimeError("SyntheticDatabaseDumpFailed")
-        create_database(container, restored, shared["user"])
-        with archive.open("rb") as stream:
-            result = subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    "-i",
-                    container,
-                    "pg_restore",
-                    "-U",
-                    admin,
-                    "--no-owner",
-                    "--no-comments",
-                    "--role",
-                    shared["user"],
-                    "-d",
-                    restored,
-                ],
-                stdin=stream,
-                capture_output=True,
-                timeout=120,
-            )
-        if result.returncode:
-            raise RuntimeError("SyntheticDatabaseRestoreFailed")
+        if database_adapter is not None:
+            kind = "business" if name == shared["database"] else "checkpoint"
+            database_adapter.dump(kind, name, archive)
+            create_database(container, restored, shared["user"], adapter=database_adapter)
+            database_adapter.restore(kind, restored, archive)
+        else:
+            with archive.open("xb") as stream:
+                result = subprocess.run(
+                    ["docker", "exec", container, "pg_dump", "-U", admin, "-Fc", name],
+                    stdout=stream,
+                    stderr=subprocess.PIPE,
+                    timeout=120,
+                )
+            if result.returncode:
+                raise RuntimeError("SyntheticDatabaseDumpFailed")
+            create_database(container, restored, shared["user"])
+            with archive.open("rb") as stream:
+                result = subprocess.run(
+                    [
+                        "docker", "exec", "-i", container, "pg_restore", "-U", admin,
+                        "--no-owner", "--no-comments", "--role", shared["user"], "-d", restored,
+                    ],
+                    stdin=stream,
+                    capture_output=True,
+                    timeout=120,
+                )
+            if result.returncode:
+                raise RuntimeError("SyntheticDatabaseRestoreFailed")
         restored_engine = create_engine(
             URL.create(driver, shared["user"], password, "127.0.0.1", endpoint, restored)
         )

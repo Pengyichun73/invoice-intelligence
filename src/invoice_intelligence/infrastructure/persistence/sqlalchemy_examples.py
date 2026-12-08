@@ -368,6 +368,15 @@ class SQLAlchemyExampleRepository:
             example_id,
         )
 
+    async def get_many_for_governance(
+        self,
+        tenant_id: str,
+        example_ids: Sequence[str],
+    ) -> tuple[ReviewedExample, ...]:
+        return await asyncio.to_thread(
+            self._get_many_for_governance_sync, tenant_id, tuple(example_ids)
+        )
+
     async def get_support_diversity(
         self,
         tenant_id: str,
@@ -1309,6 +1318,36 @@ class SQLAlchemyExampleRepository:
                 return self._example_from_record(*record) if record is not None else None
         except (ValueError, SQLAlchemyError) as exc:
             raise WorkflowPersistenceError("Unable to retrieve governed example") from exc
+
+    def _get_many_for_governance_sync(
+        self,
+        tenant_id: str,
+        example_ids: tuple[str, ...],
+    ) -> tuple[ReviewedExample, ...]:
+        self._require_text("tenant_id", tenant_id)
+        for example_id in example_ids:
+            self._require_text("example_id", example_id)
+        unique_ids = tuple(dict.fromkeys(example_ids))
+        if not unique_ids:
+            return ()
+        try:
+            with self._sessions() as session:
+                mapped = {}
+                for offset in range(0, len(unique_ids), 100):
+                    records = session.execute(
+                        self._example_select().where(
+                            ReviewedExampleRow.tenant_id == tenant_id,
+                            ReviewedExampleRow.example_id.in_(unique_ids[offset:offset + 100]),
+                        )
+                    ).all()
+                    for record in records:
+                        example = self._example_from_record(*record)
+                        mapped[example.example_id] = example
+                return tuple(
+                    mapped[identifier] for identifier in unique_ids if identifier in mapped
+                )
+        except (ValueError, SQLAlchemyError) as exc:
+            raise WorkflowPersistenceError("Unable to retrieve governed examples") from exc
 
     def _get_support_diversity_sync(
         self,

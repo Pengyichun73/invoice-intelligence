@@ -552,7 +552,7 @@ onBeforeUnmount(() => {
           <div class="ticket-data">
             <div class="ticket-tabs" role="tablist" aria-label="发票详情视图"><button id="batch-fields-tab" role="tab" :aria-selected="detailTab === 'fields'" aria-controls="batch-fields-panel" @click="detailTab = 'fields'">字段</button><button id="batch-evidence-tab" role="tab" :aria-selected="detailTab === 'evidence'" aria-controls="batch-evidence-panel" @click="detailTab = 'evidence'">证据</button></div>
             <section v-show="detailTab === 'fields'" id="batch-fields-panel" role="tabpanel" aria-labelledby="batch-fields-tab">
-              <InvoiceFieldResults v-if="currentInvoice" :invoice="currentInvoice" :evidence="selectedEvidence" />
+              <InvoiceFieldResults v-if="currentInvoice" :invoice="currentInvoice" :evidence="selectedEvidence" :ocr-comparisons="selectedResult?.ocr_comparisons || []" :ocr-observations="selectedResult?.ocr_observations || []" :review-evidence="selectedTask?.request?.evidence_sources || []" />
               <p v-else role="status">等待当前票据的字段结果。</p>
             </section>
             <section v-show="detailTab === 'evidence'" id="batch-evidence-panel" role="tabpanel" aria-labelledby="batch-evidence-tab"><InvoiceEvidencePanel :bindings="selectedBindings" :evidence="selectedEvidence" @locate="locateChild" /></section>

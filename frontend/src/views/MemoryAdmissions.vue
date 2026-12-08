@@ -7,7 +7,7 @@ import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import ResourceState from '../components/ResourceState.vue'
 import StatusBadge from '../components/StatusBadge.vue'
-import { ApiError, displayLabel, errorFeedback, formatDate, formatFieldValue, formatScore, fullText, localizedText } from '../api/client'
+import { ApiError, INVOICE_FIELDS, displayLabel, errorFeedback, formatDate, formatFieldValue, formatScore, fullText, localizedText } from '../api/client'
 import { governanceApi } from '../api/governance'
 import { usePagedResource } from '../composables/usePagedResource'
 import { useNotifications } from '../composables/useNotifications'
@@ -16,11 +16,14 @@ import { sourceReason, sourceAction, sourceObservationKind, sourceStageLabel } f
 import { valueRevisionDraft, valueRevisionBody } from './valueRevision.js'
 import { admissionAliasMessage } from './admissionAlias.js'
 import { useTaskPage } from '../composables/useTaskPage.js'
+import { decisionRecovery, pendingDecisions, canAcknowledgeRecovery, confirmedDecisionReceipt } from './decisionRecovery.js'
 
 const emit = defineEmits(['navigate'])
 const props = defineProps({ sourceExampleId: { type: String, default: '' }, sourceRunId: { type: String, default: '' }, sourceEvidenceId: { type: String, default: '' } })
 const sourceDetailRef = ref(null)
 const navigationReady = ref(false)
+let activeInstance = true
+onUnmounted(() => { activeInstance = false })
 let sourceNavigationRequest = 0
 const notices = useNotifications()
 
@@ -133,18 +136,26 @@ const sourceReasons = {
 }
 const sourcePreview = reactive({ url: '', error: '', busy: false })
 let previewRequest = 0
+let previewKey = ''
 function clearPreview() {
   previewRequest += 1
+  previewKey = ''
   if (sourcePreview.url) URL.revokeObjectURL(sourcePreview.url)
   Object.assign(sourcePreview, { url: '', error: '', busy: false })
 }
 onUnmounted(clearPreview)
 async function openSourcePreview() {
+  const runId = sourceSummary.value?.run_id
+  if (!runId) return
+  const page = sourceSummary.value.evidence?.page_number || 1
+  const key = JSON.stringify([selectedDetailId.value, runId, page])
+  if (previewKey === key && (sourcePreview.url || sourcePreview.busy)) return
   clearPreview()
+  previewKey = key
   const request = previewRequest
   sourcePreview.busy = true
   try {
-    const blob = await governanceApi.aliasPage(sourceSummary.value.run_id, sourceSummary.value.evidence?.page_number || 1)
+    const blob = await governanceApi.aliasPage(runId, page)
     if (request === previewRequest) sourcePreview.url = URL.createObjectURL(blob)
   } catch (error) {
     if (request === previewRequest) sourcePreview.error = errorFeedback(error).message
@@ -190,7 +201,38 @@ async function saveValueRevision() {
 }
 const selectedIds = ref(new Set())
 let detailRequestId = 0
-const action = reactive({ open: false, type: '', item: null, batch: false, busy: false })
+const action = reactive({ open: false, type: '', item: null, items: [], batch: false, busy: false })
+const batchResults = ref([])
+const uncertainItems = computed(() => pendingDecisions('admission').map(item => ({ ...item, admission_id: item.id })))
+const recoveryReads = reactive({})
+const checkingUncertain = ref(false)
+const uncertainIds = computed(() => new Set(uncertainItems.value.map(item => item.admission_id)))
+function admissionGroupKey(item) {
+  return JSON.stringify([item.document_type, item.schema_version, item.catalog_version,
+    item.field_path, item.label_type, item.status, item.source_evidence_status ?? null])
+}
+function markUncertain(items) {
+  // 写入前已登记最小引用；未知时丢弃可能过时的读回快照。
+  items.forEach(item => { delete recoveryReads[item.admission_id] })
+}
+function batchOutcomeUncertain(item) {
+  return !item.succeeded && !['BadRequestError', 'UnprocessableEntityError',
+    'ResourceNotFoundError', 'ResourceConflictError', 'ForbiddenError', 'UnauthorizedError',
+    'RateLimitExceededError', 'IdempotencyConflictError'].includes(item.error_type)
+}
+const candidateGroups = computed(() => {
+  const groups = new Map()
+  for (const item of pager.state.items) {
+    const key = admissionGroupKey(item)
+    if (!groups.has(key)) groups.set(key, { key, sample: item, items: [] })
+    groups.get(key).items.push(item)
+  }
+  return [...groups.values()]
+})
+const mixedSelection = computed(() => new Set(selectedItems.value.map(admissionGroupKey)).size > 1)
+const actionSnapshotCurrent = computed(() => !action.batch || action.items.every(snapshot =>
+  pager.state.items.some(item => item.admission_id === snapshot.admission_id
+    && item.revision === snapshot.revision && admissionGroupKey(item) === admissionGroupKey(snapshot))))
 const pager = usePagedResource(async (cursor, { signal }) => {
   const requestedRunId = runIdFilter.value
   const page = await governanceApi.admissions({
@@ -217,11 +259,11 @@ const task = useTaskPage('admissions', () => ({
 }), async refs => {
   if (refs.runId) { runIdDraft.value = refs.runId; runIdFilter.value = refs.runId }
   await refresh(refs.admissionId || null)
-  if (refs.admissionId) await loadDetail(refs.admissionId)
 }, () => navigationReady.value)
 const selectableItems = computed(() => pager.state.error || pager.state.loading
   ? []
-  : pager.state.items.filter((item) => ['pending', 'quarantined'].includes(item.status)))
+  : pager.state.items.filter((item) => ['pending', 'quarantined'].includes(item.status)
+    && !uncertainIds.value.has(item.admission_id)))
 const allPageSelected = computed(() => selectableItems.value.length > 0 && selectableItems.value.every((item) => selectedIds.value.has(item.admission_id)))
 const latestDeterministicAssessment = computed(() => selectDeterministicAssessment(detail.value))
 const failedSignals = computed(() => latestDeterministicAssessment.value?.signals?.filter(
@@ -241,9 +283,11 @@ async function refresh(detailId = undefined) {
   detail.value = null
   detailError.value = ''
   detailLoading.value = false
-  selectedDetailId.value = detailId || ''
-  await pager.load({ reset: true }).catch(() => {})
-  if (detailId) await loadDetail(detailId)
+  if (!detailId) { selectedDetailId.value = ''; clearPreview() }
+  await Promise.all([
+    pager.load({ reset: true }).catch(() => {}),
+    detailId ? loadDetail(detailId) : Promise.resolve(),
+  ])
 }
 function applyRunFilter() {
   operationMessage.value = ''
@@ -291,13 +335,14 @@ function failureLabel(item) {
 }
 async function loadDetail(admissionId = selectedDetailId.value) {
   if (!admissionId) return
+  // 详情重读可能带来新修订；预览只在同一份已读取详情内复用。
+  clearPreview()
   if (admissionId !== selectedDetailId.value) {
     valueSaveRequestId += 1
     Object.assign(valueRevision, { open: false, value: '', isNull: false, reason: '', evidenceId: '', ocrReference: '', busy: false, error: '' })
     sourceRevalidation.error = ''
     sourceSaveRequestId += 1
     Object.assign(sourceRevision, { open: false, evidenceId: '', labelReference: '', ocrReference: '', reason: '', busy: false, error: '' })
-    clearPreview()
   }
   const requestId = ++detailRequestId
   selectedDetailId.value = admissionId
@@ -319,25 +364,33 @@ async function loadDetail(admissionId = selectedDetailId.value) {
 }
 function select(item) { return task.changeObject(async () => { await loadDetail(item.admission_id); task.go('evidence') }) }
 function toggleSelection(item, checked) {
+  if (action.open || action.busy || uncertainIds.value.has(item.admission_id)) return
   const next = new Set(selectedIds.value)
   if (checked) next.add(item.admission_id)
   else next.delete(item.admission_id)
   selectedIds.value = next
 }
 function togglePage(checked) {
+  if (action.open || action.busy) return
   selectedIds.value = checked
     ? new Set(selectableItems.value.map((item) => item.admission_id))
     : new Set()
 }
+function selectGroup(group) {
+  if (action.open || action.busy || pager.state.loading || pager.state.error) return
+  const eligible = new Set(selectableItems.value.map(item => item.admission_id))
+  selectedIds.value = new Set(group.items.filter(item => eligible.has(item.admission_id)).map(item => item.admission_id))
+}
 function actionAllowed(type) {
-  if (pager.state.error || pager.state.loading) return false
+  if (action.open || action.busy || checkingUncertain.value || pager.state.error || pager.state.loading || mixedSelection.value) return false
   const allowed = {
     approve: ['pending', 'quarantined'],
     reassess: ['quarantined'],
     quarantine: ['pending'],
     reject: ['pending', 'quarantined'],
   }
-  return selectedItems.value.length > 0 && selectedItems.value.every((item) => allowed[type].includes(item.status))
+  return selectedItems.value.length > 0 && selectedItems.value.every((item) =>
+    allowed[type].includes(item.status) && !uncertainIds.value.has(item.admission_id))
 }
 function actionLabel(type) { return ({ approve: '批准', reassess: '重新评估', quarantine: '隔离', reject: '拒绝' })[type] || type }
 function signalLabel(signal) {
@@ -386,27 +439,80 @@ function signalLabel(signal) {
     'text.repetition_anomaly': '重复字符异常',
   })[signal.code] || localizedText(signal.message || signal.code)
 }
-function openAction(type, item = null, batch = false) { Object.assign(action, { open: true, type, item, batch }) }
+function openAction(type, item = null, batch = false) {
+  if (action.busy || checkingUncertain.value || (batch && !actionAllowed(type))
+    || (!batch && (!item || uncertainIds.value.has(item.admission_id)))) return
+  const items = (batch ? selectedItems.value : [item]).map(candidate => ({ ...candidate }))
+  Object.assign(action, { open: true, type, item: items[0], items, batch })
+}
+async function readUncertainResults() {
+  if (checkingUncertain.value || action.busy) return
+  checkingUncertain.value = true
+  try {
+    const results = await Promise.allSettled(uncertainItems.value.map(async item => {
+      const latest = await governanceApi.admission(item.admission_id)
+      if (!activeInstance) return latest
+      recoveryReads[item.admission_id] = { revision: latest.revision, status: latest.status }
+      return latest
+    }))
+    if (!activeInstance) return
+    operationMessage.value = results.some(item => item.status !== 'fulfilled')
+      ? '部分记录仍未确认：读取失败不能证明提交失败，请勿重发。'
+      : '已读取当前状态；修订号变化不证明原提交成功，请逐项核对后明确解除保护。未变化项仍禁止重发。'
+    await refresh()
+  } finally { checkingUncertain.value = false }
+}
+function acknowledgeAdmission(item) {
+  try {
+    decisionRecovery.acknowledge(item, recoveryReads[item.id])
+    delete recoveryReads[item.id]
+    operationMessage.value = '已核对当前状态并解除该记录保护，不代表原提交成功。后续决定须基于最新修订重新确认。'
+  } catch (error) { operationError.value = error.message }
+}
 async function decide(reason) {
+  if (action.busy || !action.open) return
+  if (action.batch && (pager.state.loading || pager.state.error || !actionSnapshotCurrent.value)) {
+    action.open = false
+    operationError.value = '候选列表或修订号已变化，未提交任何决定；请重新读取并选择同类候选。'
+    return
+  }
   action.busy = true
+  const submittedItems = [...action.items]
+  let failedIds = []
+  batchResults.value = []
   operationMessage.value = ''
   operationError.value = ''
   let persisted = false
   try {
     if (action.batch) {
-      const result = await governanceApi.decideAdmissions(
+      const response = await decisionRecovery.run(submittedItems.map(item => ({ kind: 'admission', id: item.admission_id, revision: item.revision, action: action.type })), () => governanceApi.decideAdmissions(
         action.type,
         reason,
-        selectedItems.value.map((item) => ({ admission_id: item.admission_id, expected_revision: item.revision })),
-      )
+        submittedItems.map((item) => ({ admission_id: item.admission_id, expected_revision: item.revision })),
+      ), { batch: true })
+      if (!activeInstance) return
+      const items = submittedItems.map(item => {
+        const matches = response?.items?.filter(row => row.admission_id === item.admission_id) || []
+        return matches.length === 1 && typeof matches[0].succeeded === 'boolean'
+          && (matches[0].succeeded === false || confirmedDecisionReceipt({ kind: 'admission', id: item.admission_id, revision: item.revision }, matches[0].result)) ? matches[0] : { admission_id: item.admission_id,
+          succeeded: false, error_type: 'OutcomeUnknownError' }
+      })
+      const succeeded = items.filter(item => item.succeeded === true).length
+      const result = { items, succeeded_count: succeeded, failed_count: items.length - succeeded }
       persisted = result.succeeded_count > 0
       operationMessage.value = persisted ? `已保存 ${result.succeeded_count} 条治理决定；失败 ${result.failed_count} 条` : ''
       const submitted = result.items.filter((item) => item.result?.alias_candidate_submission?.status === 'submitted').length
       if (submitted) operationMessage.value += `；${submitted} 条字段已提交别名候选或追加来源支持`
       const failures = result.items.filter((item) => !item.succeeded)
+      const unknownIds = new Set(failures.filter(batchOutcomeUncertain).map(item => item.admission_id))
+      markUncertain(submittedItems.filter(item => unknownIds.has(item.admission_id)))
+      failedIds = failures.filter(item => !unknownIds.has(item.admission_id)).map(item => item.admission_id)
+      batchResults.value = result.items.map(item => ({ admission_id: item.admission_id,
+        label: item.succeeded ? '服务端确认已处理' : unknownIds.has(item.admission_id)
+          ? '结果待确认，请先读取原记录' : failureLabel(item) }))
       operationError.value = failures.map((item) => `${item.admission_id.slice(0, 8)}：${failureLabel(item)}`).join('；')
       if (failures.length) {
-        notices.warning(persisted ? '批量治理部分完成' : '批量治理全部失败', `成功 ${result.succeeded_count} 条，失败 ${result.failed_count} 条。失败项仍保持原状态。`)
+        notices.warning(persisted ? '批量治理部分完成' : '批量治理未确认完成', `成功 ${result.succeeded_count} 条，未成功 ${result.failed_count} 条。请逐项核对失败或待确认记录，不会自动重试。`)
       } else {
         notices.success('批量治理已完成', `已处理 ${result.succeeded_count} 条记忆准入记录。`, action.type === 'approve' ? {
           actionLabel: '查看案例库',
@@ -414,7 +520,9 @@ async function decide(reason) {
         } : {})
       }
     } else {
-      const result = await governanceApi.decideAdmission(action.item.admission_id, action.type, reason, action.item.revision)
+      const result = await decisionRecovery.run([{ kind: 'admission', id: action.item.admission_id, revision: action.item.revision, action: action.type }],
+        () => governanceApi.decideAdmission(action.item.admission_id, action.type, reason, action.item.revision))
+      if (!activeInstance) return
       persisted = true
       operationMessage.value = result.trace_id
         ? `${action.type === 'reassess' ? '重新评估已入队' : '治理决定已保存'}，技术关联标识：${result.trace_id}`
@@ -429,6 +537,10 @@ async function decide(reason) {
     action.open = false
     if (persisted) task.saved()
     await refresh(action.batch ? null : action.item.admission_id)
+    if (failedIds.length && !pager.state.error) {
+      const eligible = new Set(selectableItems.value.map(item => item.admission_id))
+      selectedIds.value = new Set(failedIds.filter(id => eligible.has(id)))
+    }
     if (persisted && (pager.state.error || detailError.value)) {
       notices.warning('操作已保存，但最新状态未读取', '请只刷新列表确认结果，不要重复提交治理决定。', {
         actionLabel: '重新读取',
@@ -439,8 +551,15 @@ async function decide(reason) {
       notices.warning('等待 Worker 评估', 'pending 是临时状态；若质量检查仍失败，记录会再次被隔离。')
     }
   } catch (error) {
+    if (!activeInstance) return
     action.open = false
     operationError.value = failureLabel(error)
+    if ([0, 500, 502, 503, 504].includes(error.status)) {
+      markUncertain(submittedItems)
+      batchResults.value = submittedItems.map(item => ({ admission_id: item.admission_id,
+        label: '结果待确认，禁止重复提交' }))
+      operationError.value = '服务端结果待确认，部分决定可能已保存。请先读取原记录状态，不要重发整批。'
+    }
     if (error instanceof ApiError && error.status === 409) {
       await refresh(action.batch ? null : action.item?.admission_id)
       if (pager.state.error || detailError.value) {
@@ -453,7 +572,7 @@ async function decide(reason) {
       }
     } else {
       await refresh(action.batch ? null : action.item?.admission_id)
-      if (error instanceof ApiError && (error.status === 503 || error.status === 0)) {
+      if ([0, 500, 502, 503, 504].includes(error.status)) {
         notices.warning('操作结果未确认', error.code === 'request_timeout'
           ? '等待响应超时，服务端可能仍在处理；请核对最新状态，不要重复提交。'
           : '服务端暂不可用，请核对最新状态，不要重复提交。', { duration: 0 })
@@ -513,12 +632,17 @@ onUnmounted(() => { sourceNavigationRequest += 1 })
     </PageHeader>
     <div v-if="operationMessage" class="alert neutral"><span>{{ operationMessage }}</span></div>
     <div v-if="operationError" class="alert error"><span>{{ operationError }}</span></div>
+    <div v-if="uncertainItems.length" class="alert neutral" role="status"><span>{{ uncertainItems.length }} 条决定结果待确认，当前页面已阻止这些记录再次提交。</span><button type="button" class="secondary-btn" :disabled="checkingUncertain || action.busy" @click="readUncertainResults">{{ checkingUncertain ? '正在读取原记录…' : '读取待确认记录状态' }}</button></div>
+    <div v-if="uncertainItems.length" class="record-list" aria-label="待确认治理决定">
+      <article v-for="item in uncertainItems" :key="item.id"><code>{{ item.id }}</code><p>提交前修订 {{ item.revision }}<template v-if="recoveryReads[item.id]">；当前修订 {{ recoveryReads[item.id].revision }} · {{ displayLabel(recoveryReads[item.id].status) }}</template></p><p>当前状态可能来自其他审核人或后台处理，不能据此认定本次提交成功。</p><button v-if="canAcknowledgeRecovery(item, recoveryReads[item.id])" type="button" class="secondary-btn" :disabled="checkingUncertain || action.busy" @click="acknowledgeAdmission(item)">已核对当前状态，解除该项保护</button></article>
+    </div>
+    <details v-if="batchResults.length" class="technical-details"><summary>查看本次逐项结果（{{ batchResults.length }} 条）</summary><ul><li v-for="item in batchResults" :key="item.admission_id"><code>{{ item.admission_id }}</code> · {{ item.label }}</li></ul><p>失败项只在成功重读后保留本页可操作选择，不自动重试；结果待确认项须先核对持久化状态。</p></details>
     <section class="toolbar"><label>准入状态<select v-model="status" @change="refresh()"><option value="all">全部状态</option><option v-for="item in ['pending','approved','quarantined','rejected','suspended','invalidated']" :key="item" :value="item">{{ displayLabel(item) }}</option></select></label><label>来源证据状态<select v-model="sourceStatusFilter" @change="refresh()"><option value="all">全部来源状态</option><option v-for="item in sourceStatusOptions" :key="item.value" :value="item.value">{{ item.label }}</option></select></label><form class="admission-run-filter" @submit.prevent="applyRunFilter"><label>Run ID<input v-model="runIdDraft" maxlength="64" placeholder="完整 Run ID" /></label><label>字段路径<input v-model="fieldPathDraft" maxlength="512" placeholder="如 buyer_name" /></label><button class="secondary-btn" type="submit"><Search :size="15" />查询</button><button v-if="runIdFilter || fieldPathFilter || sourceStatusFilter !== 'all'" class="icon-btn" type="button" title="清除筛选" aria-label="清除筛选" @click="clearRunFilter"><X :size="17" /></button></form></section>
     <div v-if="runIdFilter || fieldPathFilter" class="alert neutral"><span>当前精确筛选：<code v-if="runIdFilter">{{ runIdFilter }}</code><code v-if="fieldPathFilter"> {{ fieldPathFilter }}</code><template v-if="runIdFilter">；合并案例显示首次来源 Run ID</template></span></div>
     <div class="governance-split">
       <section class="surface list-surface">
         <div class="batch-bar">
-          <label class="selection-toggle"><input type="checkbox" :checked="allPageSelected" :disabled="!selectableItems.length" @change="togglePage($event.target.checked)"><span>本页全选</span></label>
+          <label class="selection-toggle"><input type="checkbox" :checked="allPageSelected" :disabled="action.open || action.busy || !selectableItems.length" @change="togglePage($event.target.checked)"><span>本页全选</span></label>
           <span>已选 {{ selectedItems.length }} 条</span>
           <div>
             <button class="secondary-btn" :disabled="!actionAllowed('reassess')" @click="openAction('reassess', null, true)"><RotateCcw :size="15" />批量重新评估</button>
@@ -527,10 +651,14 @@ onUnmounted(() => { sourceNavigationRequest += 1 })
             <button class="primary-btn" :disabled="!actionAllowed('approve')" @click="openAction('approve', null, true)"><ShieldCheck :size="15" />批量批准</button>
           </div>
         </div>
+        <p class="context-note">仅对当前页按字段、审核类型、准入状态、来源状态及版本分组。默认不选中；同组可共用原因，仍逐项核验来源、冲突和修订号。</p>
+        <p v-if="mixedSelection" class="alert neutral" role="status">当前跨组选择不能共用批量原因。请使用“选择本组”或减少选择；可逐条作出不同决定。</p>
         <ResourceState :loading="pager.state.loading" :error="listError" :empty="!pager.state.items.length" :empty-text="sourceStatusFilter !== 'all' && pager.state.nextCursor ? '本次未匹配，请继续下一页' : '当前筛选条件下没有准入记录'" @retry="refresh()">
           <div class="record-list selectable">
-            <div v-for="(item, index) in pager.state.items" :key="item.admission_id" class="record-row" :class="{ selected: selectedIds.has(item.admission_id) }">
-              <label class="record-selector" @click.stop><input type="checkbox" :checked="selectedIds.has(item.admission_id)" :disabled="!['pending','quarantined'].includes(item.status)" @change="toggleSelection(item, $event.target.checked)"><span>{{ String(index + 1).padStart(2, '0') }}</span></label>
+            <section v-for="group in candidateGroups" :key="group.key" class="admission-group" :aria-label="`${INVOICE_FIELDS[group.sample.field_path] || group.sample.field_path}同类候选`">
+              <header class="admission-group-header"><div><strong>{{ INVOICE_FIELDS[group.sample.field_path] || group.sample.field_path }}</strong><span>{{ displayLabel(group.sample.label_type, 'label_type') }} · {{ displayLabel(group.sample.status) }} · {{ group.items.length }} 条</span><small>{{ group.sample.schema_version }} / {{ group.sample.catalog_version }} · {{ sourceStatusOptions.find(option => option.value === group.sample.source_evidence_status)?.label || '来源状态未报告' }}</small></div><button type="button" class="secondary-btn" :disabled="action.open || action.busy || !group.items.some(item => selectableItems.includes(item))" @click="selectGroup(group)">选择本组</button></header>
+            <div v-for="(item, index) in group.items" :key="item.admission_id" class="record-row" :class="{ selected: selectedIds.has(item.admission_id) }">
+              <label class="record-selector" @click.stop><input type="checkbox" :checked="selectedIds.has(item.admission_id)" :disabled="action.open || action.busy || uncertainIds.has(item.admission_id) || !['pending','quarantined'].includes(item.status)" @change="toggleSelection(item, $event.target.checked)"><span>{{ String(index + 1).padStart(2, '0') }}</span></label>
               <article role="button" tabindex="0" :aria-label="`查看${item.field_path}准入详情`" @click="select(item)" @keydown.enter.prevent="select(item)" @keydown.space.prevent="select(item)">
                 <header><code>{{ item.field_path }}</code><StatusBadge :value="item.status" /></header>
                 <p v-if="item.source_evidence_status">来源证据：{{ sourceStatusOptions.find(option => option.value === item.source_evidence_status)?.label || item.source_evidence_status }}</p>
@@ -540,6 +668,7 @@ onUnmounted(() => { sourceNavigationRequest += 1 })
                 <footer><span>{{ displayLabel(item.document_type, 'document_type') }} · {{ displayLabel(item.label_type, 'label_type') }}</span><span>修订号 {{ item.revision }} · {{ formatDate(item.updated_at) }}</span></footer>
               </article>
             </div>
+            </section>
           </div>
         </ResourceState>
         <PaginationBar v-if="!pager.state.loading && !pager.state.error" :count="pager.state.items.length" :can-previous="pager.state.history.length > 0" :can-next="Boolean(pager.state.nextCursor)" @previous="pager.previous" @next="pager.next" />
@@ -652,12 +781,20 @@ onUnmounted(() => { sourceNavigationRequest += 1 })
         </ResourceState>
       </section>
     </div>
-    <ActionDialog :open="action.open" :busy="action.busy" :danger="action.type !== 'approve'" :revision="action.batch ? null : action.item?.revision ?? null" :item-count="action.batch ? selectedItems.length : 1" :title="`${action.batch ? '批量' : ''}${actionLabel(action.type)}记忆案例`" :confirm-label="action.type === 'reject' ? '确认拒绝（当前不可恢复）' : '提交治理决定'" @close="action.open = false" @confirm="decide" />
+    <ActionDialog :open="action.open" :busy="action.busy" :blocked="action.batch && (pager.state.loading || Boolean(pager.state.error) || !actionSnapshotCurrent)" :danger="action.type !== 'approve'" :revision="action.batch ? null : action.item?.revision ?? null" :item-count="action.items.length" :title="`${action.batch ? '批量' : ''}${actionLabel(action.type)}记忆案例`" :confirm-label="action.type === 'reject' ? '确认拒绝（当前不可恢复）' : '提交治理决定'" @close="action.open = false" @confirm="decide">
+      <p>审核事实、批准准入和发布分别生效；本操作不会切换活动索引。共用原因不能覆盖每条记录的质量或来源阻断。</p>
+      <p v-if="action.batch && !actionSnapshotCurrent" class="alert warning">列表或修订号已变化，请关闭后重新选择。</p>
+      <details v-if="action.items.length"><summary>核对本次固定清单（{{ action.items.length }} 条）</summary><ul><li v-for="item in action.items" :key="item.admission_id"><code>{{ item.admission_id }}</code> · {{ item.field_path }} · 修订号 {{ item.revision }}</li></ul></details>
+    </ActionDialog>
     <RunFieldsDialog :open="Boolean(runDialogId)" :run-id="runDialogId" @close="runDialogId = ''" />
   </div>
 </template>
 
 <style scoped>
+.admission-group { min-width: 0; border-top: 1px solid var(--line); padding-top: 12px; }
+.admission-group-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.admission-group-header > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.admission-group-header span,.admission-group-header small { color: var(--text-muted, var(--muted)); font-size: 12px; }
 .focused-source { border-left: 3px solid var(--cyan); padding: 12px 16px; margin: 12px 0; background: var(--surface-soft); font-size: 13px; overflow-wrap: anywhere; scroll-margin-top: 124px; }
 .focused-source p { line-height: 1.6; }
 .source-observations{display:grid;gap:8px}.source-observation-card{padding:10px 12px;border:1px solid var(--line,#d8dee6);border-radius:6px;min-width:0}.source-observation-card header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.source-observation-summary{margin:5px 0;color:var(--text-muted,#667085);overflow-wrap:anywhere}.source-observation-card details{margin-top:6px}.source-observation-card p{overflow-wrap:anywhere}

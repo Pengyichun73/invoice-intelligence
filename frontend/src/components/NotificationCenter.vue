@@ -38,3 +38,9 @@ function runAction(item) {
     </TransitionGroup>
   </aside>
 </template>
+
+<style scoped>
+/* 常驻结果提示不拦截下方业务控件，关闭与显式操作仍可点击。 */
+.notification-item { pointer-events: none; }
+.notification-close,.notification-action { pointer-events: auto; }
+</style>
