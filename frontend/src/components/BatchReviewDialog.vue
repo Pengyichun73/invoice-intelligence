@@ -3,21 +3,21 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { AlertCircle, BookOpenCheck, LoaderCircle, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
 import { invoiceApi } from '../api/invoice'
 import { INVOICE_FIELDS, errorFeedback, formatFieldValue, localizedText } from '../api/client'
-import { actionableReviewFields, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, reviewInputMetadata, reviewDocumentNotices } from '../views/extractionReview'
+import { actionableReviewFields, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, selectedReviewAssociation, reviewDocumentNotices } from '../views/extractionReview'
 import BindingOCRContext from './BindingOCRContext.vue'
-import ReviewValueCandidates from './ReviewValueCandidates.vue'
+import ReviewFieldEditor from './ReviewFieldEditor.vue'
+import ReviewFieldCrop from './ReviewFieldCrop.vue'
 import ReviewFieldEvidence from './ReviewFieldEvidence.vue'
-import { applyReviewValueCandidate } from '../views/extractionReview'
 import ReviewConfirmationDialog from './ReviewConfirmationDialog.vue'
 import { createReviewConfirmation, reviewConfirmationIsCurrent } from '../views/reviewConfirmation'
 import { mapBoxToSource, reviewLeaseUsable, reviewTaskChanged } from '../views/invoiceSession'
-import { fieldPresentation, compactText, reviewBindingsForField } from '../views/dataPresentation'
+import { fieldPresentation, compactText, reviewBindingsForField, reviewFieldLocation } from '../views/dataPresentation'
 import StatusBadge from './StatusBadge.vue'
 import OCRAuxiliaryNote from './OCRAuxiliaryNote.vue'
 import { useModalFocus } from '../composables/useModalFocus.js'
 import { decisionRecovery, pendingReview, canAcknowledgeRecovery } from '../views/decisionRecovery.js'
 
-const props = defineProps({ open: Boolean, embedded: Boolean, taskSnapshot: { type: Object, default: null }, runId: { type: String, default: '' }, regions: { type: Array, default: () => [] }, derivedPages: { type: Array, default: () => [] } })
+const props = defineProps({ open: Boolean, embedded: Boolean, taskSnapshot: { type: Object, default: null }, runId: { type: String, default: '' }, regions: { type: Array, default: () => [] }, derivedPages: { type: Array, default: () => [] }, preview: Object, previewPage: Number })
 const emit = defineEmits(['close', 'updated', 'locate', 'annotate'])
 const task = ref(null)
 const run = ref(null)
@@ -47,6 +47,22 @@ const clockTimer = setInterval(() => { clock.value = Date.now() }, 1000)
 const fields = computed(() => actionableReviewFields(task.value?.request))
 const bindings = computed(() => task.value?.request?.field_bindings || [])
 const evidence = computed(() => task.value?.request?.evidence_sources || [])
+const activeField = ref('')
+const activeLocation = ref(null)
+const fieldEditors = new Map()
+function focusField(path, selected = null) {
+  activeField.value = path
+  activeLocation.value = selected || reviewFieldLocation(bindings.value, evidence.value, path)
+  locate(activeLocation.value || { page_number: props.previewPage, bounding_box: null })
+}
+function applyBinding(binding) {
+  const path = bindingSelections[binding.evidence_id]
+  const selected = selectedReviewAssociation(binding, path, bindingAssociations[binding.evidence_id])
+  if (!selected || !canSubmit.value) return
+  const editor = fieldEditors.get(path)
+  editor?.choose(selected)
+  nextTick(() => editor?.$el.querySelector('textarea,input:not([type=checkbox])')?.focus())
+}
 const bindingFilter = ref('')
 const bindingDetails = ref(null)
 const bindingElements = new Map()
@@ -102,6 +118,8 @@ const canReclaim = computed(() => task.value?.status === 'claimed'
   && new Date(task.value.lease_expires_at).getTime() <= clock.value)
 
 function clearInputs() {
+  activeField.value = ''
+  activeLocation.value = null
   bindingFilter.value = ''
   for (const map of [actions, values, reasons, nulls, bindingSelections, bindingReasons, bindingAssociations]) {
     for (const key of Object.keys(map)) delete map[key]
@@ -313,12 +331,19 @@ function locate(item) {
         <p v-for="(notice, index) in documentNotices" :key="index" class="alert error" role="alert">{{ localizedText(notice.reasons?.join('；')) }}</p>
         <div v-if="task" class="table-wrap batch-review-table">
           <table><colgroup><col class="review-field-col"><col class="review-value-col"><col class="review-evidence-col"><col class="review-decision-col"></colgroup><thead><tr><th scope="col">字段</th><th scope="col">当前值</th><th scope="col">原因及证据</th><th scope="col">审核操作</th></tr></thead>
-            <tbody><tr v-for="field in fields" :key="field.field_path">
+            <tbody><tr v-for="field in fields" :key="field.field_path" tabindex="0" @focusin="activeField !== field.field_path && focusField(field.field_path)">
               <td class="review-field-cell"><strong>{{ INVOICE_FIELDS[field.field_path] || field.field_path }}</strong><StatusBadge :value="fieldPresentation(field, { bindings, evidence, fields }).status" /><span class="review-blocker">{{ fieldPresentation(field, { bindings, evidence, fields }).blocker }}</span><code :title="field.field_path">{{ field.field_path }}</code></td>
               <td data-label="当前值"><details v-if="formatFieldValue(field.field_path, field.current_value).length > 80" class="review-long-value"><summary><span>{{ compactText(formatFieldValue(field.field_path, field.current_value), 80) }}</span></summary><p>{{ formatFieldValue(field.field_path, field.current_value) }}</p></details><span v-else class="review-current-value">{{ formatFieldValue(field.field_path, field.current_value) }}</span><OCRAuxiliaryNote :field-path="field.field_path" :primary-value="field.current_value" :evidence="evidence" /></td>
               <td data-label="原因及证据"><ReviewFieldEvidence :field="field" :evidence="evidence" :bindings="bindings" :fields="fields" :reviews="task?.current_evidence_reviews || []" @locate="locate" @open-bindings="openFieldBindings" /></td>
               <td data-label="审核操作"><div class="review-controls"><select v-model="actions[field.field_path]" :aria-label="`${INVOICE_FIELDS[field.field_path] || field.field_path} 审核决定`" :disabled="!canSubmit"><option value="">选择审核决定</option><option value="confirm_correct">确认正确</option><option value="correct">人工修正</option><option value="confirm_incorrect">确认错误</option></select>
-                <template v-if="actions[field.field_path] === 'correct'"><ReviewValueCandidates :field="field" :evidence="evidence" :bindings="bindings" :disabled="!canSubmit" @choose="applyReviewValueCandidate(field.field_path, $event, values, nulls)" /><label class="review-input-label">修正值<input v-model="values[field.field_path]" :type="reviewInputMetadata(field.field_path).type" :disabled="!canSubmit || nulls[field.field_path]" /></label><label class="review-null-label"><input v-model="nulls[field.field_path]" type="checkbox" :disabled="!canSubmit" />设为空</label></template>
+                <template v-if="activeField === field.field_path">
+                  <ReviewFieldCrop :url="preview?.url" :page="previewPage" :location="activeLocation" :dimensions="derivedPages[previewPage - 1]" :actual="preview" />
+                  <details v-if="preview?.url"><summary>查看整页原件 · 第 {{ previewPage }} 页</summary><img class="review-whole-page" :src="preview.url" alt="当前票据整页原件" /></details>
+                </template>
+                <ReviewFieldEditor :key="`${task.review_id}:${task.revision}`" :ref="el => el ? fieldEditors.set(field.field_path, el) : fieldEditors.delete(field.field_path)"
+                  :field="field" :evidence="evidence" :bindings="bindings" :disabled="!canSubmit"
+                  v-model:action="actions[field.field_path]" v-model:value="values[field.field_path]" v-model:empty="nulls[field.field_path]"
+                  @locate="focusField(field.field_path, $event)" />
                 <label class="review-input-label">审核原因<input v-model="reasons[field.field_path]" :disabled="!canSubmit" placeholder="修正或否定时必填" /></label>
               </div></td>
             </tr></tbody>
@@ -350,6 +375,8 @@ function locate(item) {
             </details>
             <p v-if="!binding.association_candidates?.length" class="context-note">未记录可选择的当前 OCR 值框；修正值不会补造框关联。</p>
             <BindingOCRContext v-model="bindingAssociations[binding.evidence_id]" :binding="binding" :disabled="!canSubmit || !bindingSelections[binding.evidence_id] || bindingSelections[binding.evidence_id] === '__not_invoice_field__'" @locate="locate" />
+            <button v-if="fields.some(field => field.field_path === bindingSelections[binding.evidence_id]) && selectedReviewAssociation(binding, bindingSelections[binding.evidence_id], bindingAssociations[binding.evidence_id])"
+              class="secondary-btn" type="button" :disabled="!canSubmit" @click="applyBinding(binding)">填入人工修正草稿</button>
             <details v-if="binding.pattern_references?.length" class="binding-associations">
               <summary>模式来源 {{ binding.pattern_references.length }}</summary>
               <p v-for="reference in binding.pattern_references" :key="`${reference.example_id}-${reference.field_path}`" class="context-note">
@@ -380,6 +407,7 @@ function locate(item) {
 </template>
 
 <style scoped>
+.review-whole-page { display: block; width: 100%; height: auto; }
 .batch-review-table table{min-width:0}.batch-review-table .review-controls{grid-template-columns:minmax(0,1fr)}.batch-review-table .review-input-label{min-width:0}
 .batch-review-inline input[type=checkbox]{width:16px;height:16px;min-width:16px;min-height:16px;padding:0;vertical-align:middle;margin-right:6px}
 .batch-review-dialog{width:min(1180px,96vw);max-height:92vh;overflow:auto}.batch-review-table{max-height:55vh;overflow:auto}.batch-review-table table{width:100%;table-layout:fixed}.batch-review-table td{vertical-align:top;overflow-wrap:anywhere;font-size:13px;padding:12px 10px}.review-field-col{width:18%}.review-value-col{width:23%}.review-evidence-col{width:26%}.review-decision-col{width:33%}.batch-review-table input:not([type=checkbox]),.batch-review-table select{width:100%;max-width:100%;min-width:0}.review-field-cell strong{display:block;font-size:14px}.review-field-cell .status-badge{display:inline-flex;margin-top:6px}.review-field-cell code{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted,#667085);font-size:11px;margin-top:5px}.review-blocker{display:block;margin-top:6px;color:var(--text-muted,#667085);font-size:12px;line-height:1.45;overflow-wrap:anywhere}.review-current-value{line-height:1.6;overflow-wrap:anywhere}.review-controls{display:grid;gap:8px;min-width:0}.review-input-label{display:grid;gap:4px;font-size:12px;color:var(--text-muted,#667085)}.review-null-label{display:flex;align-items:center;font-size:12px}.review-long-value summary{cursor:pointer;line-height:1.6}.review-long-value summary span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.review-long-value p{max-height:200px;overflow:auto;line-height:1.6;margin:8px 0;white-space:pre-wrap}.batch-evidence-line{display:flex;gap:5px;flex-wrap:wrap;padding-top:4px;font-size:13px}.batch-binding-review{padding:12px 0}.batch-binding-row{padding:10px 0;border-bottom:1px solid var(--line,#d8dee6);min-width:0}.batch-binding-row>summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}.batch-binding-row>span{display:block;margin:6px 0}.batch-binding-row .context-note{max-width:100%;overflow-wrap:anywhere}.batch-binding-row>select,.batch-binding-row>input{display:block;width:100%;max-width:100%;margin:8px 0}.batch-review-dialog footer{position:sticky;bottom:0;background:inherit;padding:12px 0}

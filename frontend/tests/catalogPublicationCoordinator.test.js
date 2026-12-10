@@ -2,7 +2,17 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
-import { aliasPublicationLabel, filterCatalogVersions, preserveCatalogSelection, publicationStageLabel } from '../src/views/catalogPublication.js'
+import { aliasPublicationLabel, filterCatalogVersions, preserveCatalogSelection, publicationStageLabel, publicationStep } from '../src/views/catalogPublication.js'
+
+test('发布摘要按外层发布阶段和发布范围解释生效状态', () => {
+  const current = { status: 'catalog_issued', memory_validation: { status: 'issued' } }
+  assert.match(publicationStep(current), /字段索引验收已签发/)
+  assert.match(publicationStep({ ...current, validation_mode: 'governance' }), /字段投影已就绪/)
+  assert.match(publicationStep({ ...current, status: 'waiting_switch' }), /等待运维/)
+  assert.match(publicationStep({ ...current, status: 'rolled_back', overview: { runtime_available: true } }), /原发布组合已恢复。可执行受控切换/)
+  assert.match(publicationStep({ status: 'completed', release_scope: 'field_only' }), /字段目录和字段索引已生效/)
+  assert.match(publicationStep({ status: 'completed', release_scope: 'paired' }), /字段与案例组合已生效/)
+})
 
 test('概览失败不会阻断发布列表，且保留已加载数据', async () => {
   const source = readFileSync(new URL('../src/views/FieldSemantics.vue', import.meta.url), 'utf8')
@@ -20,7 +30,8 @@ test('概览失败不会阻断发布列表，且保留已加载数据', async ()
   await pending
   assert.deepEqual(publication.records, [{ publication_id: 'saved' }])
   assert.deepEqual(publication.overview, { saved: true })
-  assert.equal(publication.error, '概览读取超时')
+  assert.equal(publication.recordsError, '概览读取超时')
+  assert.equal(publication.error, 'old')
 })
 
 test('刷新仅恢复可信列表内的上次发布，不能读取其他记录', async () => {

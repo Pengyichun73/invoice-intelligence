@@ -407,6 +407,10 @@ def summarize_saved(manifest: ABCManifest, rows: list[dict]) -> dict:
         for key in ("A_to_B", "B_to_C")
     }
     comparable = 0
+    # 独立性仅来自冻结清单声明，单列与历史重叠、分组未知的诊断结果。
+    isolated_fields = {
+        key: {path: dict(counts) for path in sorted(FIELDS)} for key, counts in pairs.items()
+    }
     for case, qualification in zip(plan["cases"], report["cases"], strict=True):
         saved, reasons = {}, []
         for mode in plan["modes"]:
@@ -440,18 +444,25 @@ def summarize_saved(manifest: ABCManifest, rows: list[dict]) -> dict:
                 left, right = saved[before].fields[path], saved[after].fields[path]
                 if left.correct is None or right.correct is None:
                     continue
-                counts["scored_fields"] += 1
-                counts["helpful_fields"] += int(not left.correct and right.correct)
-                counts["harmful_fields"] += int(left.correct and not right.correct)
-                counts["new_wrong_auto_fields"] += int(
-                    not right.correct
-                    and right.auto_accepted
-                    and not (not left.correct and left.auto_accepted)
-                )
+                destinations = [counts]
+                if (
+                    qualification["independence"] == "unseen_template_declared"
+                    and not qualification["supplier_overlap_declared"]
+                ):
+                    destinations.append(isolated_fields[f"{before}_to_{after}"][path])
+                for destination in destinations:
+                    destination["scored_fields"] += 1
+                    destination["helpful_fields"] += int(not left.correct and right.correct)
+                    destination["harmful_fields"] += int(left.correct and not right.correct)
+                    destination["new_wrong_auto_fields"] += int(
+                        not right.correct and right.auto_accepted
+                        and not (not left.correct and left.auto_accepted)
+                    )
     return {
         **report,
         "comparable_case_count": comparable,
         "diagnostic_pairs": pairs,
+        "declared_isolated_fields": isolated_fields,
         "evidence_class": "local_export_diagnostic",
         "execution_metadata_authority_verified": False,
     }

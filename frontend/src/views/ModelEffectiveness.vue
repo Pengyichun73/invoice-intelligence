@@ -6,8 +6,10 @@ import ResourceState from '../components/ResourceState.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { formatDate } from '../api/client.js'
 import { governanceApi } from '../api/governance.js'
+import { workspaceHref } from '../workspace.js'
 
 const view = ref('calls')
+const evaluationJobsError = ref('')
 const sourceType = ref('')
 const sourceId = ref('')
 const runId = ref('')
@@ -70,9 +72,11 @@ async function refresh() {
       state.benefitError = error.message || '独立评估读取失败'
     }
     try {
+      evaluationJobsError.value = ''
       state.evaluationJobs = await governanceApi.evaluationJobs({ limit: 20, offset: 0 })
-    } catch {
+    } catch (error) {
       state.evaluationJobs = []
+      evaluationJobsError.value = error.status === 403 ? '当前账号无权读取评估任务。' : '评估任务读取失败，请刷新重试。'
     }
   } catch (error) {
     state.error = error.status === 403 ? '当前账号没有评估查询权限。' : error.message || '模型效果读取失败'
@@ -123,7 +127,11 @@ onMounted(refresh)
           <dl class="meta-list columns"><div><dt>最新配对 Run</dt><dd>{{ state.benefit?.latest_benefit_run_id || '暂无' }}</dd></div><div><dt>已冻结 Gold</dt><dd>{{ state.benefit?.operational?.frozen_gold_case_count ?? '未报告' }}</dd></div><div><dt>阻塞码</dt><dd>{{ state.benefit?.benefit_blocker_codes?.join('、') || '无' }}</dd></div></dl>
           <dl v-if="state.benefitRun" class="meta-list columns"><div><dt>样本 / 模板组</dt><dd>{{ state.benefitRun.case_count }} / {{ state.benefitRun.template_group_count }}</dd></div><div><dt>模型 / Prompt / Schema</dt><dd>{{ state.benefitRun.model_version }} / {{ state.benefitRun.prompt_version }} / {{ state.benefitRun.schema_version }}</dd></div><div><dt>索引版本</dt><dd>{{ state.benefitRun.index_version }}</dd></div><div><dt>待审变化（对 OCR 组）</dt><dd>{{ benefitVerified ? `${Math.round(state.benefitRun.metrics.review_reduction_vs_ocr * 100)}%` : '证据不足' }}</dd></div><div><dt>正确字段变化</dt><dd>{{ benefitVerified ? state.benefitRun.metrics.correct_field_delta : '证据不足' }}</dd></div><div><dt>错误自动通过</dt><dd>{{ benefitVerified ? state.benefitRun.metrics.wrong_auto_passes : '证据不足' }}</dd></div></dl>
           <a href="#effectiveness">查看记忆效果与逐字段场景</a>
-          <div class="table-wrap"><table><thead><tr><th>最近评估任务</th><th>证据类别</th><th>版本</th><th>状态</th><th>评估 Run</th></tr></thead><tbody><tr v-for="job in state.evaluationJobs" :key="job.job_id"><td>{{ job.job_id }}</td><td>{{ job.suite || job.evidence_class }}</td><td>{{ job.model_version }}<small>{{ job.schema_version }} · {{ job.index_version }}</small></td><td><StatusBadge :value="job.status" /></td><td><a v-if="job.evaluation_run_id" href="#evaluations">{{ job.evaluation_run_id }}</a><span v-else>未报告</span></td></tr><tr v-if="!state.evaluationJobs.length"><td colspan="5">暂无可读取的独立评估任务。</td></tr></tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>最近评估任务</th><th>证据类别</th><th>版本</th><th>状态</th><th>评估 Run</th></tr></thead><tbody>
+            <tr v-for="job in state.evaluationJobs" :key="job.job_id"><td>{{ job.job_id }}</td><td>{{ job.suite || job.evidence_class }}</td><td>{{ job.model_version }}<small>{{ job.schema_version }} · {{ job.index_version }}</small></td><td><StatusBadge :value="job.status" /></td><td><a v-if="job.evaluation_run_id" :href="workspaceHref({ page: 'evaluations', refs: { evaluationRunId: job.evaluation_run_id } })">{{ job.evaluation_run_id }}</a><span v-else>未报告</span></td></tr>
+            <tr v-if="evaluationJobsError"><td colspan="5" role="alert">{{ evaluationJobsError }}</td></tr>
+            <tr v-else-if="!state.evaluationJobs.length"><td colspan="5">暂无可读取的独立评估任务。</td></tr>
+          </tbody></table></div>
           <div class="table-wrap"><table><thead><tr><th>任务</th><th>独立证据</th><th>当前解释</th></tr></thead><tbody><tr><td>字段绑定</td><td>冻结字段绑定 Suite</td><td>需核对独立标注、版本和留出样本；本页调用数不是正确率。</td></tr><tr><td>分票边界</td><td>待建立人工页组与区域标注</td><td>证据不足</td></tr><tr><td>准入建议</td><td>待建立独立人工裁决对照</td><td>证据不足</td></tr><tr><td>Code Harness</td><td>待核对隔离验证产物</td><td>不并入发票准确率</td></tr></tbody></table></div>
           <a href="#evaluations">查看字段绑定与其他评估结果</a>
         </section>

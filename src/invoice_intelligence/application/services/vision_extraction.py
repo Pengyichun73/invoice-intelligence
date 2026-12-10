@@ -70,6 +70,7 @@ from invoice_intelligence.application.services.multi_source_ocr_comparison impor
     OCRComparisonPolicy,
     normalize_ocr_text,
 )
+from invoice_intelligence.application.services.text_review_observation import note_text_review
 from invoice_intelligence.domain.document import (
     DocumentProcessingLimits,
     DocumentReference,
@@ -1305,16 +1306,20 @@ class VisionExtractionService[InvoiceT]:
             )
         controlled_mode = getattr(self, "_controlled_text_review_mode", "off")
         if not context.focus_field_paths and controlled_mode == "off":
+            note_text_review("no_focus_controlled_off")
             return baseline
         validator = getattr(self, "_validate_baseline", None)
         if controlled_mode != "off" and (
             baseline.invoice is None or validator is not None and validator(baseline).rejected
         ):
+            note_text_review("baseline_ineligible")
             return baseline
         if mode == "off" and getattr(self, "_pattern_matching_service", None) is None:
+            note_text_review("matcher_unavailable")
             return baseline
         facts = self._correction_scope_resolver.current_facts(baseline.invoice)
         if facts is None or self._ocr_comparison_service is None:
+            note_text_review("missing_review_inputs")
             return baseline
         catalog = await self._field_semantic_catalog.prompt_catalog(tenant_id)
         context = replace(context, field_semantic_catalog=catalog)

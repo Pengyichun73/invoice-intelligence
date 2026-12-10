@@ -213,6 +213,7 @@ onDeactivated(() => {
       </div>
       <div class="hero-actions">
         <button class="primary-btn hero-primary" @click="go('extraction')"><FileSearch :size="17" />上传并提取发票</button>
+        <button class="secondary-btn" @click="go('review-queue')">查看待审发票</button>
         <button class="text-btn" @click="go('admissions')">查看全部治理任务 <ArrowRight :size="15" /></button>
       </div>
       <div class="hero-assurance" aria-label="可信处理原则">
@@ -225,7 +226,7 @@ onDeactivated(() => {
 
     <section class="task-metrics" aria-label="工作概览">
       <button class="task-metric attention" @click="go('admissions')">
-        <span>待处理</span>
+        <span>待治理案例</span>
         <strong>{{ shown(pendingTotal, state.admissions.pendingMore || state.admissions.quarantinedMore) }}</strong>
         <small>待准入与已隔离案例</small>
       </button>

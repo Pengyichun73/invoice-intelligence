@@ -25,6 +25,76 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_stored_objects i
 )
 
 
+def require_compensation_proof(records, state, target, previous):
+    expected = {
+        "activate": ("rolled_back", previous),
+        "switch_restored": (None, previous),
+        "activate_attempt_2": ("completed", target),
+        "activate_attempt_2_switch_verified": (None, target),
+    }
+    if (
+        not target or not previous or target == previous
+        or state.get("release_reference") != target
+        or state.get("services_consistent") is not True
+        or state.get("paused") is not False
+        or state.get("in_flight") != 0
+    ):
+        raise RuntimeError("SavedCompensationProofMismatch")
+    for name, (status, reference) in expected.items():
+        record = records.get(name) or {}
+        payload = record.get("payload") or {}
+        if (
+            record.get("status") != "completed"
+            or payload.get("acceptance_reference") != reference
+            or (status is not None and payload.get("status") != status)
+        ):
+            raise RuntimeError("SavedCompensationProofMismatch")
+
+
+async def verify_saved_compensation(c, context, refs):
+    # 只核验精确阶段凭证；不接管锁、不重做切换、不补写完成状态。
+    service = c.catalog_publication_service
+    identity = refs["publication-paired"]
+    snapshot = await service._load(context, identity)
+    if (
+        snapshot["preview"].get("release_scope") != "paired"
+        or snapshot["preview"].get("validation_mode") != "governance"
+        or await service._activation_stage(context, identity) != "activate_attempt_2"
+    ):
+        raise RuntimeError("SavedCompensationPublicationMismatch")
+    target = refs["compensation_target"]
+    previous = snapshot["preview"]["previous"]["release_reference"]
+    accepted = await service._result(context, identity, "acceptance")
+    if not accepted or accepted.get("acceptance_reference") != target:
+        raise RuntimeError("SavedCompensationTargetMismatch")
+
+    async def inspect():
+        records = {}
+        for name in ("activate", "switch_restored", "activate_attempt_2",
+                     "activate_attempt_2_switch_verified"):
+            record = await service._idempotency.get_idempotency(
+                service._scope(context, identity + ":" + name), "stage"
+            )
+            records[name] = {
+                "status": record.status if record else None,
+                "payload": record.response_payload if record else None,
+            }
+        require_compensation_proof(
+            records, await service._runtime.inspect(context.tenant_id), target, previous
+        )
+
+    await inspect()
+    await service._release_verifier.require_record(
+        context.tenant_id, target, "memory", require_active=True
+    )
+    overview = await service.overview(context)
+    if overview["release_status"] != "consistent" or overview["release_reference"] != target:
+        raise RuntimeError("SavedCompensationActivePairMismatch")
+    await inspect()
+    print(json.dumps({"compensation_passed": True, "restored_old_pair": True,
+                      "explicit_retry_completed": True, "recovered_from_saved_proof": True}))
+
+
 async def late_worker_probe(c, refs, dsn):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -151,7 +221,8 @@ async def late_worker_probe(c, refs, dsn):
     before = counts()
     task = asyncio.create_task(worker._run(once=True))
     try:
-        await asyncio.wait_for(started.wait(), timeout=20)
+        # 真实混合拓扑在进入探针前仍需完成发布绑定核验，不能按纯内存耗时判失败。
+        await asyncio.wait_for(started.wait(), timeout=600)
         assert len(captured) == 1
         first = captured[0]
         with engine.begin() as connection:
@@ -320,7 +391,8 @@ async def checkpoint_worker_probe(c, refs, dsn):
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=("compensation", "lifecycle", "late-worker", "checkpoint-worker")
+        "action", choices=("compensation", "verify-compensation", "lifecycle", "late-worker",
+                           "checkpoint-worker")
     )
     args = parser.parse_args()
     c = build_container()
@@ -336,6 +408,8 @@ async def main():
             await checkpoint_worker_probe(c, refs, dsn)
         elif args.action == "late-worker":
             await late_worker_probe(c, refs, dsn)
+        elif args.action == "verify-compensation":
+            await verify_saved_compensation(c, context, refs)
         elif args.action == "compensation":
             service = c.catalog_publication_service
             runtime = c.catalog_publication_runtime

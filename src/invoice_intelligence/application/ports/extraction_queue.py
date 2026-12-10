@@ -45,6 +45,9 @@ class CompletedPatternExecution:
 
 
 class ExtractionQueueRepository(Protocol):
+    async def latest_work_status(self, tenant_id: str, run_id: str) -> str | None:
+        ...
+
     async def completed_pattern_execution(
         self, tenant_id: str, run_id: str,
     ) -> CompletedPatternExecution | None:

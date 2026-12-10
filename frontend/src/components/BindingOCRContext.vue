@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import BindingCandidateTrace from './BindingCandidateTrace.vue'
 import { Search, MapPin, X } from 'lucide-vue-next'
 import { selectableOcrBoxes, semanticContextReasons, bindingSemanticContext, bindingDisplayLabel, bindingDiagnosticSummary } from '../views/extractionReview'
 
@@ -26,6 +27,7 @@ const locate = (box) => emit('locate', { page_number: props.binding.page_number,
   <div class="ocr-context">
     <p v-if="components.length"><strong>{{ bindingDisplayLabel(binding) }}</strong></p>
     <div class="ocr-primary-status"><strong>{{ diagnostic.message }}</strong><span v-if="binding.current_value_text">当前值：{{ binding.current_value_text }}</span></div>
+    <BindingCandidateTrace :binding="binding" />
     <details>
       <summary>评分、框引用与结构原因</summary>
       <p v-if="binding.binding_decision?.score_candidate_path">首选字段：{{ binding.binding_decision.score_candidate_path }}</p>

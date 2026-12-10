@@ -168,6 +168,24 @@ class InvoiceWorkflowRunner:
         self._ensure_identity(values, identity)
         return cast(dict[str, Any], values)
 
+    async def read_progress(
+        self, identity: WorkflowIdentity, tenant_id: str,
+    ) -> dict[str, object] | None:
+        snapshot = await self._graph.aget_state(self._config(identity.thread_id))
+        if not snapshot.values:
+            return None
+        values = cast(GraphState, snapshot.values)
+        self._ensure_identity(values, identity)
+        if values.get("tenant_id") != tenant_id:
+            raise WorkflowIdentityError("Workflow tenant does not match checkpoint state")
+        return {
+            "last_finished_node": values.get("last_finished_node"),
+            "next_nodes": snapshot.next,
+            "checkpoint_at": snapshot.created_at,
+            "refinement_route_reason": values.get("refinement_route_reason"),
+            "text_review_observation": values.get("text_review_observation"),
+        }
+
     @staticmethod
     def _config(thread_id: str) -> RunnableConfig:
         return {"configurable": {"thread_id": thread_id}}

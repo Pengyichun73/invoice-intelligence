@@ -119,10 +119,31 @@ def main():
             "source_type": "ocr",
             "source_id": "fixture-ocr",
             "candidate_values": ["INV-000002"],
+            "bounding_box": [0, 0, 1, 1],
             "page_number": 1,
             "comparison_outcome": "conflicting",
         }
     ]
+
+    review["page_quality"] = [{"page_number": 1, "width": 1, "height": 1}]
+
+    def check_field_draft(row, *, crop=False):
+        before = len(writes)
+        candidate = row.get_by_role("combobox", name="invoice_number 候选修正值")
+        candidate.focus()
+        if crop:
+            expect(row.get_by_role("img", name="当前字段在原件中的位置")).to_be_visible()
+        candidate.select_option(index=1)
+        editor = row.get_by_role("textbox", name="修正值", exact=True)
+        expect(editor).to_have_value("INV-000002")
+        editor.fill("0012345678901234567890123456789012345678901234567890")
+        expect(row.get_by_role("button", name="撤回填入")).to_have_count(0)
+        candidate.select_option(index=1)
+        undo = row.get_by_role("button", name="撤回填入")
+        undo.focus()
+        undo.press("Enter")
+        expect(editor).to_have_value("0012345678901234567890123456789012345678901234567890")
+        assert len(writes) == before
 
     def route(request_route):
         request = request_route.request
@@ -131,6 +152,20 @@ def main():
         if parsed.hostname != "optimization.test":
             return request_route.abort()
         if path.startswith("/api/"):
+            if path == "/api/v1/runs/run-fixture/progress":
+                assert request.method == "GET"
+                return request_route.fulfill(json={
+                    "run_id": "run-fixture", "status": "pending_review", "queue_status": "done",
+                    "checkpoint": {"last_finished_node": "validate_extraction",
+                                   "next_nodes": ["request_human_review"],
+                                   "refinement_route_reason": "controlled_review",
+                                   "text_review_observation": "summary_response_received"},
+                })
+            if path == "/api/v1/model-effectiveness/events":
+                assert request.method == "GET"
+                if state.get("deny_model_events"):
+                    return request_route.fulfill(status=403, json={"message": "forbidden"})
+                return request_route.fulfill(json={"events": [], "has_more": False})
             if request.method not in {"GET", "HEAD"}:
                 body = request.post_data_json
                 writes.append({"path": path, "body": body})
@@ -230,6 +265,7 @@ def main():
                         },
                         "stages": {},
                         "overview": {"active_catalog_version": "active-fixture"},
+                        **state.get("publication_override", {}),
                     }
                 )
             if path == "/api/v1/runs/run-fixture":
@@ -283,10 +319,11 @@ def main():
                 return request_route.fulfill(json={
                     "batch_id": "batch-fixture", "status": "pending_review", "revision": 1,
                     "files": [], "items": [{"item_id": "item-fixture", "ordinal": 1,
-                        "run_id": "run-fixture", "document_id": "doc-fixture", "regions": [],
-                        "derived_pages": []}],
+                        "run_id": "run-fixture", "document_id": "doc-fixture",
+                        "regions": [{"page_number": 1, "left": 0, "top": 0, "right": 1, "bottom": 1}],
+                        "derived_pages": [{"width": 1, "height": 1}]}],
                 })
-            if path == "/api/v1/documents/doc-fixture/preview":
+            if path in {"/api/v1/documents/doc-fixture/preview", "/api/v1/invoice-batches/batch-fixture/items/item-fixture/pages/1"}:
                 def chunk(name, data):
                     return struct.pack("!I", len(data)) + name + data + struct.pack(
                         "!I", zlib.crc32(name + data)
@@ -336,6 +373,32 @@ def main():
             assert not writes
             checks.append("six evidence levels, overlap remains diagnostic, both themes and widths")
 
+            panel = page.get_by_role("region", name="离线知识对照")
+            field_picker = panel.get_by_role("combobox")
+            zero = dict(scored_fields=0, helpful_fields=0, harmful_fields=0, new_wrong_auto_fields=0)
+            helped = dict(zero, scored_fields=1, helpful_fields=1)
+            legacy = dict(contract_version="knowledge-abc-v1", evidence_class="local_export_diagnostic",
+                          reference_authority_verified=False, business_acceptance_passed=False,
+                          cases=[dict(source_inventory=[], comparison_blockers=[], field_reasons={},
+                                      independence="unseen_template_declared", supplier_overlap_declared=False)],
+                          diagnostic_pairs=dict(A_to_B=helped, B_to_C=zero))
+            def select_report(data):
+                panel.locator("input[type=file]").set_input_files(dict(name="summary.json", mimeType="application/json", buffer=json.dumps(data).encode()))
+            select_report(legacy)
+            expect(panel.get_by_role("table")).to_contain_text("未报告")
+            paths = field_picker.locator("option").evaluate_all("nodes => nodes.map(n => n.value).filter(Boolean)")
+            isolated = {pair: {p: zero for p in paths} for pair in ("A_to_B", "B_to_C")}
+            isolated["A_to_B"]["batch_code"] = helped
+            select_report(dict(legacy, declared_isolated_fields=isolated))
+            field_picker.select_option("batch_code")
+            expect(panel.get_by_role("row").nth(1).locator("td")).to_have_text(["1", "1", "0", "0", "0"])
+            expect(panel.get_by_role("row").nth(2).locator("td")).to_have_text(["0", "—", "—", "—", "1"])
+            select_report({})
+            expect(panel.get_by_role("alert")).to_be_visible()
+            expect(panel.get_by_role("table")).to_have_count(0)
+            assert not writes
+            checks.append("offline ABC file: legacy, field-specific coverage, unscored pair and invalid replacement")
+
             page.goto(
                 "https://optimization.test/#semantics?mode=expert&publicationId=pub-fixture",
                 wait_until="networkidle",
@@ -343,6 +406,24 @@ def main():
             expect(page.get_by_role("heading", name="本次发布摘要")).to_be_visible()
             expect(page.locator(".publication-summary")).to_contain_text("field_only")
             expect(page.locator(".publication-summary")).to_contain_text("不代表已经发布")
+            comparison = page.get_by_role("table", name="当前与目标版本对照")
+            expect(comparison).to_contain_text("本次不启用")
+            expect(comparison).not_to_contain_text("old-fixture")
+            state["publication_override"] = {
+                "status": "rolled_back", "release_scope": "paired",
+                "stages": {"case_prepare": {"index_version": "candidate-cases"}},
+                "overview": {"runtime_available": True, "released_binding": {"index_version": "previous-cases"}},
+            }
+            page.reload(wait_until="networkidle")
+            case_row = comparison.get_by_role("row", name="案例索引 previous-cases candidate-cases")
+            expect(case_row).to_be_visible()
+            retry_switch = page.get_by_role("button", name="重新执行受控切换")
+            retry_switch.click()
+            page.get_by_role("dialog").get_by_role("button", name="取消").click()
+            state["publication_override"]["overview"]["runtime_available"] = False
+            page.reload(wait_until="networkidle")
+            expect(retry_switch).to_be_disabled()
+            del state["publication_override"]
             assert not writes
             checks.append(
                 "publication summary is read-only and does not claim accuracy or activation"
@@ -405,6 +486,20 @@ def main():
                 wait_until="networkidle",
             )
             page.get_by_role("button", name="领取审核任务", exact=True).click()
+            record = page.locator(".run-record")
+            before = len(writes)
+            record.locator("summary").click()
+            expect(record).to_contain_text("最近完成节点：校验字段")
+            expect(record).to_contain_text("已收到字段汇总复核接口响应")
+            expect(record).to_contain_text("未读到已保存的模型事件")
+            state["deny_model_events"] = True
+            record.get_by_role("button", name="刷新记录").click()
+            expect(record).to_contain_text("当前账号无权读取")
+            expect(record).to_contain_text("校验字段")
+            record.locator("summary").click()
+            state["deny_model_events"] = False
+            assert len(writes) == before
+            checks.append("run progress uses GET only; missing events and denied reads remain distinct")
             expect(page.get_by_role("button", name="提交审核", exact=True)).to_be_enabled()
             current_row = page.locator(".review-item").filter(
                 has=page.locator('[aria-label="invoice_number辅助识取差异"]'),
@@ -424,6 +519,13 @@ def main():
             expect(page.locator("#invoice-original")).to_be_visible()
             switch.get_by_role("button", name="待审字段", exact=True).click()
             expect(page.locator(".review-zone")).to_be_visible()
+            check_field_draft(current_row, crop=True)
+            unboxed = page.locator('article.review-item:has(#review-field-po_number-action)')
+            unboxed.focus()
+            expect(unboxed.get_by_text('未记录该字段的候选值', exact=False)).to_be_visible()
+            expect(unboxed.locator('.field-crop')).to_have_count(0)
+            expect(unboxed.get_by_text('暂无可核对的原件局部', exact=False)).to_be_visible()
+            checks.append('single review: narrow field crop, candidate draft, long identifier, keyboard undo and missing box; no write')
             assert len(writes) == count_before
             checks.append(
                 "empty values explicitly selected into drafts only; "
@@ -470,7 +572,7 @@ def main():
             )
             state["review_commit"] = True
             page.get_by_role("button", name="领取审核任务", exact=True).click()
-            for select in page.locator(".review-item select").all():
+            for select in page.locator(".review-item select[data-review-control]").all():
                 select.select_option("confirm_correct")
             page.get_by_role("button", name="提交审核", exact=True).click()
             confirm = page.get_by_role("dialog", name="确认提交审核")
@@ -526,7 +628,9 @@ def main():
             )
             batch = page.get_by_role("region", name="发票人工审核", exact=True)
             batch.get_by_role("button", name="领取审核", exact=True).click()
-            for select in batch.locator("select").all():
+            check_field_draft(batch.get_by_role("row").filter(has=page.locator('[aria-label="invoice_number辅助识取差异"]')), crop=True)
+            checks.append('batch review: child page crop, candidate draft and keyboard undo; no write')
+            for select in batch.locator('select[aria-label$="审核决定"]').all():
                 select.select_option("confirm_correct")
             page.get_by_role("button", name="提交该票审核", exact=True).click()
             confirm = page.get_by_role("dialog", name="确认提交审核")
@@ -536,7 +640,7 @@ def main():
             expect(batch.get_by_role("button", name="提交该票审核", exact=True)).to_be_disabled()
             batch.get_by_role("button", name="清除过期草稿", exact=True).click()
             batch.get_by_role("button", name="领取审核", exact=True).click()
-            for select in batch.locator("select").all():
+            for select in batch.locator('select[aria-label$="审核决定"]').all():
                 select.select_option("confirm_correct")
             batch.get_by_role("button", name="提交该票审核", exact=True).click()
             confirm.get_by_role("button", name="确认提交", exact=True).click()

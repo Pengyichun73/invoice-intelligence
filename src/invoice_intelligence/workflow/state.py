@@ -60,6 +60,9 @@ from invoice_intelligence.domain.workflow import (
 
 
 class GraphState(TypedDict):
+    last_finished_node: NotRequired[str]
+    refinement_route_reason: NotRequired[str]
+    text_review_observation: NotRequired[str]
     controlled_text_review_requested: NotRequired[bool]
     memory_evidence_unavailable: NotRequired[bool]
     """Persist primitive workflow data and document references, never file bytes."""

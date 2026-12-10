@@ -55,6 +55,8 @@ export const invoiceApi = {
   ),
   run: (runId) => get(`/api/v1/runs/${encodeURIComponent(runId)}`),
   recentRuns: () => get('/api/v1/runs'),
+  runProgress: (runId, options) => get(`/api/v1/runs/${encodeURIComponent(runId)}/progress`, undefined, { ...options, cache: 'no-store' }),
+  myReviews: (params, options) => get('/api/v1/reviews', { ...params, own_submissions: true }, options),
   result: (runId) => get(`/api/v1/runs/${encodeURIComponent(runId)}/result`),
   review: (identifier) => get(`/api/v1/reviews/${encodeURIComponent(identifier)}`),
   reviewRevision: (runId) => get(`/api/v1/memory/review-revisions/${encodeURIComponent(runId)}`),

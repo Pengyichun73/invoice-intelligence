@@ -16,6 +16,8 @@ from .shared_controller import auth_admin, create_database, validate_database
 def backup_restore(s, *, database_adapter=None):
     manifest = s.manifest
     shared = manifest["shared_database"]
+    if manifest.get("database_transport", "local") != "local" and database_adapter is None:
+        raise ValueError("Explicit database adapter required for non-local restore")
     if database_adapter is not None:
         database_adapter.validate_shared(shared, artifact_folder=s.folder)
         database_adapter.require_execution()
@@ -117,8 +119,9 @@ def backup_restore(s, *, database_adapter=None):
     )
     restored_realm = manifest["project"] + "-restore"
     realm = realm_config(restored_realm, manifest["ports"], s.accounts)
+    realm.setdefault("attributes", {})["frontendUrl"] = "http://127.0.0.1:18080"
     with auth_admin() as client:
-        response = client.post("http://127.0.0.1:18080/admin/realms", json=realm)
+        response = client.post("http://127.0.0.1:18080/admin/realms", json=realm, timeout=180)
         if response.status_code != 201:
             raise RuntimeError("FreshRestoreRealmRequired")
     clone = json.loads(json.dumps(config))

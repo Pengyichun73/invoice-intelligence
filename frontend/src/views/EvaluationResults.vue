@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { BarChart3, Search, ShieldAlert } from 'lucide-vue-next'
 import PageHeader from '../components/PageHeader.vue'
 import ResourceState from '../components/ResourceState.vue'
@@ -8,6 +8,7 @@ import { displayLabel, formatDate, formatScore } from '../api/client'
 import { governanceApi } from '../api/governance'
 
 const runId = ref('')
+const props = defineProps({ evaluationRunId: { type: String, default: '' } })
 const state = reactive({ run: null, loading: false, error: '' })
 let readGeneration = 0
 onBeforeUnmount(() => { readGeneration++ })
@@ -66,6 +67,7 @@ async function load() {
   const request = ++readGeneration
   state.loading = true
   state.error = ''
+  state.run = null
   try {
     const run = await governanceApi.evaluation(runId.value.trim())
     if (request !== readGeneration) return
@@ -78,6 +80,14 @@ async function load() {
     if (request === readGeneration) state.loading = false
   }
 }
+watch(() => props.evaluationRunId, id => {
+  readGeneration++
+  runId.value = id
+  state.run = null
+  state.error = ''
+  state.loading = false
+  if (id) void load()
+}, { immediate: true })
 </script>
 
 <template>

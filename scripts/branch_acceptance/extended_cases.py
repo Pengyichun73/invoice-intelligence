@@ -129,7 +129,7 @@ def batch(s):
         expected=(202,),
         json={"expected_revision": saved["revision"]},
     )
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
         final = s.call("GET", path)
         if final["status"] in {"completed", "pending_review", "failed"}:

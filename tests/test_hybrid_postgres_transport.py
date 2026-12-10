@@ -46,6 +46,12 @@ def test_default_execution_disabled_and_plan_contains_no_password(tmp_path):
     runner.assert_not_called()
 
 
+@pytest.mark.parametrize("program", ["psql", "pg_dump", "pg_restore"])
+def test_database_commands_never_wait_for_interactive_password(tmp_path, program):
+    transport, _, _ = adapter(tmp_path)
+    assert "--no-password" in transport._argv("business", DATABASE, program)
+
+
 @pytest.mark.parametrize(
     "database",
     ["invoice_intelligence", "branch_acceptance_b1b2c3d4e5f6", DATABASE + ";drop", "postgres"],
@@ -148,6 +154,18 @@ def test_backup_rejects_wrong_batch_before_stopping_or_opening_config(tmp_path, 
         shared_backup.backup_restore(session, database_adapter=transport)
     stop.assert_not_called()
     runner.assert_not_called()
+
+
+def test_hybrid_restore_without_adapter_stops_before_any_side_effect(tmp_path):
+    from scripts.branch_acceptance import shared_backup
+
+    session = SimpleNamespace(
+        folder=tmp_path,
+        manifest={"database_transport": "hybrid", "shared_database": {}},
+    )
+    with pytest.raises(ValueError, match="Explicit database adapter required"):
+        shared_backup.backup_restore(session)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_restore_timeout_cannot_be_replayed(tmp_path):

@@ -4,7 +4,7 @@ import { Check, Play, Plus, RefreshCw, Search } from 'lucide-vue-next'
 import ActionDialog from './ActionDialog.vue'
 import GovernancePublicationProgress from './GovernancePublicationProgress.vue'
 import PublicationSummary from './PublicationSummary.vue'
-import { projectionRecoveryReason, publicationBudgetLabel, publicationFreshSubmission, publicationManualAcceptanceAllowed, publicationStageLabel } from '../views/catalogPublication.js'
+import { projectionRecoveryReason, publicationBudgetLabel, publicationFreshSubmission, publicationManualAcceptanceAllowed } from '../views/catalogPublication.js'
 import { remoteFailureHint } from '../views/remoteFailure.js'
 
 const props = defineProps({ current: { type: Object, default: null }, records: { type: Array, default: () => [] }, busy: Boolean, preparingCases: Boolean, progressWarning: String, error: String, fields: { type: Array, default: () => [] }, recoveryPreview: { type: Object, default: null } })
@@ -21,6 +21,11 @@ watch(freshSubmission, eligible => { if (!eligible) resubmitOpen.value = false }
 const recoverableCount = computed(() => props.recoveryPreview?.items.filter(item => item.eligible).length || 0)
 watch(() => props.recoveryPreview, () => { recoveryOpen.value = false })
 const selected = computed(() => props.current?.publication_id)
+watch(selected, () => {
+  confirmOpen.value = recoveryOpen.value = resubmitOpen.value = false
+  gold.value = objectId.value = checksum.value = ''
+  targets.value = []
+})
 const actionBlocked = computed(() => !!props.current?.new_request_required)
 const validationKind = computed(() => props.current?.stages?.memory_validation ? 'memory' : 'catalog')
 const validation = computed(() => validationKind.value === 'memory' ? props.current?.memory_validation : props.current?.validation)
@@ -56,9 +61,8 @@ function confirmRecovery(reason) {
     <template v-else-if="current">
       <p v-if="actionBlocked" class="alert warning" role="status">运行版本已变化，此记录只供查看。请按最新规则新建发布。</p>
       <p v-if="current.verification_scope === 'saved_metadata'" class="context-note">当前展示保存进度和发布配对状态；来源资格将在实际操作时重新核验。</p>
-      <dl class="publication-facts"><div><dt>阶段</dt><dd>{{ publicationStageLabel(current.status) }}</dd></div><div><dt>来源规则</dt><dd>新增 {{ current.snapshot.preview.added.length }} · 保留 {{ current.snapshot.preview.retained.length }}</dd></div><div><dt>目标目录</dt><dd><code>{{ current.stages.prepare?.catalog_version || '尚未生成' }}</code></dd></div><div><dt>目标字段索引</dt><dd><code>{{ current.stages.prepare?.index_version || '尚未准备' }}</code></dd></div></dl>
       <p v-if="current.cumulative_budget" class="context-note">{{ publicationBudgetLabel(current) }}</p>
-      <dl class="publication-facts"><div><dt>目标案例索引</dt><dd><code>{{ current.stages.case_prepare?.index_version || '尚未准备' }}</code></dd></div><div v-if="current.case_projection_counts"><dt>案例投影</dt><dd>已索引 {{ current.case_projection_counts.indexed }} · 待处理 {{ current.case_projection_counts.pending }} · 处理中 {{ current.case_projection_counts.processing }} · 失败 {{ current.case_projection_counts.failed }} · 已失效 {{ current.case_projection_counts.invalidated }}</dd></div></dl>
+      <dl v-if="current.case_projection_counts" class="publication-facts"><div><dt>案例投影</dt><dd>已索引 {{ current.case_projection_counts.indexed }} · 待处理 {{ current.case_projection_counts.pending }} · 处理中 {{ current.case_projection_counts.processing }} · 失败 {{ current.case_projection_counts.failed }} · 已失效 {{ current.case_projection_counts.invalidated }}</dd></div></dl>
       <p v-if="current.case_projection_counts?.failed" class="alert warning" role="status">存在失败的案例投影，尚未达到验收条件。</p>
       <button v-if="current.case_projection_counts?.failed" class="secondary-btn" :disabled="busy || actionBlocked" @click="emit('preview-recovery', {})"><Search :size="15" />查看失败并重新核验</button>
       <section v-if="recoveryPreview" aria-label="失败案例核验结果">
@@ -95,9 +99,8 @@ function confirmRecovery(reason) {
           <label>对象引用<input v-model="objectId" required maxlength="128" /></label><label>Checksum<input v-model="checksum" required pattern="[a-f0-9]{64}" maxlength="64" /></label><button class="secondary-btn" :disabled="busy"><Check :size="15" />关联已有验收记录</button>
         </form>
       </details>
-      <p v-if="current.status === 'waiting_switch' && !current.overview.runtime_available" class="alert warning">等待运维受控切换：尚未配置可信入口暂停、任务排空及跨服务配置同步适配器。</p>
       <p v-if="current.status === 'rolled_back'" class="context-note">原发布组合已恢复，成功验收和签发记录保留。可重新执行受控切换，无需再次验收。</p>
-      <button v-if="['waiting_switch', 'rolled_back'].includes(current.status) && current.overview.runtime_available" class="primary-btn" :disabled="busy || actionBlocked" @click="emit('activate')"><Play :size="15" />{{ current.status === 'rolled_back' ? '重新执行受控切换' : '执行受控切换' }}</button>
+      <button v-if="['waiting_switch', 'rolled_back'].includes(current.status) && current.overview?.runtime_available" class="primary-btn" :disabled="busy || actionBlocked" @click="emit('activate')"><Play :size="15" />{{ current.status === 'rolled_back' ? '重新执行受控切换' : '执行受控切换' }}</button>
       <p v-if="current.status === 'in_progress_or_unknown'" class="alert warning">执行结果尚未确认。请核对保存的验收 Run 和发布审计，不要另建任务重试。</p>
       <button v-if="['in_progress_or_unknown', 'waiting_resume'].includes(current.status)" class="secondary-btn" :disabled="busy" @click="emit('recover')"><RefreshCw :size="15" />从保存事实恢复状态</button>
       <details><summary>技术引用与阻断码</summary><p>{{ current.reason_code }}</p><code>{{ current.publication_id }}</code><p v-if="current.stages.acceptance">{{ current.stages.acceptance.acceptance_reference.object_id }}</p></details>

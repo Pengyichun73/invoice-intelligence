@@ -648,6 +648,22 @@ class ReviewRequestResponse(BaseModel):
     evidence_sources: tuple[ReviewEvidenceSummaryResponse, ...] = ()
 
 
+class RunCheckpointProgressResponse(BaseModel):
+    last_finished_node: str | None
+    next_nodes: tuple[str, ...]
+    checkpoint_at: datetime | None
+    refinement_route_reason: str | None
+    text_review_observation: str | None = None
+
+
+class RunProgressResponse(BaseModel):
+    run_id: str
+    status: WorkflowStatus
+    updated_at: datetime
+    queue_status: str | None
+    checkpoint: RunCheckpointProgressResponse | None
+
+
 class ExtractionRunResponse(BaseModel):
     """Stable business representation of one extraction run."""
 

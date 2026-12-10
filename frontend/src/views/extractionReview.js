@@ -34,6 +34,9 @@ export function fieldValueStatus(field, evidence = []) {
 export function bindingDiagnosticSummary(binding) {
   const decision = binding.binding_decision || {}
   const reasons = [...new Set([...(decision.reason_codes || []), ...(binding.association_reason_codes || [])])]
+  if (decision.status === 'ignored' && reasons.includes('field_binding.explicit_non_target_sequence')) {
+    return { code: 'explicit_non_target_sequence', message: '已排除明细序号或行号，不能作为批次号的标签。' }
+  }
   const code = binding.diagnostics?.main_reason || (
     binding.role_conflicts?.length ? 'role_conflict'
       : reasons.some((reason) => /conflict|competition/.test(reason)) ? 'source_competition'

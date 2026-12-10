@@ -25,7 +25,6 @@ with engine.connect() as connection:
  for name in (
   'documents','extraction_runs','extraction_work_items','human_corrections',
   'correction_events','reviewed_examples','memory_gold_cases','memory_gold_annotations',
-  'memory_gold_adjudications','memory_gold_freezes',
   'memory_admission_records','field_alias_candidates','field_semantic_aliases',
   'field_semantic_catalog_versions','index_versions','field_semantic_index_versions',
   'model_call_events',

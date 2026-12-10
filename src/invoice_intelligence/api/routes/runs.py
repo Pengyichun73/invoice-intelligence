@@ -13,9 +13,21 @@ from invoice_intelligence.api.schemas.common import STANDARD_ERROR_RESPONSES
 from invoice_intelligence.api.schemas.workflows import (
     ExtractionResultEnvelopeResponse,
     ExtractionRunResponse,
+    RunProgressResponse,
 )
 
 router = APIRouter(prefix="/runs", tags=["runs"])
+
+
+@router.get(
+    "/{run_id}/progress", response_model=RunProgressResponse, responses=STANDARD_ERROR_RESPONSES,
+)
+async def read_progress(
+    run_id: Annotated[str, Path(min_length=1)], service: ExtractionWorkflowServiceDependency,
+    context: TrustedTenantContextDependency,
+) -> RunProgressResponse:
+    progress = await service.read_progress(run_id, context.tenant_id)
+    return RunProgressResponse.model_validate(progress)
 
 
 @router.get("", response_model=list[ExtractionRunResponse], responses=STANDARD_ERROR_RESPONSES)

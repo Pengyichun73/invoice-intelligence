@@ -1,15 +1,16 @@
 """Deterministic StateGraph definition for invoice extraction and review."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from inspect import isawaitable
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from invoice_intelligence.application.ports.observability import PrivacyTelemetry, TraceStage
+from invoice_intelligence.application.ports.observability import TraceStage
 from invoice_intelligence.domain.workflow import WorkflowStatus
 from invoice_intelligence.workflow.nodes import InvoiceWorkflowNodes, WorkflowDependencies
 from invoice_intelligence.workflow.state import GraphState, trace_id_from_state
@@ -56,6 +57,10 @@ def _route_after_context(
 ) -> Literal["extract_invoice", "validate_extraction", "__end__"]:
     if state["status"] == WorkflowStatus.FAILED.value:
         return END
+    return "validate_extraction" if _refinement_reason(state) == "no_trigger" else "extract_invoice"
+
+
+def _refinement_reason(state: GraphState) -> str:
     reviewed_context = state["reviewed_example_context"]
     has_reviewed_examples = bool(
         reviewed_context
@@ -68,13 +73,11 @@ def _route_after_context(
             )
         )
     )
-    if (
-        state["correction_context"]
-        or has_reviewed_examples
-        or state.get("controlled_text_review_requested", False)
-    ):
-        return "extract_invoice"
-    return "validate_extraction"
+    if state.get("controlled_text_review_requested", False):
+        return "controlled_review"
+    if state["correction_context"] or has_reviewed_examples:
+        return "reviewed_context"
+    return "no_trigger"
 
 
 def _route_after_review(
@@ -106,45 +109,46 @@ def build_invoice_workflow[InvoiceT](
     nodes = InvoiceWorkflowNodes(dependencies)
     builder = StateGraph(GraphState)
     telemetry = dependencies.privacy_telemetry
-    builder.add_node("prepare_document", nodes.prepare_document)
-    builder.add_node(
+
+    def register(name: NodeName, node: Callable[..., Any], stage: TraceStage | None = None) -> None:
+        async def recorded(state: GraphState, config: RunnableConfig) -> Any:
+            span = telemetry.span(
+                trace_id=trace_id_from_state(state), tenant_id=state["tenant_id"],
+                stage=stage, operation=name,
+                attributes={"run_id": state["run_id"], "document_id": state["document_id"]},
+            ) if telemetry is not None and stage is not None else nullcontext()
+            with span:
+                result = node(state, config) if name == "prepare_document" else node(state)
+                update = await result if isawaitable(result) else result
+            if update.get("status") != WorkflowStatus.FAILED.value:
+                update = {**update, "last_finished_node": name}
+                if name == "retrieve_correction_context":
+                    update["refinement_route_reason"] = _refinement_reason(
+                        cast(GraphState, {**state, **update})
+                    )
+            return update
+
+        builder.add_node(name, recorded)
+
+    register("prepare_document", nodes.prepare_document)
+    register(
         "retrieve_correction_context",
-        _traced_node(
-            nodes.retrieve_correction_context,
-            TraceStage.RETRIEVAL,
-            "retrieve_correction_context",
-            telemetry,
-        ),
+        nodes.retrieve_correction_context, TraceStage.RETRIEVAL,
     )
-    builder.add_node("extract_invoice", nodes.extract_invoice)
-    builder.add_node(
+    register("extract_invoice", nodes.extract_invoice)
+    register(
         "validate_extraction",
-        _traced_node(
-            nodes.validate_extraction,
-            TraceStage.VALIDATION,
-            "validate_extraction",
-            telemetry,
-        ),
+        nodes.validate_extraction, TraceStage.VALIDATION,
     )
-    builder.add_node("request_human_review", nodes.request_human_review)
-    builder.add_node(
+    register("request_human_review", nodes.request_human_review)
+    register(
         "apply_human_correction",
-        _traced_node(
-            nodes.apply_human_correction,
-            TraceStage.HUMAN_REVIEW,
-            "apply_human_correction",
-            telemetry,
-        ),
+        nodes.apply_human_correction, TraceStage.HUMAN_REVIEW,
     )
-    builder.add_node("persist_result", nodes.persist_result)
-    builder.add_node(
+    register("persist_result", nodes.persist_result)
+    register(
         "save_correction_memory",
-        _traced_node(
-            nodes.save_correction_memory,
-            TraceStage.MEMORY_ADMISSION,
-            "save_correction_memory",
-            telemetry,
-        ),
+        nodes.save_correction_memory, TraceStage.MEMORY_ADMISSION,
     )
 
     builder.add_edge(START, "prepare_document")
@@ -163,30 +167,3 @@ def build_invoice_workflow[InvoiceT](
     )
     builder.add_edge("save_correction_memory", END)
     return builder.compile(checkpointer=checkpointer)
-
-
-def _traced_node(
-    node: Callable[[GraphState], Any],
-    stage: TraceStage,
-    operation: str,
-    telemetry: PrivacyTelemetry | None,
-) -> Any:
-    if telemetry is None:
-        return node
-
-    async def invoke(state: GraphState, config: RunnableConfig) -> Any:
-        del config
-        with telemetry.span(
-            trace_id=trace_id_from_state(state),
-            tenant_id=state["tenant_id"],
-            stage=stage,
-            operation=operation,
-            attributes={
-                "run_id": state["run_id"],
-                "document_id": state["document_id"],
-            },
-        ):
-            result = node(state)
-            return await result if isawaitable(result) else result
-
-    return invoke

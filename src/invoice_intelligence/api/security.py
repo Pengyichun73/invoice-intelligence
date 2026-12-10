@@ -41,7 +41,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], Permission], ...] = (
         re.compile(r"^/documents/[^/]+/(?:download-url|content|preview)$"),
         Permission.DOCUMENT_READ,
     ),
-    ("GET", re.compile(r"^/runs(?:/[^/]+(?:/result)?)?$"), Permission.DOCUMENT_READ),
+    ("GET", re.compile(r"^/runs(?:/[^/]+(?:/(?:result|progress))?)?$"), Permission.DOCUMENT_READ),
     ("GET", re.compile(r"^/reviews(?:/[^/]+)?$"), Permission.REVIEW_READ),
     (
         "POST",

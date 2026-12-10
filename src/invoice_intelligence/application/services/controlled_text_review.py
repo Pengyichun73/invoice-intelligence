@@ -17,6 +17,7 @@ from invoice_intelligence.application.ports.workflow import ExtractionStateCodec
 from invoice_intelligence.application.services.document_artifacts import (
     evaluation_extraction_payload,
 )
+from invoice_intelligence.application.services.text_review_observation import note_text_review
 from invoice_intelligence.domain.extraction import ExtractionAnomaly, ExtractionResult
 from invoice_intelligence.domain.temporal import CALENDAR_DAY_POLICY_VERSION
 from invoice_intelligence.domain.value_normalization import NORMALIZATION_VERSION
@@ -86,8 +87,10 @@ class ControlledTextReviewService:
             raise ResourceConflictError("Text review input snapshot changed")
         if record.status is IdempotencyStatus.COMPLETED and record.response_payload is not None:
             restored = self._codec.load(record.response_payload, output_schema)
+            note_text_review("saved_review_reused")
             return replace(restored, raw_ocr_observations=baseline.raw_ocr_observations)
         if existing is not None or record.resource_id != owner:
+            note_text_review("previous_execution_unconfirmed")
             return replace(
                 baseline,
                 anomalies=(

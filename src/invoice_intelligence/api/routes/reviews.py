@@ -59,6 +59,7 @@ async def list_reviews(
     created_to: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     cursor: Annotated[str | None, Query(max_length=1024)] = None,
+    own_submissions: bool = False,
 ) -> ReviewTaskListResponse:
     page = await service.list_tasks(
         context,
@@ -68,6 +69,7 @@ async def list_reviews(
             status=status,
             created_from=created_from,
             created_to=created_to,
+            submitter_id=context.actor_id if own_submissions else None,
         ),
         limit=limit,
         cursor=_decode_cursor(cursor),

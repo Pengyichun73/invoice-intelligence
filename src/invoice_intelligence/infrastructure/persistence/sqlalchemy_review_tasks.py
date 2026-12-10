@@ -26,7 +26,10 @@ from invoice_intelligence.domain.review_tasks import (
     ReviewTaskStatus,
 )
 from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
+    ExtractionRunRow,
     ExtractionWorkItemRow,
+    InvoiceBatchItemRow,
+    InvoiceBatchRow,
     ReviewTaskAuditRow,
     ReviewTaskRow,
 )
@@ -198,6 +201,29 @@ class SQLAlchemyReviewTaskRepository:
         try:
             with self._sessions() as session:
                 statement = select(ReviewTaskRow).where(ReviewTaskRow.tenant_id == tenant_id)
+                if filters.submitter_id is not None:
+                    own_run = select(ExtractionRunRow.run_id).where(
+                        ExtractionRunRow.tenant_id == tenant_id,
+                        ExtractionRunRow.created_by == filters.submitter_id,
+                    )
+                    own_batch_run = (
+                        select(InvoiceBatchItemRow.run_id)
+                        .join(
+                            InvoiceBatchRow,
+                            InvoiceBatchRow.batch_id == InvoiceBatchItemRow.batch_id,
+                        )
+                        .where(
+                            InvoiceBatchRow.tenant_id == tenant_id,
+                            InvoiceBatchItemRow.tenant_id == tenant_id,
+                            InvoiceBatchRow.created_by == filters.submitter_id,
+                        )
+                    )
+                    statement = statement.where(
+                        or_(
+                            ReviewTaskRow.run_id.in_(own_run),
+                            ReviewTaskRow.run_id.in_(own_batch_run),
+                        )
+                    )
                 if filters.reviewer_id is not None:
                     statement = statement.where(
                         ReviewTaskRow.assigned_reviewer_id == filters.reviewer_id

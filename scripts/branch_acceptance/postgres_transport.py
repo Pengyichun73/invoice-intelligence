@@ -226,6 +226,7 @@ class HybridPostgresAdapter:
             'umask 077; cp /run/secrets/pgpass /run/pg/pgpass && exec "$@"',
             "pg-client",
             program,
+            "--no-password",
             "-h",
             "database-tunnel",
             "-p",

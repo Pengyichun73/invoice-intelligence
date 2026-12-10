@@ -13,7 +13,7 @@ const emit = defineEmits(['choose'])
 const candidates = computed(() => reviewValueCandidates(props.field, props.evidence, props.bindings))
 function choose(event) {
   const candidate = candidates.value.find((item) => item.id === event.target.value)
-  if (candidate && !props.disabled) emit('choose', candidate.value)
+  if (candidate && !props.disabled) emit('choose', candidate)
   event.target.value = ''
 }
 function optionLabel(candidate) {
@@ -29,6 +29,7 @@ function optionLabel(candidate) {
     <option value="">选择候选修正值（可选）</option>
     <option v-for="candidate in candidates" :key="candidate.id" :value="candidate.id">{{ optionLabel(candidate) }}</option>
   </select>
+  <small v-else>未记录该字段的候选值，可对照原件手工修正。</small>
 </template>
 
 <style scoped>

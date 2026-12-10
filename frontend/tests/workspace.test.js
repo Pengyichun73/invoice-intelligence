@@ -4,6 +4,17 @@ import { defaultFlow, parseWorkspaceRoute, restoredView, safeReferences, searchP
 import { applyTheme, initialTheme, THEME_STORAGE_KEY } from '../src/theme.js'
 import { filterFieldRows } from '../src/views/fieldResults.js'
 import { governanceDecision } from '../src/views/governanceDecision.js'
+import { attemptLabel, eventWindow, failedNode } from '../src/views/runProgress.js'
+
+test('处理记录区分本地阻断、已收到响应和发送情况未知，并读取旧 Run 对应窗口', () => {
+  assert.match(attemptLabel({ outcome: 'circuit_open' }), /未发送/)
+  assert.match(attemptLabel({ outcome: 'success', provider: 'local_codex' }), /已收到/)
+  assert.match(attemptLabel({ outcome: 'transient_error' }), /未知/)
+  assert.equal(failedNode({status: 'failed', failure_message: 'extract_invoice failed: ValueError'}), '字段提取')
+  assert.equal(failedNode({status: 'failed', failure_message: 'other'}), null)
+  const window = eventWindow({status:'completed', created_at:'2026-01-01T00:00:00Z', updated_at:'2026-01-02T00:00:00Z'}, Date.parse('2026-12-09'))
+  assert.equal(window.until, '2026-01-03T00:00:00.000Z')
+})
 
 test('非法 Hash 不使用旧偏好，合法 Hash 优先，空 Hash 才恢复偏好', () => {
   const keys = new Set(['dashboard', 'extraction'])
@@ -29,8 +40,14 @@ test('六类向导展示完整交叉页面步骤，逐页面开放由服务端�
   assert.equal(defaultFlow('dashboard'), '')
 })
 
-test('检索只包含获准页面，流程元数据覆盖全部16个页面', () => {
-  assert.equal(Object.keys(workspacePages).length, 16)
+test('评估详情链接保留评估编号，待审列表可以直接访问', () => {
+  const href = workspaceHref({ page: 'evaluations', refs: { evaluationRunId: 'eval-123' } })
+  assert.deepEqual(parseWorkspaceRoute(href).refs, { evaluationRunId: 'eval-123' })
+  assert.equal(parseWorkspaceRoute('#review-queue').page, 'review-queue')
+})
+
+test('检索只包含获准页面，流程元数据覆盖全部17个页面', () => {
+  assert.equal(Object.keys(workspacePages).length, 17)
   const groups = [{ key: 'operations', label: '运行治理', items: [
     { key: 'gold', label: 'Gold 裁决' }, { key: 'frozen-gold', label: '冻结数据' },
     { key: 'indexes', label: '索引治理' },

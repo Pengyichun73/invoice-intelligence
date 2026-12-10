@@ -9,6 +9,49 @@ from invoice_intelligence.workflow.nodes import InvoiceWorkflowNodes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("controlled", [False, True])
+async def test_progress_checkpoint_is_read_only_and_records_actual_route(monkeypatch, controlled):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from invoice_intelligence.application.errors import WorkflowIdentityError
+    from invoice_intelligence.domain.workflow import WorkflowIdentity
+    from invoice_intelligence.workflow.graph import build_invoice_workflow
+    from invoice_intelligence.workflow.runner import InvoiceWorkflowRunner
+
+    calls = []
+
+    async def extract(self, state):
+        calls.append("extract")
+        return {"controlled_text_review_requested": controlled}
+
+    monkeypatch.setattr(InvoiceWorkflowNodes, "prepare_document", lambda self, s, config: {})
+    monkeypatch.setattr(InvoiceWorkflowNodes, "extract_invoice", extract)
+    monkeypatch.setattr(InvoiceWorkflowNodes, "retrieve_correction_context", lambda self, s: {
+        "correction_context_retrieved": True, "reviewed_example_context": None,
+        "correction_context": [],
+    })
+    monkeypatch.setattr(InvoiceWorkflowNodes, "validate_extraction", lambda self, s: {
+        "status": "failed", "failure_message": "validate_extraction failed: ValueError",
+    })
+    graph = build_invoice_workflow(SimpleNamespace(privacy_telemetry=None), InMemorySaver())
+    identity = WorkflowIdentity(run_id="run_fixture", document_id="document", thread_id="thread")
+    runner = InvoiceWorkflowRunner(graph)
+    assert await runner.read_progress(identity, "tenant") is None
+    await graph.ainvoke({"thread_id": "thread", "document_id": "document", "run_id": "run_fixture",
+                         "tenant_id": "tenant", "status": "processing",
+                         "correction_context_retrieved": False}, runner._config("thread"))
+    progress = await runner.read_progress(identity, "tenant")
+    reason = "controlled_review" if controlled else "no_trigger"
+    last_node = "extract_invoice" if controlled else "retrieve_correction_context"
+    assert progress["refinement_route_reason"] == reason
+    assert progress["last_finished_node"] == last_node
+    assert "tenant_id" not in progress and "extraction" not in progress
+    with pytest.raises(WorkflowIdentityError):
+        await runner.read_progress(identity, "other-tenant")
+    assert calls == ["extract"] * (2 if controlled else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "shadow", "apply"])
 async def test_refinement_without_focus_never_reads_or_sends(mode):
     service = object.__new__(VisionExtractionService)

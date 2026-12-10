@@ -62,6 +62,22 @@ export function publicationStageLabel(status) {
     in_progress_or_unknown: '执行中或结果未确认' }[status] || '状态待核对'
 }
 
+export function publicationStep(current) {
+  const { status, release_scope, validation_mode, overview, case_projection_counts: counts } = current
+  if (current.new_request_required) return '运行版本已变化，请按最新规则重新预览。'
+  if (status === 'completed') return release_scope === 'field_only' ? '字段目录和字段索引已生效。' : '字段与案例组合已生效。'
+  if (['waiting_switch', 'rolled_back'].includes(status)) {
+    const stage = status === 'rolled_back' ? '已回滚，原发布组合已恢复' : '发布依据已保存，等待切换'
+    return `${stage}。${overview?.runtime_available ? '可执行受控切换。' : '等待运维核对切换适配器。'}`
+  }
+  if (status === 'waiting_resume') return '切换结果已核验，入口仍暂停。请读取事实并恢复接收。'
+  if (status === 'catalog_issued') return validation_mode === 'governance' ? '字段投影已就绪，下一步准备案例索引。' : '字段索引验收已签发，下一步准备配套案例索引。'
+  if (status === 'case_index_pending' && (counts?.failed || counts?.invalidated)) return '存在失败或失效的案例投影，请核对投影明细。'
+  if (status === 'case_index_pending' && counts?.processing) return '案例投影处理中，请读取最新进度。'
+  if (['index_ready', 'case_index_ready'].includes(status)) return validation_mode === 'governance' ? '投影已就绪，下一步检查来源与索引。' : '投影已就绪，下一步生成验收预检。'
+  return publicationStageLabel(status)
+}
+
 export function publicationManualAcceptanceAllowed(current) {
   return Boolean(current?.stages?.prepare && !current.new_request_required
     && !current.stages.validation && !current.stages.memory_validation

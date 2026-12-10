@@ -15,6 +15,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 entry = import_module("branch_acceptance.shared_controller")
 
 
+@pytest.mark.parametrize(("database", "error"), [
+    ({}, "OriginalQueueUnknown"),
+    ({"extraction_work_items": {"counts": {"extract:pending": 1}}}, "OriginalQueueNotDrained"),
+    ({"extraction_work_items": {"counts": {"extract:unknown": 1}}}, "OriginalQueueNotDrained"),
+    ({"extraction_work_items": {"counts": {}}}, None),
+    ({"extraction_work_items": {"counts": {"extract:done": 2, "extract:failed": 1}}}, None),
+])
+def test_original_queue_must_have_explicit_drained_counts(monkeypatch, tmp_path, database, error):
+    controller = import_module("branch_acceptance.controller")
+    stop = tmp_path / "stop.json"
+    stop.write_text('{"submission_stopped":true}', encoding="utf-8")
+    monkeypatch.setattr(controller, "STOP", stop)
+    monkeypatch.setattr(controller, "command", lambda *args, **kwargs: json.dumps({"baseline": database}))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            controller.baseline()
+    else:
+        assert controller.baseline()["database"] == database
+
+
 def inventory(hybrid=False):
     names = ("api", "postgres", "postgres-checkpoint", "postgres-auth", "keycloak",
              "database-tunnel", "object-storage", "milvus", "etcd")
@@ -103,6 +123,23 @@ def test_inventory_failure_is_structured_and_does_not_copy_raw_error(monkeypatch
     assert report["can_prepare"] is False
     assert report["blockers"] == ["dependency_inventory_unavailable"]
     assert "private-diagnostic" not in json.dumps(report)
+
+
+def test_prepared_baseline_drift_stops_before_compose(monkeypatch, tmp_path):
+    for name, data in {
+        "manifest.json": {"shared_database": True, "build_fingerprint": "same"},
+        "compose.json": {}, "original-before.json": {"stop_digest": "before"},
+    }.items():
+        (tmp_path / name).write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(entry, "validate_folder", lambda folder, root: folder)
+    monkeypatch.setattr(entry, "validate_shared_config", Mock())
+    monkeypatch.setattr(entry, "fingerprint", lambda: "same")
+    monkeypatch.setattr(entry, "baseline", lambda: {"stop_digest": "after"})
+    compose = Mock()
+    monkeypatch.setattr(entry, "compose", compose)
+    with pytest.raises(RuntimeError, match="PreparedBaselineChanged"):
+        entry.execute(tmp_path)
+    compose.assert_not_called()
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])

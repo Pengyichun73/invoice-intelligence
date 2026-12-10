@@ -20,7 +20,7 @@ import { defaultGovernancePublication } from './catalogPublication.js'
 const emit = defineEmits(['navigate'])
 const notices = useNotifications()
 const directoryView = ref('current')
-const publication = reactive({ overview: null, records: [], current: null, busy: false, error: '', casePreparing: false, progressWarning: '' })
+const publication = reactive({ overview: null, records: [], current: null, busy: false, error: '', recordsError: '', casePreparing: false, progressWarning: '' })
 const publicationOptions = reactive(defaultGovernancePublication(null))
 let publicationOptionsInitialized = false
 function selectedPublicationId() { try { return sessionStorage.getItem('catalog-publication-selected') || '' } catch { return '' } }
@@ -172,7 +172,7 @@ async function createCatalogDraft() {
   finally { catalogs.busy = false }
 }
 async function loadPublicationRecords() {
-  publication.error = ''
+  publication.recordsError = ''
   const results = await Promise.allSettled([
     governanceApi.catalogPublicationOverview().then(value => {
       publication.overview = value
@@ -180,7 +180,7 @@ async function loadPublicationRecords() {
     }),
     governanceApi.catalogPublications().then(value => { publication.records = value }),
   ])
-  publication.error = results.filter(item => item.status === 'rejected')
+  publication.recordsError = results.filter(item => item.status === 'rejected')
     .map(item => item.reason.message).join('；')
   if (!publication.current && !publication.busy && typeof sessionStorage !== 'undefined') {
     let selected
@@ -192,8 +192,9 @@ async function loadPublicationRecords() {
   }
 }
 async function refreshPublication() {
-  if (publication.current?.publication_id) await readPublication(publication.current.publication_id)
+  const id = publication.current?.publication_id
   await loadPublicationRecords()
+  if (id && publication.current?.publication_id === id) await readPublication(id)
 }
 async function publicationAction(action, body) {
   if (publication.busy || !publication.current) return
@@ -229,7 +230,11 @@ async function readPublication(id) {
   publication.busy = true
   publication.error = ''
   try { publication.current = await governanceApi.catalogPublication(id); directoryView.value = 'progress'; recoveryPreview.value = null }
-  catch (error) { publication.error = error.message }
+  catch (error) {
+    publication.current = null
+    recoveryPreview.value = null
+    publication.error = `发布详情读取失败，请重新选择记录。${error.message}`
+  }
   finally { publication.busy = false }
 }
 async function previewLatestPublication() {
@@ -374,7 +379,7 @@ onBeforeUnmount(() => { pageActive = false; caseProgress.stop(); loadController?
     <nav class="directory-tabs" aria-label="字段目录视图"><button v-for="tab in [{ id: 'current', label: '正式使用' }, { id: 'pending', label: '待发布变更' }, { id: 'progress', label: '发布进度' }, { id: 'history', label: '历史及失效版本' }]" :key="tab.id" :aria-current="directoryView === tab.id ? 'page' : undefined" @click="directoryView = tab.id">{{ tab.label }}</button></nav>
     <section v-if="directoryView === 'current'" class="release-summary">
       <h2>正式发布绑定</h2>
-      <p v-if="!publication.overview" class="alert warning">{{ publication.error || '正在核验正式发布绑定' }}</p>
+      <p v-if="publication.recordsError || !publication.overview" class="alert warning">{{ publication.recordsError || publication.error || '正在核验正式发布绑定' }}</p>
       <template v-else>
         <p :class="publication.overview.release_status === 'consistent' ? 'context-note' : 'alert warning'">{{ { consistent: '本 API 已核验活动目录、字段索引与正式发布绑定一致', mismatch: '发布组合不一致', check_failed: '正式发布核验失败，不能视为已生效', not_published: '尚未配置正式发布引用' }[publication.overview.release_status] }}</p>
         <dl>
@@ -384,6 +389,7 @@ onBeforeUnmount(() => { pageActive = false; caseProgress.stop(); loadController?
         </dl>
       </template>
     </section>
+    <p v-if="directoryView !== 'current' && publication.recordsError" class="alert warning" role="alert">{{ publication.recordsError }}</p>
     <section v-if="directoryView === 'pending'" class="surface">
       <h2>选择发布方式</h2>
       <div class="toolbar">

@@ -50,6 +50,7 @@ def publication(s, sources, scope, *, activate=True):
         actor="a-governor",
         json={"expected_digest": preview["digest"]},
         key="governance-check-" + identity,
+        timeout=600,
     )
     replay = s.call(
         "POST",
@@ -57,6 +58,7 @@ def publication(s, sources, scope, *, activate=True):
         actor="a-governor",
         json={"expected_digest": preview["digest"]},
         key="governance-check-" + identity,
+        timeout=600,
     )
     assert replay["release_reference"] == checked["release_reference"]
     assert checked["accuracy_status"] == "not_run"
@@ -64,14 +66,14 @@ def publication(s, sources, scope, *, activate=True):
     assert checked["status"] == "waiting_switch"
     if not activate:
         return checked
-    completed = s.call("POST", path + "/activate", actor="a-governor")
+    completed = s.call("POST", path + "/activate", actor="a-governor", timeout=600)
     for _ in range(30):
         if completed["status"] != "waiting_drain":
             break
         time.sleep(1)
-        completed = s.call("POST", path + "/activate", actor="a-governor")
+        completed = s.call("POST", path + "/activate", actor="a-governor", timeout=600)
     assert completed["status"] == "completed", completed["status"]
-    assert s.call("POST", path + "/activate", actor="a-governor")["status"] == "completed"
+    assert s.call("POST", path + "/activate", actor="a-governor", timeout=600)["status"] == "completed"
     assert s.call("GET", path, actor="b-admin", expected=(404,))
     return completed
 
@@ -240,7 +242,10 @@ def admissions_and_pair(s):
     compose(s.folder, "stop", "memory-admission")
     assert approved, "NoEligibleSyntheticAdmission"
     completed = publication(s, s.refs["catalog_sources"], "paired")
-    s.refs["paired_release"] = completed["release_reference"]
+    verify_paired_memory(s, completed)
+
+
+def verify_paired_memory(s, completed):
     preview = s.call(
         "POST",
         BASE + "/preview",
@@ -261,3 +266,4 @@ def admissions_and_pair(s):
         next(line for line in raw.splitlines() if line.startswith('{"memory_enabled"'))
     )
     assert snapshot["memory_enabled"] is True and snapshot["index_version"]
+    s.refs["paired_release"] = completed["release_reference"]

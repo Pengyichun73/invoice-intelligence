@@ -47,6 +47,7 @@ from invoice_intelligence.application.services.memory_admission import (
 )
 from invoice_intelligence.application.services.model_observability import ModelCallRecorder
 from invoice_intelligence.application.services.null_semantics import normalize_extraction_nulls
+from invoice_intelligence.application.services.text_review_observation import observe_text_review
 from invoice_intelligence.application.services.vision_extraction import VisionExtractionService
 from invoice_intelligence.domain.extraction import (
     ExtractionAnomaly,
@@ -216,9 +217,17 @@ class InvoiceWorkflowNodes[InvoiceT]:
             return await self._failure_update(state, "retrieve_correction_context", exc)
 
     async def extract_invoice(self, state: GraphState) -> StateUpdate:
+        with observe_text_review() as observation:
+            update = await self._extract_invoice(state)
+            if observation.outcome:
+                update["text_review_observation"] = observation.outcome
+            return update
+
+    async def _extract_invoice(self, state: GraphState) -> StateUpdate:
         try:
             if state.get("memory_evidence_unavailable") and state["extraction"] is not None:
-                return {"extraction": state["extraction"]}
+                return {"extraction": state["extraction"],
+                        "refinement_route_reason": "skipped_evidence_unavailable"}
             bindings = getattr(self._dependencies, "isolated_bindings", None)
             if bindings is not None:
                 await bindings.verify_current(state["tenant_id"])
@@ -355,7 +364,8 @@ class InvoiceWorkflowNodes[InvoiceT]:
                         "trace_id": exc.trace_id,
                     },
                 )
-                return {"extraction": state["extraction"]}
+                return {"extraction": state["extraction"],
+                        "refinement_route_reason": "failed_refinement_kept_baseline"}
             if focus_field_paths and state["extraction"] is not None:
                 assert baseline is not None
                 baseline_values = (

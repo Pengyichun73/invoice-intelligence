@@ -12,6 +12,7 @@ from invoice_intelligence.application.errors import ResourceConflictError
 from invoice_intelligence.application.services.controlled_text_review import (
     ControlledTextReviewService,
 )
+from invoice_intelligence.application.services.text_review_observation import observe_text_review
 from invoice_intelligence.domain.extraction import CurrentEvidenceReview
 from invoice_intelligence.domain.invoice import InvoiceExtraction
 from invoice_intelligence.domain.value_normalization import (
@@ -132,7 +133,9 @@ async def test_saved_result_reused_after_worker_recreation(execution):
     execute = AsyncMock(return_value=kwargs["baseline"])
     first = await service.execute(**kwargs, execute=execute)
     restarted = ControlledTextReviewService(service._repository, service._codec, service._documents)
-    second = await restarted.execute(**kwargs, execute=execute)
+    with observe_text_review() as record:
+        second = await restarted.execute(**kwargs, execute=execute)
+    assert record.outcome == "saved_review_reused"
     assert service._codec.dump(second) == service._codec.dump(first)
     assert second.raw_ocr_observations == first.raw_ocr_observations
     execute.assert_awaited_once()
@@ -144,7 +147,9 @@ async def test_timeout_does_not_resend_and_input_drift_is_rejected(execution):
     execute = AsyncMock(side_effect=TimeoutError())
     with pytest.raises(TimeoutError):
         await service.execute(**kwargs, execute=execute)
-    recovered = await service.execute(**kwargs, execute=execute)
+    with observe_text_review() as record:
+        recovered = await service.execute(**kwargs, execute=execute)
+    assert record.outcome == "previous_execution_unconfirmed"
     assert recovered.anomalies[-1].code == "text_review.execution_unconfirmed"
     assert recovered.invoice == kwargs["baseline"].invoice
     execute.assert_awaited_once()

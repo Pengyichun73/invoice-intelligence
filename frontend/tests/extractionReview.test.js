@@ -45,6 +45,8 @@ test('来源诊断区分评分不足、缺值框和冲突，且不改变审核�
   const binding = { binding_decision: { top1_score: 0.875, reason_codes: ['field_binding.value_type_unavailable'] } }
   const before = JSON.stringify(binding)
   assert.equal(bindingDiagnosticSummary(binding).code, 'value_link_missing')
+  assert.equal(bindingDiagnosticSummary({ observed_label: '序号' }).code, 'value_link_missing')
+  assert.equal(bindingDiagnosticSummary({ binding_decision: { status: 'ignored', reason_codes: ['field_binding.explicit_non_target_sequence'] } }).code, 'explicit_non_target_sequence')
   assert.equal(JSON.stringify(binding), before)
   assert.equal(bindingDiagnosticSummary({ ...binding, diagnostics: { main_reason: 'source_competition' } }).code, 'source_competition')
   assert.equal(bindingDiagnosticSummary({ binding_decision: { reason_codes: ['field_binding.score_below_acceptance'] } }).code, 'score_insufficient')

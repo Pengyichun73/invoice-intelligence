@@ -2,6 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { AlertCircle, BrainCircuit, Crosshair, Expand, FileImage, FileText, List, LoaderCircle, RefreshCw, Search, ShieldCheck, X } from 'lucide-vue-next'
 import RunFieldsDialog from '../components/RunFieldsDialog.vue'
+import RunProcessingRecord from '../components/RunProcessingRecord.vue'
 import ReviewRevisionPanel from '../components/ReviewRevisionPanel.vue'
 import InvoiceBatchWorkbench from '../components/InvoiceBatchWorkbench.vue'
 import InvoiceFieldResults from '../components/InvoiceFieldResults.vue'
@@ -14,15 +15,16 @@ import ReviewErrorSummary from '../components/ReviewErrorSummary.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { invoiceApi } from '../api/invoice'
 import { INVOICE_FIELDS, displayLabel, errorFeedback, formatFieldValue, fullText, localizedText } from '../api/client'
-import { actionableReviewFields, associationEvidenceStatus, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, focusReviewTarget, reviewInputMetadata, reviewDocumentNotices } from './extractionReview'
+import { actionableReviewFields, associationEvidenceStatus, bindingDisplayLabel, buildReviewSubmission, buildReviewSubmissionEnvelope, fieldBindingFeedback, focusReviewTarget, reviewDocumentNotices } from './extractionReview'
 import BindingOCRContext from '../components/BindingOCRContext.vue'
-import ReviewValueCandidates from '../components/ReviewValueCandidates.vue'
-import { applyReviewValueCandidate, selectedReviewAssociation } from './extractionReview'
+import ReviewFieldEditor from '../components/ReviewFieldEditor.vue'
+import ReviewFieldCrop from '../components/ReviewFieldCrop.vue'
+import { selectedReviewAssociation } from './extractionReview'
 import ReviewConfirmationDialog from '../components/ReviewConfirmationDialog.vue'
 import { createReviewConfirmation, reviewConfirmationIsCurrent } from './reviewConfirmation'
 import { useNotifications } from '../composables/useNotifications'
 import { remoteFailureHint } from './remoteFailure.js'
-import { fieldLocation, fieldPresentation, reviewBindingsForField, textReviewPresentation } from './dataPresentation.js'
+import { fieldLocation, fieldPresentation, reviewBindingsForField, reviewFieldLocation, textReviewPresentation } from './dataPresentation.js'
 import { useTaskPage } from '../composables/useTaskPage.js'
 import { useModalFocus } from '../composables/useModalFocus.js'
 import { decisionRecovery, decisionRecoveryVersion, pendingReview, canAcknowledgeRecovery } from './decisionRecovery.js'
@@ -51,8 +53,21 @@ const runQuery = ref('')
 const recentRuns = ref([])
 const recentRunsLoading = ref(false)
 const recentRunsError = ref('')
-const nextReviewRun = computed(() => recentRuns.value.find(run =>
-  run.run_id !== state.run?.run_id && run.status === 'pending_review'))
+const findingNextReview = ref(false)
+async function openNextReview() {
+  if (findingNextReview.value || state.loading) return
+  const origin = state.run?.run_id
+  findingNextReview.value = true
+  try {
+    const page = await invoiceApi.myReviews({ status: 'pending_review', limit: 2 })
+    if (!pageActive || state.run?.run_id !== origin) return
+    const next = page.items.find(item => item.run_id !== origin)
+    if (next) selectRecentRun(next.run_id)
+    else notices.info('暂无待领取的发票', '已领取和租约过期的任务可在待审发票列表查看。')
+  } catch (error) {
+    if (pageActive && state.run?.run_id === origin) notices.error('待审列表读取失败', errorFeedback(error).message)
+  } finally { findingNextReview.value = false }
+}
 const runDialogOpen = ref(false)
 const errorSummary = ref(null)
 const workbenchPanel = ref('fields')
@@ -119,6 +134,7 @@ const reviewFieldErrors = reactive({})
 const bindingSelections = reactive({})
 const bindingReasons = reactive({})
 const bindingAssociations = reactive({})
+const fieldEditors = new Map()
 function selectedBindingValue(binding) {
   return selectedReviewAssociation(binding, bindingSelections[binding.evidence_id], bindingAssociations[binding.evidence_id])
 }
@@ -126,11 +142,8 @@ function useSelectedBindingValue(binding) {
   const selected = selectedBindingValue(binding)
   const field = selected && reviewFields.value.find(field => field.field_path === selected.fieldPath)
   if (!canSubmitReview.value || !selected || !field) return
-  reviewActions[selected.fieldPath] = field.current_value !== null && field.current_value !== undefined
-    && String(field.current_value) === selected.value ? 'confirm_correct' : 'correct'
-  applyReviewValueCandidate(selected.fieldPath, selected.value, reviewValues, reviewNulls)
-  clearReviewError(reviewTarget('field', selected.fieldPath))
-  locatedBox.value = { page_number: selected.page, bounding_box: selected.box }
+  const matchesCurrent = field.current_value != null && String(field.current_value) === selected.value
+  fieldEditors.get(selected.fieldPath)?.choose(selected, matchesCurrent ? 'confirm_correct' : 'correct')
   nextTick(() => focusReviewTarget(reviewTarget('field', selected.fieldPath), key => reviewTargets.get(key)))
   notices.success('已填入人工修正草稿', '已保留所选标签和值框；请核对修正值并填写审核与映射原因后提交。')
 }
@@ -144,10 +157,11 @@ function presentReviewField(field) {
 function presentTextReview(field) {
   return textReviewPresentation(state.reviewTask?.current_evidence_reviews, field.field_path)
 }
-function locateField(path) {
+function locateField(path, location = null) {
   locatedField.value = path
-  locatedBox.value = fieldLocation(reviewBindings.value, path)
+  locatedBox.value = location || reviewFieldLocation(reviewBindings.value, reviewEvidence.value, path)
 }
+const reviewImagePage = computed(() => (state.reviewTask?.page_quality || []).find(page => page.page_number === 1))
 function focusResultField(path) {
   workbenchPanel.value = 'original'
   locatedField.value = path
@@ -327,17 +341,6 @@ const memoryAssist = computed(() => {
     attention,
     hasEvidence: Boolean(bindings.length || normalizedLabels.length || valueSignals.length || corroborated.length || attention.length),
   }
-})
-const stages = computed(() => {
-  const done = ['pending_review', 'completed'].includes(state.run?.status)
-  const hasOcr = Boolean(extraction.value?.ocr_observations?.length || extraction.value?.raw_ocr_observations?.length || state.reviewTask?.request?.evidence_sources?.some((item) => item.source_type?.includes('ocr')))
-  const hasBinding = Boolean(extraction.value?.field_binding_evidence?.length || reviewBindings.value.length)
-  return [
-    { label: '视觉识别', state: !state.run ? 'idle' : state.run.status === 'processing' ? 'active' : done ? 'done' : state.run.status },
-    { label: '文字识别', state: hasOcr ? 'done' : done ? 'not_reported' : state.run ? 'waiting' : 'idle' },
-    { label: '字段绑定', state: hasBinding ? (reviewBindings.value.length ? 'review_required' : 'done') : done ? 'not_reported' : state.run ? 'waiting' : 'idle' },
-    { label: '当前证据', state: memoryAssist.value.hasEvidence ? (memoryAssist.value.attention.length ? 'review_required' : 'done') : done ? 'not_reported' : state.run ? 'waiting' : 'idle' },
-  ]
 })
 
 function flattenInvoice(value, prefix = '') {
@@ -900,6 +903,9 @@ const task = useTaskPage('extraction', () => ({
   if (refs.batchId) { extractionMode.value = 'batch'; return }
   if (refs.runId && refs.runId !== state.run?.run_id) { runQuery.value = refs.runId; await loadRun() }
 }, () => extractionMode.value === 'single')
+onActivated(() => {
+  if (task.refs.value.runId && !task.refs.value.batchId) extractionMode.value = 'single'
+})
 </script>
 
 <template>
@@ -912,6 +918,7 @@ const task = useTaskPage('extraction', () => ({
         <button type="button" :aria-pressed="extractionMode === 'single'" @click="extractionMode !== 'single' && task.changeObject(() => { extractionMode = 'single' })"><FileText :size="16" />单张发票</button>
         <button type="button" :aria-pressed="extractionMode === 'batch'" @click="extractionMode !== 'batch' && task.changeObject(() => { extractionMode = 'batch' })"><List :size="16" />多张发票</button>
       </div>
+      <button class="secondary-btn" @click="emit('navigate', 'review-queue')">待审发票列表</button>
       <span class="service-state" :class="{ online: state.backendOnline }"><i />{{ state.backendOnline ? '应用进程可访问' : '进程状态未读取' }}</span>
     </div>
     <InvoiceBatchWorkbench v-if="extractionMode === 'batch'" @navigate="(view) => emit('navigate', view)" @saved="task.saved" @task-batch="(batchId) => emit('task-batch', batchId)" />
@@ -925,7 +932,7 @@ const task = useTaskPage('extraction', () => ({
       <button type="button" class="secondary-btn" @click="jumpToSection('invoice-results')">查看字段结果</button>
       <button v-if="evidence.length || reviewEvidence.length" type="button" class="secondary-btn" @click="jumpToSection('invoice-evidence')">核对字段证据</button>
       <button v-if="isReview" type="button" class="primary-btn" @click="jumpToSection('invoice-review')">处理 {{ reviewFields.length }} 个待审字段</button>
-      <button v-if="state.run.status === 'completed' && nextReviewRun" type="button" class="primary-btn" :disabled="state.loading" @click="selectRecentRun(nextReviewRun.run_id)">处理下一张待审发票</button>
+      <button v-if="state.run.status === 'completed'" type="button" class="primary-btn" :disabled="state.loading || findingNextReview" @click="openNextReview">处理下一张待审发票</button>
       <button v-if="state.run.status === 'completed'" type="button" class="secondary-btn" @click="openAliasAnnotations">为当前原件标注字段</button>
     </nav>
     <div v-if="originalPreview.url || state.run" class="workbench-panel-switch" role="group" aria-label="工作台阅读视图">
@@ -966,7 +973,7 @@ const task = useTaskPage('extraction', () => ({
         </details>
       </section>
       <section class="stage-strip" aria-label="当前运行状态">
-        <div v-for="item in stages" :key="item.label" class="stage-cell"><span>{{ item.label }}</span><StatusBadge :value="item.state" /></div>
+        <RunProcessingRecord v-if="state.run" :key="state.run.run_id" :run="state.run" :reviews="state.reviewTask?.current_evidence_reviews || extraction?.current_evidence_reviews" />
         <div class="stage-note" role="status"><LoaderCircle v-if="processingRun" class="spin" :size="18" /><FileText v-else :size="18" /><span>{{ state.activity }}</span></div>
         <p v-if="remoteFailureHint(state.run)" class="alert error" role="alert">{{ remoteFailureHint(state.run) }}</p>
       </section>
@@ -1022,11 +1029,17 @@ const task = useTaskPage('extraction', () => ({
             :key="fieldKey(field)"
             :ref="(element) => setReviewTarget(reviewTarget('field', fieldKey(field)), element)"
             class="review-item"
+            tabindex="0"
             :class="{ 'review-item-error': reviewFieldErrors[reviewTarget('field', fieldKey(field))], 'review-item-active': locatedField === fieldKey(field) }"
-            @focusin="locateField(fieldKey(field))"
+            @focusin="locatedField !== fieldKey(field) && locateField(fieldKey(field))"
           >
             <header><strong>{{ INVOICE_FIELDS[fieldKey(field)] || fieldKey(field) }}</strong><span class="review-field-heading"><StatusBadge :value="presentReviewField(field).status" /><span class="full-value">{{ formatFieldValue(fieldKey(field), field.current_value) }}</span></span></header>
             <OCRAuxiliaryNote :field-path="fieldKey(field)" :primary-value="field.current_value" :evidence="reviewEvidence" />
+            <template v-if="locatedField === fieldKey(field)">
+              <ReviewFieldCrop :url="originalPreview.mimeType.startsWith('image/') ? originalPreview.url : ''" :page="1"
+                :location="locatedBox" :dimensions="reviewImagePage" :actual="previewDimensions" />
+              <button v-if="originalPreview.url" type="button" class="text-btn" @click="originalExpanded = true">查看整页原件</button>
+            </template>
             <p class="review-primary-blocker"><strong>{{ presentReviewField(field).blocker }}</strong><span>下一步：{{ presentReviewField(field).next }}</span></p>
             <p v-if="presentTextReview(field)" class="review-primary-blocker"><strong>{{ presentTextReview(field).label }}</strong><span>{{ presentTextReview(field).detail }}</span></p>
             <div class="review-source-actions"><button v-if="reviewBindingsForField(reviewBindings, fieldKey(field)).length" class="secondary-btn" type="button" @click="openReviewBindings(fieldKey(field))"><Crosshair :size="15" />选择标签与值框</button><button v-if="fieldLocation(reviewBindings, fieldKey(field))" class="secondary-btn" type="button" @click="locateField(fieldKey(field)); jumpToSection('invoice-original')"><Crosshair :size="15" />定位原件</button></div>
@@ -1040,23 +1053,12 @@ const task = useTaskPage('extraction', () => ({
                 data-review-control
                 @change="onReviewActionChange(fieldKey(field))"
               ><option value="" disabled>请选择审核决定</option><option value="confirm_correct">明确确认正确</option><option value="correct">人工修正</option><option value="confirm_incorrect">明确否定</option></select>
-              <template v-if="reviewActions[fieldKey(field)] === 'correct'">
-                <div class="review-candidate-control"><ReviewValueCandidates :field="field" :evidence="reviewEvidence" :bindings="reviewBindings" :disabled="!canSubmitReview" @choose="applyReviewValueCandidate(fieldKey(field), $event, reviewValues, reviewNulls); clearReviewError(reviewTarget('field', fieldKey(field)))" /></div>
-                <label :for="controlId('field', fieldKey(field), 'value')">修正值</label>
-                <input
-                  :id="controlId('field', fieldKey(field), 'value')"
-                  v-model="reviewValues[fieldKey(field)]"
-                  data-review-control
-                  :type="reviewInputMetadata(fieldKey(field)).type"
-                  :step="reviewInputMetadata(fieldKey(field)).type === 'datetime-local' ? 1 : undefined"
-                  :placeholder="reviewInputMetadata(fieldKey(field)).hint"
-                  :disabled="!canSubmitReview || reviewNulls[fieldKey(field)]"
-                  :aria-invalid="Boolean(reviewFieldErrors[reviewTarget('field', fieldKey(field))])"
-                  :aria-describedby="reviewFieldErrors[reviewTarget('field', fieldKey(field))] ? controlId('field', fieldKey(field), 'error') : undefined"
-                  @input="clearReviewError(reviewTarget('field', fieldKey(field)))"
-                />
-                <label class="review-null-option"><input v-model="reviewNulls[fieldKey(field)]" type="checkbox" :disabled="!canSubmitReview" @change="clearReviewError(reviewTarget('field', fieldKey(field)))" />设为空</label>
-              </template>
+              <ReviewFieldEditor :key="`${state.reviewTask.review_id}:${state.reviewTask.revision}`"
+                :ref="el => el ? fieldEditors.set(fieldKey(field), el) : fieldEditors.delete(fieldKey(field))"
+                :field="field" :evidence="reviewEvidence" :bindings="reviewBindings" :disabled="!canSubmitReview"
+                v-model:action="reviewActions[fieldKey(field)]" v-model:value="reviewValues[fieldKey(field)]" v-model:empty="reviewNulls[fieldKey(field)]"
+                :input-id="controlId('field', fieldKey(field), 'value')" :error-id="reviewFieldErrors[reviewTarget('field', fieldKey(field))] ? controlId('field', fieldKey(field), 'error') : undefined"
+                @edited="clearReviewError(reviewTarget('field', fieldKey(field)))" @locate="locateField(fieldKey(field), $event)" />
               <label :for="controlId('field', fieldKey(field), 'reason')">审核原因</label>
               <input
                 :id="controlId('field', fieldKey(field), 'reason')"

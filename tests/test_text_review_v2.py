@@ -214,6 +214,10 @@ def test_summary_preserves_nulls_and_marks_long_preview_readonly():
 
 @pytest.mark.asyncio
 async def test_provider_reviews_full_summary_without_candidates_or_memory_once():
+    from invoice_intelligence.application.services.text_review_observation import (
+        observe_text_review,
+    )
+
     captured = {}
 
     async def parse(**kwargs):
@@ -230,14 +234,16 @@ async def test_provider_reviews_full_summary_without_candidates_or_memory_once()
         prompt_version="test",
         payload_guard=SimpleNamespace(validate_redacted_text=lambda s, **_: s),
     )
-    result = await provider.suggest_review_batch(
-        document_id="current",
-        candidates=(),
-        patterns=(),
-        review_candidates=(),
-        schema_fields=schema(),
-        field_summary=summaries(),
-    )
+    with observe_text_review() as record:
+        result = await provider.suggest_review_batch(
+            document_id="current",
+            candidates=(),
+            patterns=(),
+            review_candidates=(),
+            schema_fields=schema(),
+            field_summary=summaries(),
+        )
+    assert record.outcome == "summary_response_received"
     payload = json.loads(captured["messages"][1]["content"])
     assert len(payload["field_summary"]) == len(payload["schema_fields"]) == 18
     assert result.field_reviews == responses()

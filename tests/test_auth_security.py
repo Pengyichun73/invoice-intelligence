@@ -139,6 +139,8 @@ def test_authorization_policy_maps_roles_and_never_uses_reviewer_input() -> None
 
 
 def test_route_permission_matrix_covers_sensitive_actions() -> None:
+    progress = "/api/v1/runs/run-1/progress"
+    assert permission_for_request("GET", progress, "/api/v1") == Permission.DOCUMENT_READ
     assert (
         permission_for_request("GET", "/api/v1/runs/run-1", "/api/v1")
         == Permission.DOCUMENT_READ

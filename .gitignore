@@ -4,9 +4,9 @@
 !.env.example
 !.env.compose.example
 !frontend/.env.acceptance.example
-secrets/*.txt
-secrets/invoice_storage_*
-secrets/invoice_public_*
+/secrets/*
+!/secrets/README.md
+!/secrets/*.example
 deploy/nginx/certs/*.key
 deploy/nginx/certs/*.crt
 deploy/nginx/certs/*.pfx
@@ -14,6 +14,7 @@ deploy/nginx/certs/*.pfx
 # Python
 .venv/
 .venv-ocr/
+.venv-*/
 venv/
 __pycache__/
 *.py[cod]
@@ -23,14 +24,27 @@ __pycache__/
 .pytest_cache/
 /pytest_cache/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 
 .stitch/
+/.superpowers/
 tests/
 
 # Frontend
-frontend/node_modules/
+node_modules/
 frontend/dist/
+.vite/
+.vercel/
+*.tsbuildinfo
+coverage/
+playwright-report/
+test-results/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
 # Build and runtime output
 models/
@@ -49,7 +63,6 @@ pytest-cache-files-*/
 p0-validation-temp/
 .tmp*/
 /.tmp-*
-.test-tmp/
 docs/
 
 # External reference repositories
@@ -58,5 +71,9 @@ docs/
 # OS and IDE
 .DS_Store
 Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
 .vscode/
 .idea/

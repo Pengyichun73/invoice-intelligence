@@ -182,12 +182,12 @@ class Session:
         write_json(self.folder / "evidence/references.json", self.refs)
 
     def wait_run(self, identity):
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + (1800 if self.manifest.get("shared_database") else 120)
         while time.monotonic() < deadline:
             run = self.call("GET", "/api/v1/runs/" + identity)
             if run["status"] in {"completed", "pending_review", "failed"}:
                 return run
-            time.sleep(0.5)
+            time.sleep(2)
         raise ScenarioFailure("SyntheticRunTimeout:" + identity)
 
     def upload(self, case, *, actor="a-admin"):
@@ -525,7 +525,7 @@ def transactions(s):
     s.refs["transaction"] = candidate["candidate_transaction_id"]
 
 
-def run(folder):
+def run(folder, *, database_adapter=None):
     s = Session(folder)
     try:
         s.case("AUTH-01", "identity", lambda: authentication(s))
@@ -581,7 +581,7 @@ def run(folder):
         s.case(
             "BKP-01",
             "backup-restore",
-            lambda: backup_restore(s),
+            lambda: backup_restore(s, database_adapter=database_adapter) if database_adapter else backup_restore(s),
             ("paired_release", "training", "promotion", "gold", "browser")
             + (
                 ("real_concurrency", "real_compensation", "real_lifecycle")

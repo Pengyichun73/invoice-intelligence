@@ -16,7 +16,7 @@ from invoice_intelligence.domain.document import DocumentReference
 from invoice_intelligence.domain.extraction import ExtractionResult
 from invoice_intelligence.domain.governance import TrustedTenantContext
 from invoice_intelligence.domain.invoice import InvoiceExtraction
-from invoice_intelligence.domain.review_tasks import ReviewTaskStatus
+from invoice_intelligence.domain.review_tasks import ReviewTaskFilter, ReviewTaskStatus
 from invoice_intelligence.domain.workflow import (
     CorrectionEvent,
     FieldReviewDecision,
@@ -31,6 +31,8 @@ from invoice_intelligence.infrastructure.persistence.sqlalchemy_models import (
     DocumentRow,
     ExtractionRunRow,
     HumanCorrectionRow,
+    InvoiceBatchItemRow,
+    InvoiceBatchRow,
     MemoryReviewRecoveryRow,
     ReviewTaskRow,
 )
@@ -88,6 +90,43 @@ def _context(tenant_id: str = "tenant-a", actor_id: str = "reviewer-a"):
         permissions=frozenset(),
         trace_id="trace-1",
     )
+
+
+@pytest.mark.asyncio
+async def test_submitter_queue_paginates_own_single_and_batch_reviews() -> None:
+    engine = _engine()
+    now = datetime(2026, 9, 23, tzinfo=UTC)
+    with Session(engine) as session, session.begin():
+        session.add(InvoiceBatchRow(
+            batch_id="batch", tenant_id="tenant-a", created_by="owner", idempotency_hash="key",
+            status="processing", created_at=now, updated_at=now,
+        ))
+        for index in range(35):
+            tenant = "other" if index == 34 else "tenant-a"
+            run_id = f"run-{index:02}"
+            owner = "other" if index == 33 else None if index == 32 else "owner"
+            session.add(ExtractionRunRow(
+                run_id=run_id, tenant_id=tenant, created_by=owner, thread_id=run_id,
+                document_id="doc", status="pending_review", created_at=now, updated_at=now,
+            ))
+            session.add(ReviewTaskRow(
+                review_id=f"review-{index:02}", tenant_id=tenant, run_id=run_id,
+                status="submitted" if index == 31 else "pending_review", revision=1,
+                priority=1, version=1, request_json={"fields": []}, created_at=now, updated_at=now,
+            ))
+        session.add(InvoiceBatchItemRow(
+            item_id="item", tenant_id="tenant-a", batch_id="batch", file_id="file",
+            ordinal=1, regions_json=[], run_id="run-32", created_at=now,
+        ))
+    repo = SQLAlchemyReviewTaskRepository(engine)
+    filters = ReviewTaskFilter(submitter_id="owner", status=ReviewTaskStatus.PENDING_REVIEW)
+    first = await repo.list_review_tasks("tenant-a", filters, limit=30, cursor=None)
+    assert first.next_cursor is not None
+    second = await repo.list_review_tasks("tenant-a", filters, limit=30, cursor=first.next_cursor)
+    assert [item.run_id for item in (*first.items, *second.items)] == [
+        "run-32", *(f"run-{index:02}" for index in reversed(range(31))),
+    ]
+    assert second.next_cursor is None
 
 
 @pytest.mark.asyncio

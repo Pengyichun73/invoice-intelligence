@@ -1,6 +1,7 @@
 """故障验证只操作批次命名的隔离容器，原项目绝不进入控制函数。"""
 
 import time
+from uuid import uuid4
 
 from .controller import compose
 from .environment import validate_project
@@ -38,12 +39,14 @@ def provider_failure(s):
 
 def provider_pipeline_faults(s):
     target = "/v1/chat/completions"
+    # 续跑必须创建新的提取Run；固定键会幂等返回旧Run而不发送新的Provider请求。
+    attempt = uuid4().hex[:12]
     for fault, case in (("500", 8), ("429", 9), ("timeout", 10), ("disconnect", 11)):
         s.http.post(
             s.stub + "/__control", json={"fault": fault, "remaining": 1, "target": target}
         ).raise_for_status()
         before = s.http.get(s.stub + "/__stats").json()["counts"].get(target, 0)
-        s.extract(s.upload(case), "provider-" + fault)
+        s.extract(s.upload(case), "provider-" + fault + "-" + attempt)
         sent = s.http.get(s.stub + "/__stats").json()["counts"].get(target, 0) - before
         assert 2 <= sent <= 6, (fault, sent)
     s.http.post(
@@ -55,7 +58,7 @@ def provider_pipeline_faults(s):
             "POST",
             "/api/v1/documents/" + doc["document_id"] + "/extract",
             expected=(202,),
-            key="provider-malformed",
+            key="provider-malformed-" + attempt,
         )
         final = s.wait_run(started["run_id"])
         assert final["status"] == "failed"

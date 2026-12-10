@@ -423,7 +423,20 @@ def test_partial_human_reference_only_qualifies_its_own_field_and_reports_source
     assert report["cases"][0]["complete_reference_in_manifest"] is False
     assert report["diagnostic_pairs"]["A_to_B"]["scored_fields"] == 1
     assert report["cases"][0]["source_inventory"][0]["source_id"] == "reference-1"
+    fields = report["declared_isolated_fields"]["A_to_B"]
+    assert fields["invoice_number"]["scored_fields"] == 1
+    assert fields["batch_code"]["scored_fields"] == 0
     assert report["official_scored_fields"] == 0
+
+
+def test_supplier_overlap_is_diagnostic_only_for_both_knowledge_pairs():
+    data = manifest_data()
+    data["knowledge_sources"][0]["supplier_group"] = data["cases"][0]["supplier_group"]
+    manifest = ABCManifest.model_validate(data)
+    report = summarize_saved(manifest, saved_rows(build_plan(manifest)))
+    for pair in ("A_to_B", "B_to_C"):
+        assert report["diagnostic_pairs"][pair]["scored_fields"] > 0
+        assert all(row["scored_fields"] == 0 for row in report["declared_isolated_fields"][pair].values())
 
 
 def test_preflight_cli_nonzero_for_unusable_references_and_source_checksum_change(tmp_path):

@@ -53,6 +53,7 @@ const AuditLog = pageComponent(() => import('./views/AuditLog.vue'))
 const ConflictGovernance = pageComponent(() => import('./views/ConflictGovernance.vue'))
 const Dashboard = pageComponent(() => import('./views/Dashboard.vue'))
 const EvaluationResults = pageComponent(() => import('./views/EvaluationResults.vue'))
+const ReviewQueue = pageComponent(() => import('./views/ReviewQueue.vue'))
 const MemoryEffectiveness = pageComponent(() => import('./views/MemoryEffectiveness.vue'))
 const ModelEffectiveness = pageComponent(() => import('./views/ModelEffectiveness.vue'))
 const GoldAdjudication = pageComponent(() => import('./views/GoldAdjudication.vue'))
@@ -139,6 +140,7 @@ const groups = [
     label: '发票工作台',
     items: [
       { key: 'extraction', label: '发票处理', icon: FileSearch, component: ExtractionWorkbench },
+      { key: 'review-queue', label: '待审发票', icon: FileSearch, component: ReviewQueue },
     ],
   },
   {
@@ -304,13 +306,17 @@ function navigate(key) {
   const next = parseWorkspaceRoute(workspaceHref({ ...cached, ...value, page, refs: provided }))
   if (value.mode && (value.mode === 'expert' || value.mode === 'guided')) next.mode = value.mode
   const replacing = next.page === activeKey.value && Object.keys(next.refs).some(id => route.value.refs[id] && next.refs[id] !== route.value.refs[id])
-  if (replacing && drafts[activeKey.value]) { pendingNavigation.value = next; return }
+  if ((replacing && drafts[activeKey.value]) || replacesExtractionDraft(next)) { pendingNavigation.value = next; return }
   finishNavigation(next)
 }
 function finishNavigation(next) {
   const target = workspaceHref(next)
   if (target !== window.location.hash) window.history.pushState(null, '', target)
   commitRoute(next)
+}
+function replacesExtractionDraft(next) {
+  return next.page === 'extraction' && activeKey.value !== 'extraction' && drafts.extraction
+    && next.refs.runId && next.refs.runId !== pageRoutes.get('extraction')?.refs?.runId
 }
 function follow(event, key) {
   if (!isPlainNavigation(event)) return
@@ -319,7 +325,7 @@ function follow(event, key) {
 }
 function discardAndNavigate() {
   const next = pendingNavigation.value
-  delete drafts[activeKey.value]
+  delete drafts[next?.page || activeKey.value]
   pendingNavigation.value = null
   if (pendingObjectChange) { const action = pendingObjectChange; pendingObjectChange = null; action() }
   else if (next) finishNavigation(next)
@@ -338,7 +344,7 @@ function handleGlobalKey(event) {
 function restoreFromHistory() {
   const next = parseWorkspaceRoute(window.location.hash)
   const replacing = next.page === activeKey.value && Object.keys(next.refs).some(id => route.value.refs[id] && next.refs[id] !== route.value.refs[id])
-  if (replacing && drafts[activeKey.value]) { window.history.replaceState(null, '', workspaceHref(route.value)); pendingNavigation.value = next; return }
+  if ((replacing && drafts[activeKey.value]) || replacesExtractionDraft(next)) { window.history.replaceState(null, '', workspaceHref(route.value)); pendingNavigation.value = next; return }
   commitRoute(next, true)
 }
 
@@ -407,7 +413,7 @@ function handleAuthExpired() {
         <TaskGuide v-if="route.flow" :route="route" :report="reports[activeKey]" @navigate="navigate" />
         <Transition name="page-swap" mode="out-in" @after-enter="announceView">
           <KeepAlive :key="sessionEpoch">
-            <component :is="active.component" :key="active.key" :data-workspace-page="active.key" v-bind="active.key === 'admissions' ? { sourceExampleId, sourceRunId, sourceEvidenceId } : active.key === 'dashboard' ? { goldAllowed } : {}" @navigate="navigate" @task-batch="updateBatchTask" />
+            <component :is="active.component" :key="active.key" :data-workspace-page="active.key" v-bind="active.key === 'admissions' ? { sourceExampleId, sourceRunId, sourceEvidenceId } : active.key === 'dashboard' ? { goldAllowed } : active.key === 'evaluations' ? { evaluationRunId: route.refs.evaluationRunId || '' } : {}" @navigate="navigate" @task-batch="updateBatchTask" />
           </KeepAlive>
         </Transition>
         <WorkflowContext v-if="!route.flow" :page="active" :pages="accessiblePages" @navigate="navigate" />

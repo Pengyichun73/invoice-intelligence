@@ -64,6 +64,17 @@ async def fenced(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_progress_queue_read_is_tenant_scoped_and_does_not_claim(fenced):
+    engine, _, _, lease = fenced
+    queue = SQLAlchemyExtractionQueueRepository(engine)
+    assert await queue.latest_work_status("tenant", lease.identity.run_id) == "leased"
+    assert await queue.latest_work_status("foreign", lease.identity.run_id) is None
+    with Session(engine) as session:
+        row = session.get(ExtractionWorkItemRow, lease.task_id)
+        assert (row.claim_token, row.attempt_count) == (lease.claim_token, lease.attempt_count)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["status", "result", "correction"])
 async def test_reclaimed_worker_cannot_commit_business_facts(fenced, action):
     engine, repository, old, new = fenced

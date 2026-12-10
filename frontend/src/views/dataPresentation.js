@@ -28,6 +28,15 @@ export function fieldLocation(bindings, path) {
   return { page_number: binding.page_number, bounding_box: binding.current_value_box }
 }
 
+export function reviewFieldLocation(bindings, evidence, path) {
+  const location = fieldLocation(bindings, path)
+  if (location) return location
+  const boxes = evidence.filter(item => item.field_path === path && item.bounding_box && item.page_number)
+  if (!boxes.length || boxes.some(item => item.page_number !== boxes[0].page_number
+    || JSON.stringify(item.bounding_box) !== JSON.stringify(boxes[0].bounding_box))) return null
+  return { page_number: boxes[0].page_number, bounding_box: boxes[0].bounding_box }
+}
+
 const REASON_LABELS = {
   field_binding_unresolved: '字段归属或值框尚未核实',
   missing_field_binding: '缺少字段级视觉证据',

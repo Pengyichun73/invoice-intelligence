@@ -362,15 +362,16 @@ def auth_admin():
         client.close()
 
 
-def prepare():
+def prepare(*, hybrid_pgpass=None, test_image=None):
     identity = datetime.now(UTC).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
     project = "branch-acceptance-reuse-" + identity
     folder = OUTPUT / identity
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "evidence").mkdir()
-    write_json(folder / "original-before.json", baseline())
-    original = original_inventory()
-    image = next(r["image"] for r in original if r["name"] == "/invoice-intelligence-api-1")
+    hybrid = hybrid_pgpass is not None
+    write_json(folder / "original-before.json", baseline(detached_probe=True) if hybrid else baseline())
+    original = original_inventory(require_api=False) if hybrid else original_inventory()
+    image = test_image if hybrid else next(r["image"] for r in original if r["name"] == "/invoice-intelligence-api-1")
     suffix = secrets.token_hex(6)
     database, checkpoint, user = (
         "branch_acceptance_" + suffix,
@@ -378,9 +379,10 @@ def prepare():
         "branch_test_" + suffix,
     )
     credentials = create_secrets()
-    create_database("invoice-intelligence-postgres-1", database, user, credentials["business"])
+    adapter = hybrid_adapter(folder, suffix, hybrid_pgpass) if hybrid else None
+    create_database("invoice-intelligence-postgres-1", database, user, credentials["business"], adapter=adapter)
     create_database(
-        "invoice-intelligence-postgres-checkpoint-1", checkpoint, user, credentials["checkpoint"]
+        "invoice-intelligence-postgres-checkpoint-1", checkpoint, user, credentials["checkpoint"], adapter=adapter
     )
     ports = {name: port() for name in ("api", "stub", "frontend", "db", "checkpoint")}
     ports["auth"] = 18080
@@ -448,6 +450,8 @@ def prepare():
         # 仅Gateway可访问共享网络，应用不能直连外部Provider。
         if service is not gateway:
             service["networks"] = ["default"]
+    if hybrid:
+        gateway["environment"].update(BRANCH_DB_HOST="database-tunnel", BRANCH_DB_TRANSPORT="hybrid")
     shutil.copytree(Path(__file__).parent, folder / "tools")
     from .tls import create_certificate
 
@@ -467,28 +471,52 @@ def prepare():
         "build_fingerprint": fingerprint(),
         "original_pause_started": False,
     }
+    if hybrid:
+        manifest["database_transport"] = "hybrid"
+        adapter.validate_restore_environment(manifest, config)
     write_json(folder / "manifest.json", manifest)
     validate_shared_config(config, manifest)
     write_json(folder / "compose.json", config)
     write_json(folder / "accounts.json", accounts)
     realm = realm_config(project, ports, accounts)
+    realm.setdefault("attributes", {})["frontendUrl"] = "http://127.0.0.1:18080"
     write_json(folder / "realm.json", realm)
     with auth_admin() as client:
-        response = client.post("http://127.0.0.1:18080/admin/realms", json=realm)
+        response = client.post("http://127.0.0.1:18080/admin/realms", json=realm, timeout=180)
         if response.status_code != 201:
             raise RuntimeError("FreshTestRealmRequired")
     return folder
 
 
-def execute(folder):
+def hybrid_adapter(folder, suffix, pgpass):
+    from functools import partial
+    from .postgres_transport import HybridPostgresAdapter, run_pg_operation
+
+    return HybridPostgresAdapter(root=ROOT, batch_suffix=suffix, pgpass=pgpass,
+        artifact_folder=folder, runner=partial(run_pg_operation, allow_runtime=True),
+        execution_enabled=True)
+
+
+def execute(folder, *, hybrid_pgpass=None):
     folder = validate_folder(folder, OUTPUT)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     if not manifest.get("shared_database"):
         raise ValueError("Shared test manifest required")
     config = json.loads((folder / "compose.json").read_text(encoding="utf-8"))
     validate_shared_config(config, manifest)
+    hybrid = manifest.get("database_transport") == "hybrid"
+    if hybrid != (hybrid_pgpass is not None):
+        raise ValueError("Prepared transport differs from requested transport")
+    adapter = None
+    if hybrid:
+        adapter = hybrid_adapter(folder, manifest["storage_prefix"].removeprefix("branch-"), hybrid_pgpass)
+        adapter.validate_restore_environment(manifest, config)
+        adapter.require_execution()
     if manifest["build_fingerprint"] != fingerprint():
         raise RuntimeError("PreparedSourceChanged")
+    before = json.loads((folder / "original-before.json").read_text(encoding="utf-8"))
+    if before != (baseline(detached_probe=True) if hybrid else baseline()):
+        raise RuntimeError("PreparedBaselineChanged")
     outcome = {
         "source_before": fingerprint(),
         "passed": False,
@@ -500,19 +528,12 @@ def execute(folder):
         wait_http(f"http://127.0.0.1:{manifest['ports']['stub']}/health")
         compose(folder, "run", "--rm", "--no-deps", "migration", timeout=180)
         compose(folder, "run", "--rm", "--no-deps", "api", "python", "/acceptance/provision.py")
-        compose(
-            folder,
-            "up",
-            "-d",
-            "--no-deps",
-            "api",
-            "extraction-worker",
-            "invoice-segmentation-worker",
-        )
+        compose(folder, "up", "-d", "--no-deps", "api")
         wait_http(f"http://127.0.0.1:{manifest['ports']['api']}/api/v1/health")
+        compose(folder, "up", "-d", "--no-deps", "extraction-worker", "invoice-segmentation-worker")
         from .scenarios import run
 
-        run(folder)
+        run(folder, database_adapter=adapter)
         outcome["status"] = "passed"
     except BaseException as error:
         outcome.update(status="failed", error_type=type(error).__name__)
@@ -520,12 +541,12 @@ def execute(folder):
     finally:
         try:
             compose(folder, "stop", timeout=120)
-            after = baseline()
+            after = baseline(detached_probe=True) if hybrid else baseline()
             write_json(folder / "original-after.json", after)
-            before = json.loads((folder / "original-before.json").read_text(encoding="utf-8"))
             unchanged = baseline_matches(before, after)
             before_ids = {(r["id"], r["image"]) for r in manifest["original"]}
-            after_ids = {(r["id"], r["image"]) for r in original_inventory()}
+            inventory = original_inventory(require_api=False) if hybrid else original_inventory()
+            after_ids = {(r["id"], r["image"]) for r in inventory}
             outcome["original_restored"] = unchanged and before_ids == after_ids
         finally:
             outcome["source_after"] = fingerprint()
@@ -553,18 +574,30 @@ def main():
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--folder", type=Path)
+    parser.add_argument("--hybrid-pgpass", type=Path)
+    parser.add_argument("--test-image", help="当前源码构建的隔离镜像标签")
     args = parser.parse_args()
     preflight = inspect_shared_dependencies()
+    if args.hybrid_pgpass and preflight["topology"] == "hybrid" and not args.preflight_only:
+        # 独立只读探针替代原API；其余依赖、归属和手动启停检查仍然生效。
+        pending = set(preflight["blockers"]) - {"hybrid_adapter_required", "dependency_not_ready:api"}
+        if not pending:
+            if not args.test_image or not re.fullmatch(r"invoice-intelligence-c5:[a-z0-9-]+", args.test_image):
+                raise ValueError("Dedicated C5 image required")
+            args.test_image = command(["docker", "image", "inspect", "--format", "{{.Id}}", args.test_image])
+            preflight["can_prepare"] = True
+    elif args.hybrid_pgpass and not args.preflight_only:
+        raise ValueError("Expected verified hybrid topology")
     if args.preflight_only or not preflight["can_prepare"]:
         print(json.dumps({"preflight": preflight}, ensure_ascii=False), flush=True)
         return 0 if preflight["can_prepare"] else 2
     from .protection import exclusive_run
 
     with exclusive_run(OUTPUT / "active.lock", args.folder or OUTPUT):
-        folder = args.folder or prepare()
+        folder = args.folder or prepare(hybrid_pgpass=args.hybrid_pgpass, test_image=args.test_image)
         print(json.dumps({"artifact_folder": str(folder)}), flush=True)
         if not args.prepare_only:
-            execute(folder)
+            execute(folder, hybrid_pgpass=args.hybrid_pgpass)
 
 
 if __name__ == "__main__":

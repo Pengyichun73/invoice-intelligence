@@ -118,6 +118,11 @@ class HumanCorrectionRepository(Protocol):
 class WorkflowExecutionGateway(Protocol):
     """Application-facing boundary implemented by the LangGraph runner."""
 
+    async def read_progress(
+        self, identity: WorkflowIdentity, tenant_id: str,
+    ) -> Mapping[str, object] | None:
+        ...
+
     async def revalidate_reviewed(
         self, identity: WorkflowIdentity, checkpoint_id: str,
         reviewed_payload: dict[str, JsonValue], recovery_id: str,

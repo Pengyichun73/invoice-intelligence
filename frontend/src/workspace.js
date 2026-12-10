@@ -1,5 +1,6 @@
 // 页面只连接现有能力；流程顺序不代表后台任务进度。
 export const workspacePages = {
+  'review-queue': { purpose: '按状态查找我提交的发票，继续人工审核', next: ['extraction'] },
   dashboard: { purpose: '集中查看待办与运行事实', next: ['extraction', 'admissions', 'conflicts'] },
   extraction: { purpose: '上传原件 → 提取 → 核对证据 → 提交审核', next: ['admissions', 'alias-annotations'] },
   admissions: { purpose: '核对来源和质量 → 作出准入决定 → 查看案例', next: ['examples', 'conflicts', 'audits'] },
@@ -76,12 +77,13 @@ export const taskDefinitions = Object.freeze({
     step('result', '结果与审计', 'operations', '查看保存结果；已登记不等于后台已完成。'),
   ] },
 })
-export const routeReferenceKeys = Object.freeze(['runId', 'batchId', 'documentId', 'admissionId', 'exampleId', 'evidenceId', 'publicationId', 'indexVersion', 'indexType', 'jobId', 'jobType', 'candidateId', 'transactionId'])
+export const routeReferenceKeys = Object.freeze(['runId', 'evaluationRunId', 'batchId', 'documentId', 'admissionId', 'exampleId', 'evidenceId', 'publicationId', 'indexVersion', 'indexType', 'jobId', 'jobType', 'candidateId', 'transactionId'])
 export function safeReferences(value = {}) {
   return Object.fromEntries(routeReferenceKeys.filter(key => typeof value[key] === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value[key])).map(key => [key, value[key]]))
 }
 export function referencesForPage(page, refs = {}) {
   const keys = {
+    evaluations: ['evaluationRunId'],
     extraction: ['runId', 'batchId', 'documentId'], admissions: ['runId', 'exampleId', 'evidenceId', 'admissionId'],
     examples: ['runId', 'exampleId'], 'alias-annotations': ['runId'], semantics: ['publicationId'],
     indexes: ['indexVersion', 'indexType'], gold: ['documentId'], operations: ['jobId', 'jobType', 'candidateId', 'transactionId'],

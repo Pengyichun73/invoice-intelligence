@@ -92,6 +92,7 @@ class ReviewTaskFilter:
     status: ReviewTaskStatus | None = None
     created_from: datetime | None = None
     created_to: datetime | None = None
+    submitter_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

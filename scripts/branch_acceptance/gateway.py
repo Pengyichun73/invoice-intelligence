@@ -115,7 +115,8 @@ def handler(host, port):
                 self.end_headers()
                 self.wfile.write(content)
                 return
-            connection = http.client.HTTPConnection(host, port, timeout=150)
+            publication = host == API_HOST and self.path.startswith("/api/v1/field-semantics/catalog-publications/")
+            connection = http.client.HTTPConnection(host, port, timeout=600 if publication else 150)
             headers = {
                 k: v
                 for k, v in self.headers.items()

@@ -5,6 +5,7 @@ import PageHeader from '../components/PageHeader.vue'
 import ResourceState from '../components/ResourceState.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import MemoryEvidenceSummary from '../components/MemoryEvidenceSummary.vue'
+import OfflineKnowledgeReport from '../components/OfflineKnowledgeReport.vue'
 import { formatDate, INVOICE_FIELDS } from '../api/client.js'
 import { governanceApi } from '../api/governance.js'
 import { canShowBenefitMetrics } from './effectivenessPresentation.js'
@@ -188,6 +189,7 @@ onMounted(() => { refresh(); refreshJobIndexes() })
   <div>
     <PageHeader eyebrow="评估与标注" title="记忆效果" description="分别查看调用、审核与独立配对评估，区分记忆的使用情况和有证据支持的收益。" />
     <section class="toolbar lookup-wide"><button class="secondary-btn" :disabled="state.loading" @click="refresh"><RefreshCw :size="16" />刷新状态</button></section>
+    <OfflineKnowledgeReport />
     <ResourceState :loading="state.loading" :error="state.error" :empty="!state.overview" empty-text="尚未读取效果状态" @retry="refresh">
       <template v-if="state.overview">
         <MemoryEvidenceSummary :overview="state.overview" :run="state.run" :scenarios="state.scenarios" />

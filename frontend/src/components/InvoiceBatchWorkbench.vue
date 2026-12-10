@@ -5,6 +5,7 @@ import { invoiceApi } from '../api/invoice'
 import { errorFeedback, formatFieldValue } from '../api/client'
 import StatusBadge from './StatusBadge.vue'
 import BatchReviewDialog from './BatchReviewDialog.vue'
+import RunProcessingRecord from './RunProcessingRecord.vue'
 import ReviewRevisionPanel from './ReviewRevisionPanel.vue'
 import InvoiceFieldResults from './InvoiceFieldResults.vue'
 import InvoiceEvidencePanel from './InvoiceEvidencePanel.vue'
@@ -539,6 +540,7 @@ onBeforeUnmount(() => {
         </header>
         <p v-if="itemErrors[selectedItem.item_id]" class="alert error" role="alert">{{ itemErrors[selectedItem.item_id] }}</p>
         <p v-if="selectedRun?.status === 'failed'" class="alert error" role="alert">{{ selectedRun.failure_message || '当前票据处理失败。' }}</p>
+        <RunProcessingRecord v-if="selectedRun" :key="selectedItem.run_id" :run="selectedRun" :reviews="selectedTask?.current_evidence_reviews || selectedResult?.current_evidence_reviews" />
         <div class="ticket-action-bar"><button v-if="selectedRun?.status === 'failed'" class="secondary-btn" :disabled="loading" @click="retryItem(selectedItem)"><RefreshCw :size="16" />重试此票</button><button v-if="selectedItem.run_id" class="secondary-btn" @click="openAdmissions"><ExternalLink :size="16" />查看记忆准入</button><button class="secondary-btn" @click="openBoundary(fileById[selectedItem.file_id])">查看原件边界</button></div>
         <div class="ticket-body">
           <section class="ticket-preview" aria-label="当前子票原图">
@@ -557,7 +559,7 @@ onBeforeUnmount(() => {
             </section>
             <section v-show="detailTab === 'evidence'" id="batch-evidence-panel" role="tabpanel" aria-labelledby="batch-evidence-tab"><InvoiceEvidencePanel :bindings="selectedBindings" :evidence="selectedEvidence" @locate="locateChild" /></section>
             <ReviewRevisionPanel v-if="selectedRun?.status === 'completed'" :key="selectedItem.run_id" :run-id="selectedItem.run_id" />
-            <BatchReviewDialog v-for="item in items.filter(entry => entry.run_id)" :key="item.run_id" embedded :open="active && item.item_id === selectedItem.item_id && selectedRun?.status === 'pending_review'" :run-id="item.run_id" :task-snapshot="reviewSummaries[item.run_id]" :regions="item.regions" :derived-pages="item.derived_pages || []" @updated="reviewUpdated" @locate="locateChild" @annotate="openAliasAnnotations" />
+            <BatchReviewDialog v-for="item in items.filter(entry => entry.run_id)" :key="item.run_id" embedded :open="active && item.item_id === selectedItem.item_id && selectedRun?.status === 'pending_review'" :run-id="item.run_id" :task-snapshot="reviewSummaries[item.run_id]" :regions="item.regions" :derived-pages="item.derived_pages || []" :preview="item.item_id === selectedItem.item_id ? childPreview : undefined" :preview-page="childPage" @updated="reviewUpdated" @locate="locateChild" @annotate="openAliasAnnotations" />
           </div>
         </div>
       </section>

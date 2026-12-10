@@ -28,6 +28,7 @@ from invoice_intelligence.application.ports.field_label_matching import (
     InvalidPatternSuggestion,
     validate_pattern_matches,
 )
+from invoice_intelligence.application.services.text_review_observation import note_text_review
 from invoice_intelligence.domain.invoice import InvoiceExtraction
 from invoice_intelligence.domain.value_normalization import NORMALIZATION_VERSION
 from invoice_intelligence.infrastructure.qwen.client import QwenRemoteClient, QwenRequestBudget
@@ -234,6 +235,7 @@ class QwenFieldLabelMatchingProvider:
         identity = sha256(
             (document_id + "\0" + self.policy_identity + "\0" + encoded).encode(),
         ).hexdigest()
+        note_text_review("summary_attempted")
         completion = await self._client.parse_chat(
             operation="field_pattern_batch_matching", model=self._model,
             messages=({"role": "system", "content": (
@@ -290,6 +292,7 @@ class QwenFieldLabelMatchingProvider:
             response_format=_SummaryBatchOutput,
             request_budget=QwenRequestBudget(identity=identity),
         )
+        note_text_review("summary_response_received")
         choices = getattr(completion, "choices", None)
         parsed = getattr(choices[0].message, "parsed", None) if choices else None
         if not isinstance(parsed, _SummaryBatchOutput):

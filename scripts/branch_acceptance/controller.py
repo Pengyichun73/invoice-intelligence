@@ -71,7 +71,7 @@ def compose(folder, *args, timeout=180):
     )
 
 
-def original_inventory():
+def original_inventory(*, require_api=True):
     ids = command(
         ["docker", "ps", "-q", "--filter", "label=com.docker.compose.project=invoice-intelligence"]
     ).splitlines()
@@ -95,7 +95,7 @@ def original_inventory():
                 "tag": json.loads(tag),
             }
         )
-    if not any(x["name"] == "/invoice-intelligence-api-1" for x in rows):
+    if require_api and not any(x["name"] == "/invoice-intelligence-api-1" for x in rows):
         raise RuntimeError("OriginalRunningApiRequired")
     return rows
 
@@ -123,25 +123,31 @@ def verify_original_inventory(rows, inspect=None):
             raise ValueError("Original container ownership or image changed")
 
 
-def baseline():
-    raw = command(
-        ["docker", "exec", "invoice-intelligence-api-1", "python", "-c", PROBE], timeout=90
+def baseline(*, detached_probe=False):
+    prefix = (
+        ["docker", "compose", "-f", "compose.invited-public.yml", "run", "--rm",
+         "--no-deps", "--pull", "never", "-T", "api"]
+        if detached_probe else ["docker", "exec", "invoice-intelligence-api-1"]
     )
+    raw = command([*prefix, "python", "-c", PROBE], timeout=90)
     rows = [
         json.loads(line)["baseline"] for line in raw.splitlines() if line.startswith('{"baseline":')
     ]
     if len(rows) != 1:
         raise RuntimeError("BaselineUnavailable")
-    state = json.loads(STOP.read_text(encoding="utf-8"))
-    if not state["submission_stopped"]:
+    stop_bytes = STOP.read_bytes()
+    state = json.loads(stop_bytes)
+    if state.get("submission_stopped") is not True:
         raise RuntimeError("OriginalExtractionStopRequired")
-    if any(
-        value
-        for key, value in rows[0].get("extraction_work_items", {}).get("counts", {}).items()
-        if key.rsplit(":", 1)[-1] in {"pending", "processing", "leased", "running"}
-    ):
-        raise RuntimeError("OriginalQueueNotDrained")
-    return {"database": rows[0], "stop_digest": hashlib.sha256(STOP.read_bytes()).hexdigest()}
+    counts = rows[0].get("extraction_work_items", {}).get("counts")
+    if not isinstance(counts, dict):
+        raise RuntimeError("OriginalQueueUnknown")
+    for key, count in counts.items():
+        if type(count) is not int or count < 0 or ":" not in key:
+            raise RuntimeError("OriginalQueueUnknown")
+        if count and key.rsplit(":", 1)[-1] not in {"done", "failed"}:
+            raise RuntimeError("OriginalQueueNotDrained")
+    return {"database": rows[0], "stop_digest": hashlib.sha256(stop_bytes).hexdigest()}
 
 
 def wait_http(url, timeout=180):

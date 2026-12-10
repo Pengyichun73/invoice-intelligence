@@ -243,6 +243,19 @@ class ExtractionWorkflowService:
             raise ResourceNotFoundError("Extraction run was not found")
         return run
 
+    async def read_progress(self, run_id: str, tenant_id: str) -> dict[str, object]:
+        run = await self.get_run(run_id, tenant_id)
+        queue_status = (
+            await self._extraction_queue.latest_work_status(tenant_id, run_id)
+            if self._extraction_queue is not None else None
+        )
+        checkpoint = (
+            await self._workflow.read_progress(run.identity, tenant_id)
+            if self._workflow is not None else None
+        )
+        return {"run_id": run_id, "status": run.status, "updated_at": run.updated_at,
+                "queue_status": queue_status, "checkpoint": checkpoint}
+
     async def get_result(self, run_id: str, tenant_id: str) -> ExtractionResultRecord:
         run = await self.get_run(run_id, tenant_id)
         result = await self._query_repository.get_result(run_id, tenant_id)
